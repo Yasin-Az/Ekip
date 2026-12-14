@@ -15,10 +15,11 @@ use egui::{Color32, Rounding, Stroke, Visuals};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{AppConfig, AudioConfig};
+use crate::config::{AppConfig, AudioConfig, HotkeysConfig};
+use crate::diagnostics::{phase as hb_phase, spawn_ui_heartbeat_watchdog, UiHeartbeat};
 use crate::net::events::{
-    AppEvent, AttachmentInfo, AttachmentKind, ChatEntry, CueKind, NetworkMetrics, PeerDisplay,
-    SessionState, UiCommand,
+    AppEvent, AttachmentInfo, AttachmentKind, ChatEntry, CueKind, KnockDecision, NetworkMetrics,
+    PeerDisplay, SessionState, UiCommand,
 };
 use crate::protocol::file_transfer::{
     infer_attachment_kind, sanitize_file_name, AttachmentCache, MAX_FILE_TRANSFER_BYTES,
@@ -28,8 +29,8 @@ use crate::ui::chat::{render_chat_area, ChatAction, ChatUiState};
 use crate::ui::connect::{render_connect_screen, ConnectAction, ConnectFormState, ConnectTab};
 use crate::ui::header::{render_top_header, HeaderAction};
 use crate::ui::icons::{
-    ACCENT_CYAN, BG_CARD_HOVER, BG_ELEVATED, BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT_CYAN, ACCENT_EMERALD, ACCENT_TEAL_BG, ACCENT_TEAL_TEXT, BG_CARD_HOVER, BG_ELEVATED,
+    BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::settings::{render_settings_modal, SettingsAction, SettingsModalState};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarState};
@@ -173,6 +174,9 @@ pub trait AppHooks {
     fn poll_ptt_bind_capture(&mut self) -> Option<Option<String>> {
         None
     }
+    fn poll_global_hotkey_bind_capture(&mut self) -> Option<Option<String>> {
+        None
+    }
 }
 
 enum BgUiAction {
@@ -191,10 +195,19 @@ pub enum HotkeyTrigger {
     ToggleDeafen,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingJoinRequest {
+    pub request_id: u64,
+    pub node_id: String,
+    pub username: String,
+}
+
 pub struct EkipApp {
     config: AppConfig,
+    local_node_id: String,
     audio_state: LocalAudioState,
     in_room_view: bool,
+    last_window_room_mode: bool,
     is_local_host: bool,
     active_room_code: String,
     session: SessionState,
@@ -213,11 +226,16 @@ pub struct EkipApp {
     sidebar_state: SidebarState,
     chat_state: ChatUiState,
     settings_modal: SettingsModalState,
+    pending_kick: Option<(u16, String)>,
+    pending_join_requests: Vec<PendingJoinRequest>,
     last_preview_audio: AudioConfig,
+    last_preview_hotkeys: HotkeysConfig,
 
     tray: Option<TrayController>,
     force_quit: Arc<AtomicBool>,
     shutdown_threads: Arc<AtomicBool>,
+    heartbeat: Arc<UiHeartbeat>,
+    peer_prefs_dirty_until: Option<Instant>,
 
     ui_tx: mpsc::Sender<UiCommand>,
     app_rx: std_mpsc::Receiver<AppEvent>,
@@ -230,6 +248,7 @@ impl EkipApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
+        local_node_id: String,
         initial_password: String,
         warning_banner: Option<String>,
         ui_tx: mpsc::Sender<UiCommand>,
@@ -277,13 +296,22 @@ impl EkipApp {
 
         let settings_modal = SettingsModalState::new(config.clone());
         let last_preview_audio = config.audio.clone();
+        let last_preview_hotkeys = config.hotkeys.clone();
 
         let _ = ui_tx.try_send(UiCommand::RefreshDevices);
+        let heartbeat = UiHeartbeat::new();
+        spawn_ui_heartbeat_watchdog(
+            heartbeat.clone(),
+            cc.egui_ctx.clone(),
+            shutdown_threads.clone(),
+        );
 
         Self {
             config,
+            local_node_id,
             audio_state: LocalAudioState::default(),
             in_room_view: false,
+            last_window_room_mode: false,
             is_local_host: false,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
@@ -301,10 +329,15 @@ impl EkipApp {
             sidebar_state: SidebarState::default(),
             chat_state: ChatUiState::default(),
             settings_modal,
+            pending_kick: None,
+            pending_join_requests: Vec::new(),
             last_preview_audio,
+            last_preview_hotkeys,
             tray,
             force_quit,
             shutdown_threads,
+            heartbeat,
+            peer_prefs_dirty_until: None,
             ui_tx,
             app_rx,
             bg_action_tx,
@@ -316,6 +349,45 @@ impl EkipApp {
     fn alloc_transfer_id(&mut self) -> u64 {
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         self.next_transfer_id
+    }
+
+    fn request_window_close(&mut self, ctx: &egui::Context, from_os_close_request: bool) {
+        if !self.force_quit.load(Ordering::SeqCst) && self.config.minimize_to_tray {
+            self.heartbeat.set_visible(false);
+            if from_os_close_request {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            self.force_quit.store(true, Ordering::SeqCst);
+            self.shutdown_threads.store(true, Ordering::SeqCst);
+            let _ = self.config.save();
+            if let Some(tray) = self.tray.take() {
+                tray.shutdown_and_remove();
+            }
+            self.send_cmd(UiCommand::Disconnect);
+            if !from_os_close_request {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn sync_window_mode(&mut self, ctx: &egui::Context) {
+        if self.last_window_room_mode == self.in_room_view {
+            return;
+        }
+        self.last_window_room_mode = self.in_room_view;
+        if self.in_room_view {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(760.0, 500.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1150.0, 740.0)));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(420.0, 480.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 540.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        }
+        ctx.request_repaint();
     }
 
     fn send_cmd(&self, cmd: UiCommand) {
@@ -367,6 +439,9 @@ impl EkipApp {
         if self.config.audio.sound_cues_enabled {
             self.send_cmd(UiCommand::PlayCue(cue));
         }
+        if let Some(tray) = &mut self.tray {
+            tray.set_mute_deafen_now(self.audio_state);
+        }
         self.sync_local_peer_flags();
     }
 
@@ -378,6 +453,9 @@ impl EkipApp {
         });
         if self.config.audio.sound_cues_enabled {
             self.send_cmd(UiCommand::PlayCue(cue));
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.set_mute_deafen_now(self.audio_state);
         }
         self.sync_local_peer_flags();
     }
@@ -403,6 +481,8 @@ impl EkipApp {
         self.metrics = NetworkMetrics::default();
         self.local_peer_id = 0;
         self.sidebar_state.selected_peer_endpoint_id = None;
+        self.pending_kick = None;
+        self.pending_join_requests.clear();
     }
 
     fn send_attachment_bytes(
@@ -478,6 +558,7 @@ impl EkipApp {
     fn upsert_attachment_entry(
         &mut self,
         sender_id: u16,
+        sender_node_id: String,
         sender_name: String,
         attachment: AttachmentInfo,
         sent_at_unix_ms: u64,
@@ -490,7 +571,9 @@ impl EkipApp {
         });
         if !exists {
             self.chat_messages.push(ChatEntry::Attachment {
+                msg_id: attachment.transfer_id,
                 sender_id,
+                sender_node_id,
                 sender_name,
                 caption: None,
                 attachment,
@@ -499,7 +582,7 @@ impl EkipApp {
         }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.app_rx.try_recv() {
             match ev {
                 AppEvent::SessionChanged(new_state) => {
@@ -520,13 +603,17 @@ impl EkipApp {
 
                     match &new_state {
                         SessionState::Hosting { room_code, .. } => {
+                            self.in_room_view = true;
                             self.active_room_code = room_code.clone();
                             self.is_local_host = true;
                             self.connect_form.status_error = None;
+                            ctx.request_repaint();
                         }
                         SessionState::Connected { .. } => {
+                            self.in_room_view = true;
                             self.is_local_host = false;
                             self.connect_form.status_error = None;
+                            ctx.request_repaint();
                         }
                         _ => {}
                     }
@@ -591,6 +678,34 @@ impl EkipApp {
                 } => {
                     self.local_peer_id = local_peer_id;
                     self.peers = peers;
+                    if !self.is_local_host
+                        && !self.active_room_code.is_empty()
+                        && self.active_room_code != "Initializing..."
+                    {
+                        if let Some(host_peer) = self
+                            .peers
+                            .iter()
+                            .find(|p| p.is_host && !p.username.trim().is_empty())
+                        {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            self.config.upsert_saved_room(
+                                host_peer.username.trim().to_string(),
+                                self.active_room_code.clone(),
+                                ts,
+                            );
+                            if let Err(e) = self.config.save() {
+                                warn!("Failed updating saved room host name: {}", e);
+                            }
+                        }
+                    }
+                    if !matches!(self.session, SessionState::Disconnected) {
+                        self.in_room_view = true;
+                        self.connect_form.status_error = None;
+                        ctx.request_repaint();
+                    }
                     self.sync_local_peer_flags();
                 }
                 AppEvent::PeerJoined(peer) => {
@@ -640,6 +755,57 @@ impl EkipApp {
                 AppEvent::ChatReceived(entry) => {
                     self.chat_messages.push(entry);
                 }
+                AppEvent::MessageDeleted { msg_id } => {
+                    let mut deleted_tid = None;
+                    self.chat_messages.retain(|entry| match entry {
+                        ChatEntry::User { msg_id: id, .. } => *id != msg_id,
+                        ChatEntry::Attachment {
+                            msg_id: id,
+                            attachment,
+                            ..
+                        } => {
+                            if *id == msg_id {
+                                deleted_tid = Some(attachment.transfer_id);
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        ChatEntry::System { .. } => true,
+                    });
+                    if let Some(tid) = deleted_tid {
+                        self.attachment_cache.remove(tid);
+                        self.chat_state.textures.remove(&tid);
+                        self.chat_state.failed_image_decode.remove(&tid);
+                        self.chat_state.transfer_progress.remove(&tid);
+                        if self.chat_state.modal_preview_transfer_id == Some(tid) {
+                            self.chat_state.modal_preview_transfer_id = None;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                AppEvent::JoinRequestReceived {
+                    request_id,
+                    node_id,
+                    username,
+                } => {
+                    self.pending_join_requests
+                        .retain(|r| r.request_id != request_id && r.node_id != node_id);
+                    self.pending_join_requests.push(PendingJoinRequest {
+                        request_id,
+                        node_id,
+                        username,
+                    });
+                    if self.config.audio.sound_cues_enabled {
+                        self.send_cmd(UiCommand::PlayCue(CueKind::JoinRequest));
+                    }
+                    ctx.request_repaint();
+                }
+                AppEvent::JoinRequestCleared { request_id } => {
+                    self.pending_join_requests
+                        .retain(|r| r.request_id != request_id);
+                    ctx.request_repaint();
+                }
                 AppEvent::MetricsUpdated(m) => {
                     self.metrics = m;
                 }
@@ -657,6 +823,7 @@ impl EkipApp {
                 AppEvent::AttachmentProgress {
                     transfer_id,
                     sender_id,
+                    sender_node_id,
                     sender_name,
                     file_name,
                     mime_type,
@@ -670,6 +837,7 @@ impl EkipApp {
                         .insert(transfer_id, (bytes_transferred, total_bytes));
                     self.upsert_attachment_entry(
                         sender_id,
+                        sender_node_id,
                         sender_name,
                         AttachmentInfo {
                             transfer_id,
@@ -684,6 +852,7 @@ impl EkipApp {
                 AppEvent::AttachmentCompleted {
                     transfer_id,
                     sender_id,
+                    sender_node_id,
                     sender_name,
                     file_name,
                     mime_type,
@@ -702,6 +871,7 @@ impl EkipApp {
                     self.attachment_cache.insert(info.clone(), bytes);
                     self.upsert_attachment_entry(
                         sender_id,
+                        sender_node_id,
                         sender_name,
                         info,
                         sent_at_unix_ms,
@@ -811,35 +981,43 @@ fn read_and_queue_file(
 
 impl eframe::App for EkipApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.heartbeat.enter_update(1);
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.heartbeat.set_visible(!is_minimized);
 
-        // Sync tray state & drop TrayIcon cleanly if quit was triggered
-        if let Some(tray) = &mut self.tray {
-            let mut sync_peers = false;
-            let drop_tray = tray.sync_state(&mut self.audio_state, &mut sync_peers);
-            if sync_peers {
-                self.sync_local_peer_flags();
+        self.drain_events(ctx);
+        self.sync_window_mode(ctx);
+
+        if let Some(save_at) = self.peer_prefs_dirty_until {
+            if Instant::now() >= save_at {
+                self.peer_prefs_dirty_until = None;
+                if let Err(e) = self.config.save() {
+                    warn!("Failed saving peer pref: {}", e);
+                }
             }
-            if drop_tray || self.force_quit.load(Ordering::SeqCst) {
+        }
+
+        // Lock-free synchronization with dedicated background tray thread (no Win32 calls on UI thread)
+        self.heartbeat.set_phase(2);
+        let mut sync_peers = false;
+        if let Some(tray) = &mut self.tray {
+            tray.sync_state(&mut self.audio_state, &mut sync_peers);
+            if self.force_quit.load(Ordering::SeqCst) {
+                tray.shutdown_and_remove();
                 self.tray.take();
             }
+        }
+        if sync_peers {
+            self.sync_local_peer_flags();
         }
 
         // Close (X) minimizes to tray ONLY when !force_quit && minimize_to_tray is enabled
         if ctx.input(|i| i.viewport().close_requested()) {
-            if !self.force_quit.load(Ordering::SeqCst) && self.config.minimize_to_tray {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            } else {
-                self.force_quit.store(true, Ordering::SeqCst);
-                self.shutdown_threads.store(true, Ordering::SeqCst);
-                let _ = self.config.save();
-                self.tray.take();
-                self.send_cmd(UiCommand::Disconnect);
-            }
+            self.request_window_close(ctx, true);
         }
 
         // Poll global hotkeys
+        self.heartbeat.set_phase(3);
         for trigger in self.hooks.poll_hotkey_events() {
             match trigger {
                 HotkeyTrigger::ToggleMute => self.apply_toggle_mute(),
@@ -847,9 +1025,12 @@ impl eframe::App for EkipApp {
             }
         }
 
+        self.heartbeat.set_phase(hb_phase::UI_RENDER);
+
         if !self.in_room_view {
+            self.heartbeat.set_phase(hb_phase::UI_CONNECT);
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(BG_MAIN))
+                .frame(egui::Frame::none().fill(crate::ui::connect::LOGIN_BG))
                 .show(ctx, |ui| {
                     let act = render_connect_screen(
                         ui,
@@ -918,7 +1099,12 @@ impl eframe::App for EkipApp {
                                 warn!("Failed saving config: {}", e);
                             }
 
-                            self.start_join_transition(username, room_code, Some(password), ctx);
+                            let opt_pw = if password.is_empty() {
+                                None
+                            } else {
+                                Some(password)
+                            };
+                            self.start_join_transition(username, room_code, opt_pw, ctx);
                         }
                         ConnectAction::JoinSavedRoom {
                             username,
@@ -940,25 +1126,34 @@ impl eframe::App for EkipApp {
                         }
                         ConnectAction::CancelConnect => {
                             self.in_room_view = false;
+                            self.is_local_host = false;
+                            self.active_room_code.clear();
+                            self.reset_room_state();
+                            self.session = SessionState::Disconnected;
                             self.send_cmd(UiCommand::Disconnect);
+                            ctx.request_repaint();
                         }
                         ConnectAction::OpenSettings => {
                             self.settings_modal.draft_config = self.config.clone();
                             self.last_preview_audio = self.config.audio.clone();
+                            self.last_preview_hotkeys = self.config.hotkeys.clone();
                             self.settings_modal.open = true;
                             self.send_cmd(UiCommand::RefreshDevices);
+                        }
+                        ConnectAction::MinimizeWindow => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ConnectAction::CloseWindow => {
+                            self.request_window_close(ctx, false);
                         }
                     }
                 });
         } else {
             // Top Full-Width Header Bar
+            self.heartbeat.set_phase(hb_phase::UI_TOP_BAR);
             egui::TopBottomPanel::top("ekip_top_header")
-                .exact_height(68.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(BG_SIDEBAR)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-                )
+                .exact_height(60.0)
+                .frame(egui::Frame::none().fill(BG_SIDEBAR))
                 .show(ctx, |ui| {
                     match render_top_header(
                         ui,
@@ -966,6 +1161,7 @@ impl eframe::App for EkipApp {
                         &self.metrics,
                         &self.active_room_code,
                         self.is_local_host,
+                        self.config.audio.bitrate,
                         &mut self.copied_until,
                     ) {
                         HeaderAction::None => {}
@@ -975,23 +1171,31 @@ impl eframe::App for EkipApp {
                         HeaderAction::LeaveRoom => {
                             self.in_room_view = false;
                             self.is_local_host = false;
+                            self.active_room_code.clear();
                             self.reset_room_state();
                             self.session = SessionState::Disconnected;
                             self.send_cmd(UiCommand::Disconnect);
                             ctx.request_repaint();
                         }
+                        HeaderAction::MinimizeWindow => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        HeaderAction::ToggleMaximizeWindow => {
+                            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                        }
+                        HeaderAction::CloseWindow => {
+                            self.request_window_close(ctx, false);
+                        }
                     }
                 });
 
-            // Left Sidebar (270px): MEMBERS + Bottom-Left User Bar
+            // Left Sidebar (240px fixed): MEMBERS + Bottom-Left User Bar
+            self.heartbeat.set_phase(hb_phase::UI_SIDEBAR);
             egui::SidePanel::left("ekip_sidebar")
-                .exact_width(270.0)
+                .exact_width(240.0)
                 .resizable(false)
-                .frame(
-                    egui::Frame::none()
-                        .fill(BG_SIDEBAR)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-                )
+                .frame(egui::Frame::none().fill(BG_SIDEBAR))
                 .show(ctx, |ui| {
                     let act = render_sidebar(
                         ui,
@@ -1013,34 +1217,47 @@ impl eframe::App for EkipApp {
                         SidebarAction::OpenSettings => {
                             self.settings_modal.draft_config = self.config.clone();
                             self.last_preview_audio = self.config.audio.clone();
+                            self.last_preview_hotkeys = self.config.hotkeys.clone();
                             self.settings_modal.open = true;
                             self.send_cmd(UiCommand::RefreshDevices);
                         }
                         SidebarAction::KickPeer(peer_id) => {
-                            self.send_cmd(UiCommand::KickPeer { peer_id });
+                            let username = self
+                                .peers
+                                .iter()
+                                .find(|p| p.peer_id == peer_id)
+                                .map(|p| p.username.clone())
+                                .unwrap_or_else(|| format!("Peer #{peer_id}"));
+                            self.pending_kick = Some((peer_id, username));
                         }
                         SidebarAction::UpdatePeerPref { endpoint_id, pref } => {
                             self.config.set_peer_pref(endpoint_id.clone(), pref.clone());
-                            if let Err(e) = self.config.save() {
-                                warn!("Failed saving peer pref: {}", e);
-                            }
+                            self.peer_prefs_dirty_until =
+                                Some(Instant::now() + std::time::Duration::from_millis(400));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(420));
                             self.send_cmd(UiCommand::UpdatePeerPref { endpoint_id, pref });
                         }
                     }
                 });
 
             // Right Main Area: GROUP TEXT CHAT
+            self.heartbeat.set_phase(hb_phase::UI_CHAT_FEED);
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(BG_MAIN))
                 .show(ctx, |ui| {
-                    match render_chat_area(
+                    let chat_act = render_chat_area(
                         ui,
                         &mut self.chat_state,
                         &self.session,
+                        self.is_local_host,
+                        &self.local_node_id,
                         &self.peers,
                         &self.chat_messages,
                         &self.attachment_cache,
-                    ) {
+                        Some(&self.heartbeat),
+                    );
+                    self.heartbeat.set_phase(hb_phase::UI_SEND_ACTION);
+                    match chat_act {
                         ChatAction::None => {}
                         ChatAction::SendMessage(text) => {
                             self.send_cmd(UiCommand::SendChat { text });
@@ -1066,15 +1283,37 @@ impl eframe::App for EkipApp {
                         ChatAction::SaveAttachmentAs(transfer_id) => {
                             self.spawn_save_attachment(transfer_id, ctx);
                         }
+                        ChatAction::DeleteMessage(msg_id) => {
+                            self.send_cmd(UiCommand::DeleteMessage { msg_id });
+                        }
+                        ChatAction::CancelPendingJoin => {
+                            self.in_room_view = false;
+                            self.is_local_host = false;
+                            self.active_room_code.clear();
+                            self.reset_room_state();
+                            self.session = SessionState::Disconnected;
+                            self.send_cmd(UiCommand::Disconnect);
+                            ctx.request_repaint();
+                        }
                     }
                 });
         }
 
-        // Settings Modal (live preview of mic gain / VAD / AGC / PTT while open)
+        // Settings Modal (live preview of audio + immediate hotkey hot-reload while open)
+        self.heartbeat.set_phase(5);
         let captured_ptt_bind = if self.settings_modal.open && self.settings_modal.recording_ptt_bind
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
             self.hooks.poll_ptt_bind_capture()
+        } else {
+            None
+        };
+        let captured_global_bind = if self.settings_modal.open
+            && (self.settings_modal.recording_mute_bind
+                || self.settings_modal.recording_deafen_bind)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
+            self.hooks.poll_global_hotkey_bind_capture()
         } else {
             None
         };
@@ -1084,6 +1323,7 @@ impl eframe::App for EkipApp {
             self.mic_level_db,
             self.local_speaking,
             captured_ptt_bind,
+            captured_global_bind,
         );
         if self.settings_modal.open && self.settings_modal.draft_config.audio != self.last_preview_audio {
             self.last_preview_audio = self.settings_modal.draft_config.audio.clone();
@@ -1095,6 +1335,13 @@ impl eframe::App for EkipApp {
                 audio: self.last_preview_audio.clone(),
             });
         }
+        if self.settings_modal.open
+            && self.settings_modal.draft_config.hotkeys != self.last_preview_hotkeys
+        {
+            self.last_preview_hotkeys = self.settings_modal.draft_config.hotkeys.clone();
+            self.settings_modal.hotkey_warning =
+                self.hooks.on_hotkeys_updated(&self.settings_modal.draft_config);
+        }
         match settings_act {
             SettingsAction::None => {}
             SettingsAction::RefreshDevices => {
@@ -1103,7 +1350,17 @@ impl eframe::App for EkipApp {
             SettingsAction::SetMicTest(enabled) => {
                 self.send_cmd(UiCommand::SetMicTest { enabled });
             }
-            SettingsAction::ApplyAndSave(new_cfg) => {
+            SettingsAction::ApplyAndSave(mut new_cfg) => {
+                if let Ok((canon, _)) =
+                    crate::hotkeys::parse_hotkey_variants(&new_cfg.hotkeys.toggle_mute)
+                {
+                    new_cfg.hotkeys.toggle_mute = canon;
+                }
+                if let Ok((canon, _)) =
+                    crate::hotkeys::parse_hotkey_variants(&new_cfg.hotkeys.toggle_deafen)
+                {
+                    new_cfg.hotkeys.toggle_deafen = canon;
+                }
                 self.config = new_cfg;
                 if let Err(e) = self.config.save() {
                     warn!("Failed saving config: {}", e);
@@ -1116,6 +1373,8 @@ impl eframe::App for EkipApp {
                     self.send_cmd(UiCommand::SetMicTest { enabled: false });
                 }
                 self.settings_modal.recording_ptt_bind = false;
+                self.settings_modal.recording_mute_bind = false;
+                self.settings_modal.recording_deafen_bind = false;
                 self.settings_modal.hotkey_warning = self.hooks.on_hotkeys_updated(&self.config);
                 self.hooks.on_ptt_config_updated(
                     self.config.audio.voice_mode,
@@ -1164,6 +1423,9 @@ impl eframe::App for EkipApp {
                     self.send_cmd(UiCommand::SetMicTest { enabled: false });
                 }
                 self.settings_modal.recording_ptt_bind = false;
+                self.settings_modal.recording_mute_bind = false;
+                self.settings_modal.recording_deafen_bind = false;
+                self.settings_modal.hotkey_warning = self.hooks.on_hotkeys_updated(&self.config);
                 self.hooks.on_ptt_config_updated(
                     self.config.audio.voice_mode,
                     &self.config.audio.ptt_key,
@@ -1174,6 +1436,195 @@ impl eframe::App for EkipApp {
                 self.settings_modal.open = false;
             }
         }
+
+        // Non-blocking Host Join Request (Knock) Notification Popup
+        self.heartbeat.set_phase(6);
+        if self.in_room_view && self.is_local_host && !self.pending_join_requests.is_empty() {
+            let mut responses: Vec<(u64, KnockDecision)> = Vec::new();
+            egui::Area::new(egui::Id::new("ekip_knock_requests"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_TOP, egui::Vec2::new(-18.0, 70.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(360.0);
+                    for req in &self.pending_join_requests {
+                        let req_name = crate::ui::bidi::format_display_text(&req.username);
+                        let short_id: String = req.node_id.chars().take(12).collect();
+                        egui::Frame::none()
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.2_f32, ACCENT_CYAN))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                            .show(ui, |ui| {
+                                ui.set_width(332.0);
+                                ui.label(
+                                    egui::RichText::new(format!("\"{req_name}\" wants to join"))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!("Peer ID: {short_id}..."))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let accept_btn = egui::Button::new(
+                                        egui::RichText::new("Accept")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(BG_MAIN),
+                                    )
+                                    .fill(ACCENT_EMERALD)
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(egui::Vec2::new(76.0, 28.0));
+                                    if ui.add(accept_btn).clicked() {
+                                        responses.push((req.request_id, KnockDecision::Accept));
+                                    }
+
+                                    let trust_btn = egui::Button::new(
+                                        egui::RichText::new("Accept & Trust")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(ACCENT_TEAL_TEXT),
+                                    )
+                                    .fill(ACCENT_TEAL_BG)
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(egui::Vec2::new(112.0, 28.0));
+                                    if ui.add(trust_btn).clicked() {
+                                        responses.push((
+                                            req.request_id,
+                                            KnockDecision::AcceptAndTrust,
+                                        ));
+                                    }
+
+                                    let reject_btn = egui::Button::new(
+                                        egui::RichText::new("Reject")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(DANGER_RED),
+                                    )
+                                    .fill(DANGER_PILL_BG)
+                                    .stroke(Stroke::new(1.0_f32, DANGER_RED))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(egui::Vec2::new(72.0, 28.0));
+                                    if ui.add(reject_btn).clicked() {
+                                        responses.push((req.request_id, KnockDecision::Reject));
+                                    }
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+                });
+
+            if !responses.is_empty() {
+                for (request_id, decision) in responses {
+                    self.pending_join_requests
+                        .retain(|r| r.request_id != request_id);
+                    self.send_cmd(UiCommand::RespondJoinRequest {
+                        request_id,
+                        decision,
+                    });
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // Kick Peer Confirmation Modal
+        if let Some((kick_peer_id, kick_username)) = self.pending_kick.clone() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.pending_kick = None;
+            } else {
+                let mut open = true;
+                let mut confirmed = false;
+                let display_name = crate::ui::bidi::format_display_text(&kick_username);
+                egui::Window::new("Confirm Kick")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .fixed_size(egui::Vec2::new(340.0, 130.0))
+                    .frame(
+                        egui::Frame::window(&ctx.style())
+                            .fill(BG_SIDEBAR)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(12.0))
+                            .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Kick {display_name}?"))
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "They will be disconnected immediately and banned from rejoining with the current password.",
+                            )
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(14.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let confirm_btn = egui::Button::new(
+                                egui::RichText::new("Confirm Kick")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(DANGER_RED)
+                            .rounding(Rounding::same(6.0))
+                            .min_size(egui::Vec2::new(112.0, 32.0));
+                            if ui.add(confirm_btn).clicked() {
+                                confirmed = true;
+                            }
+
+                            ui.add_space(6.0);
+
+                            let cancel_btn = egui::Button::new(
+                                egui::RichText::new("Cancel").size(13.0).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(egui::Vec2::new(82.0, 32.0));
+                            if ui.add(cancel_btn).clicked() {
+                                self.pending_kick = None;
+                            }
+                        });
+                    });
+
+                if confirmed {
+                    self.send_cmd(UiCommand::KickPeer {
+                        peer_id: kick_peer_id,
+                    });
+                    self.pending_kick = None;
+                } else if !open {
+                    self.pending_kick = None;
+                }
+            }
+        }
+
+        if self.in_room_view && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            render_frameless_resize_handles(ctx);
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("ekip_room_frameless_border"),
+            ))
+            .rect_stroke(
+                ctx.screen_rect().shrink(0.5),
+                Rounding::ZERO,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+        }
+
+        self.heartbeat.exit_update();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1182,6 +1633,104 @@ impl eframe::App for EkipApp {
         let _ = self.config.save();
         self.tray.take();
         self.send_cmd(UiCommand::Disconnect);
+    }
+}
+
+fn render_frameless_resize_handles(ctx: &egui::Context) {
+    use egui::viewport::ResizeDirection;
+
+    let r = ctx.screen_rect();
+    let edge = 5.0_f32;
+    let corner = 10.0_f32;
+    let inner_w = (r.width() - corner * 2.0).max(20.0);
+    let inner_h = (r.height() - corner * 2.0).max(20.0);
+
+    let handles = [
+        (
+            "nw",
+            egui::Rect::from_min_size(r.min, egui::Vec2::splat(corner)),
+            ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (
+            "ne",
+            egui::Rect::from_min_size(
+                egui::pos2(r.right() - corner, r.top()),
+                egui::Vec2::splat(corner),
+            ),
+            ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            "sw",
+            egui::Rect::from_min_size(
+                egui::pos2(r.left(), r.bottom() - corner),
+                egui::Vec2::splat(corner),
+            ),
+            ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            "se",
+            egui::Rect::from_min_size(
+                egui::pos2(r.right() - corner, r.bottom() - corner),
+                egui::Vec2::splat(corner),
+            ),
+            ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (
+            "n",
+            egui::Rect::from_min_size(
+                egui::pos2(r.left() + corner, r.top()),
+                egui::vec2(inner_w, edge),
+            ),
+            ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            "s",
+            egui::Rect::from_min_size(
+                egui::pos2(r.left() + corner, r.bottom() - edge),
+                egui::vec2(inner_w, edge),
+            ),
+            ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            "w",
+            egui::Rect::from_min_size(
+                egui::pos2(r.left(), r.top() + corner),
+                egui::vec2(edge, inner_h),
+            ),
+            ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (
+            "e",
+            egui::Rect::from_min_size(
+                egui::pos2(r.right() - edge, r.top() + corner),
+                egui::vec2(edge, inner_h),
+            ),
+            ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+    ];
+
+    for (salt, rect, dir, cursor) in handles {
+        egui::Area::new(egui::Id::new(("ekip_resize_handle", salt)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
+                let resp = resp.on_hover_cursor(cursor);
+                if resp.drag_started_by(egui::PointerButton::Primary)
+                    || (resp.is_pointer_button_down_on()
+                        && ctx.input(|i| i.pointer.primary_pressed()))
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            });
     }
 }
 

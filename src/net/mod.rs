@@ -3,7 +3,8 @@ pub mod endpoint;
 pub mod events;
 pub mod host;
 
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -103,10 +104,12 @@ enum ActiveSession {
     Host {
         cancel: CancellationToken,
         action_tx: mpsc::Sender<HostAction>,
+        handle: tokio::task::JoinHandle<()>,
     },
     Client {
         cancel: CancellationToken,
         action_tx: mpsc::Sender<ClientAction>,
+        handle: tokio::task::JoinHandle<()>,
     },
 }
 
@@ -142,6 +145,7 @@ pub fn spawn_network_supervisor(
 
     tokio::spawn(async move {
         let mut active = ActiveSession::None;
+        let current_gen = Arc::new(AtomicU64::new(0));
 
         while let Some(cmd) = ui_rx.recv().await {
             match cmd {
@@ -155,6 +159,7 @@ pub fn spawn_network_supervisor(
                     trusted_peers,
                     banned_peers,
                 } => {
+                    let my_gen = current_gen.fetch_add(1, Ordering::SeqCst) + 1;
                     stop_active(&mut active, &active_voice_target).await;
 
                     let cancel = CancellationToken::new();
@@ -169,8 +174,9 @@ pub fn spawn_network_supervisor(
                     let sk = secret_key.clone();
                     let cancel_clone = cancel.clone();
                     let vin_tx = voice_in_tx.clone();
+                    let gen_ref = current_gen.clone();
 
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         run_host_session(
                             HostLaunchParams {
                                 username,
@@ -189,6 +195,9 @@ pub fn spawn_network_supervisor(
                             v_rx,
                             vin_tx,
                             move |ev| {
+                                if gen_ref.load(Ordering::Acquire) != my_gen {
+                                    return;
+                                }
                                 forward_roster_to_audio(&ev, sink_clone.as_ref());
                                 emit_clone(ev);
                             },
@@ -197,7 +206,11 @@ pub fn spawn_network_supervisor(
                         .await;
                     });
 
-                    active = ActiveSession::Host { cancel, action_tx };
+                    active = ActiveSession::Host {
+                        cancel,
+                        action_tx,
+                        handle,
+                    };
                 }
                 UiCommand::JoinRoom {
                     username,
@@ -207,6 +220,7 @@ pub fn spawn_network_supervisor(
                     muted,
                     deafened,
                 } => {
+                    let my_gen = current_gen.fetch_add(1, Ordering::SeqCst) + 1;
                     stop_active(&mut active, &active_voice_target).await;
 
                     let cancel = CancellationToken::new();
@@ -221,8 +235,9 @@ pub fn spawn_network_supervisor(
                     let sk = secret_key.clone();
                     let cancel_clone = cancel.clone();
                     let vin_tx = voice_in_tx.clone();
+                    let gen_ref = current_gen.clone();
 
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         run_client_session(
                             ClientLaunchParams {
                                 username,
@@ -239,6 +254,9 @@ pub fn spawn_network_supervisor(
                             v_rx,
                             vin_tx,
                             move |ev| {
+                                if gen_ref.load(Ordering::Acquire) != my_gen {
+                                    return;
+                                }
                                 forward_roster_to_audio(&ev, sink_clone.as_ref());
                                 emit_clone(ev);
                             },
@@ -247,9 +265,14 @@ pub fn spawn_network_supervisor(
                         .await;
                     });
 
-                    active = ActiveSession::Client { cancel, action_tx };
+                    active = ActiveSession::Client {
+                        cancel,
+                        action_tx,
+                        handle,
+                    };
                 }
                 UiCommand::Disconnect => {
+                    current_gen.fetch_add(1, Ordering::SeqCst);
                     stop_active(&mut active, &active_voice_target).await;
                     emit(AppEvent::SessionChanged(SessionState::Disconnected));
                 }
@@ -337,6 +360,26 @@ pub fn spawn_network_supervisor(
                         });
                     }
                 }
+                UiCommand::DeleteMessage { msg_id } => match &active {
+                    ActiveSession::Host { action_tx, .. } => {
+                        let _ = action_tx.try_send(HostAction::DeleteMessage { msg_id });
+                    }
+                    ActiveSession::Client { action_tx, .. } => {
+                        let _ = action_tx.try_send(ClientAction::DeleteMessage { msg_id });
+                    }
+                    ActiveSession::None => {}
+                },
+                UiCommand::RespondJoinRequest {
+                    request_id,
+                    decision,
+                } => {
+                    if let ActiveSession::Host { action_tx, .. } = &active {
+                        let _ = action_tx.try_send(HostAction::RespondJoinRequest {
+                            request_id,
+                            decision,
+                        });
+                    }
+                }
             }
         }
     });
@@ -365,9 +408,15 @@ async fn stop_active(
     *voice_target.write().await = None;
     match std::mem::replace(active, ActiveSession::None) {
         ActiveSession::None => {}
-        ActiveSession::Host { cancel, .. } | ActiveSession::Client { cancel, .. } => {
+        ActiveSession::Host { cancel, mut handle, .. }
+        | ActiveSession::Client { cancel, mut handle, .. } => {
             cancel.cancel();
-            tokio::task::yield_now().await;
+            tokio::select! {
+                _ = &mut handle => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                    handle.abort();
+                }
+            }
         }
     }
 }
@@ -909,6 +958,660 @@ mod tests {
 
         c1_cancel.cancel();
         c2_cancel.cancel();
+        host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn delete_chat_message_authorization_and_broadcast() {
+        use std::time::Duration;
+        use crate::net::events::{AttachmentKind, ChatEntry};
+
+        let host_sk = SecretKey::generate();
+        let c1_sk = SecretKey::generate();
+        let c2_sk = SecretKey::generate();
+        let alice_node_id = c1_sk.public().to_string();
+        let bob_node_id = c2_sk.public().to_string();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "DeleteTest".into(),
+                password: "pw".into(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = addr_rx.await.unwrap();
+
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (c1_act_tx, c1_act_rx) = mpsc::channel(32);
+        let (_c1_vout_tx, c1_vout_rx) = mpsc::channel(8);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel(8);
+        let c1_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                password: Some("pw".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            c1_cancel.clone(),
+        ));
+
+        let (c2_ev_tx, mut c2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (c2_act_tx, c2_act_rx) = mpsc::channel(32);
+        let (_c2_vout_tx, c2_vout_rx) = mpsc::channel(8);
+        let (c2_vin_tx, _c2_vin_rx) = mpsc::channel(8);
+        let c2_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                password: Some("pw".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c2_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            c2_act_rx,
+            c2_vout_rx,
+            c2_vin_tx,
+            move |ev| {
+                let _ = c2_ev_tx.send(ev);
+            },
+            c2_cancel.clone(),
+        ));
+
+        for rx in [&mut c1_ev_rx, &mut c2_ev_rx] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("client roster join timeout");
+        }
+
+        // Alice sends a text message; verify msg_id + verified sender_node_id on Bob
+        c1_act_tx
+            .send(ClientAction::SendChat("Alice msg".into()))
+            .await
+            .unwrap();
+        let alice_msg_id = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::ChatReceived(ChatEntry::User {
+                    msg_id,
+                    sender_node_id,
+                    text,
+                    ..
+                }) = ev
+                {
+                    if text == "Alice msg" {
+                        assert_eq!(sender_node_id, alice_node_id);
+                        return msg_id;
+                    }
+                }
+            }
+            panic!("missing alice msg");
+        })
+        .await
+        .unwrap();
+
+        // Bob is NOT owner and NOT host -> delete must be ignored
+        c2_act_tx
+            .send(ClientAction::DeleteMessage { msg_id: alice_msg_id })
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(250), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if matches!(ev, AppEvent::MessageDeleted { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .is_err());
+
+        // Alice deletes her own message -> Host & Bob receive MessageDeleted
+        c1_act_tx
+            .send(ClientAction::DeleteMessage { msg_id: alice_msg_id })
+            .await
+            .unwrap();
+        for rx in [&mut host_ev_rx, &mut c1_ev_rx, &mut c2_ev_rx] {
+            let deleted = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(ev) = rx.recv().await {
+                    if let AppEvent::MessageDeleted { msg_id } = ev {
+                        if msg_id == alice_msg_id {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(deleted);
+        }
+
+        // Bob sends an attachment -> Host can delete it too
+        c2_act_tx
+            .send(ClientAction::SendAttachment {
+                transfer_id: 9001,
+                file_name: "pic.png".into(),
+                mime_type: "image/png".into(),
+                kind: AttachmentKind::Image,
+                bytes: vec![1u8; 64],
+            })
+            .await
+            .unwrap();
+        let got_att_owner = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if let AppEvent::AttachmentCompleted {
+                    transfer_id,
+                    sender_node_id,
+                    ..
+                } = ev
+                {
+                    if transfer_id == 9001 {
+                        return sender_node_id;
+                    }
+                }
+            }
+            panic!("missing bob attachment");
+        })
+        .await
+        .unwrap();
+        assert_eq!(got_att_owner, bob_node_id);
+
+        host_act_tx
+            .send(HostAction::DeleteMessage { msg_id: 9001 })
+            .await
+            .unwrap();
+        let bob_deleted = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::MessageDeleted { msg_id: 9001 } = ev {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(bob_deleted);
+
+        c1_cancel.cancel();
+        c2_cancel.cancel();
+        host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn passwordless_room_knock_accept_reject_and_trust() {
+        use std::time::Duration;
+        use crate::net::events::KnockDecision;
+
+        let host_sk = SecretKey::generate();
+        let dave_sk = SecretKey::generate();
+        let eve_sk = SecretKey::generate();
+        let frank_sk = SecretKey::generate();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "OpenLobby".into(),
+                password: String::new(), // Passwordless room!
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = addr_rx.await.unwrap();
+
+        // 1. Dave knocks -> waits for approval -> rejected
+        let (dave_ev_tx, mut dave_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_dave_act_tx, dave_act_rx) = mpsc::channel(8);
+        let (_dave_vout_tx, dave_vout_rx) = mpsc::channel(8);
+        let (dave_vin_tx, _dave_vin_rx) = mpsc::channel(8);
+        let dave_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Dave".into(),
+                room_code: String::new(),
+                password: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: dave_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            dave_act_rx,
+            dave_vout_rx,
+            dave_vin_tx,
+            move |ev| {
+                let _ = dave_ev_tx.send(ev);
+            },
+            dave_cancel.clone(),
+        ));
+
+        let dave_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::JoinRequestReceived {
+                    request_id,
+                    username,
+                    ..
+                } = ev
+                {
+                    if username == "Dave" {
+                        return request_id;
+                    }
+                }
+            }
+            panic!("host missed Dave knock");
+        })
+        .await
+        .unwrap();
+
+        let dave_waiting = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = dave_ev_rx.recv().await {
+                if matches!(ev, AppEvent::SessionChanged(SessionState::WaitingForApproval)) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(dave_waiting);
+
+        // Host chat before approval must NOT reach Dave
+        host_act_tx
+            .send(HostAction::SendChat("Host private before accept".into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        host_act_tx
+            .send(HostAction::RespondJoinRequest {
+                request_id: dave_req_id,
+                decision: KnockDecision::Reject,
+            })
+            .await
+            .unwrap();
+
+        let dave_declined = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = dave_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+                if matches!(ev, AppEvent::ChatReceived(_)) {
+                    panic!("rejected pending peer received chat!");
+                }
+            }
+            panic!("dave missed decline");
+        })
+        .await
+        .unwrap();
+        assert_eq!(dave_declined, "Request declined by host");
+
+        // 2. Eve knocks -> Accept & Trust -> disconnects -> rejoins directly without knock!
+        let (eve_ev_tx, mut eve_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_eve_act_tx, eve_act_rx) = mpsc::channel(8);
+        let (_eve_vout_tx, eve_vout_rx) = mpsc::channel(8);
+        let (eve_vin_tx, _eve_vin_rx) = mpsc::channel(8);
+        let eve_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Eve".into(),
+                room_code: String::new(),
+                password: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: eve_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            eve_act_rx,
+            eve_vout_rx,
+            eve_vin_tx,
+            move |ev| {
+                let _ = eve_ev_tx.send(ev);
+            },
+            eve_cancel.clone(),
+        ));
+
+        let eve_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::JoinRequestReceived {
+                    request_id,
+                    username,
+                    ..
+                } = ev
+                {
+                    if username == "Eve" {
+                        return request_id;
+                    }
+                }
+            }
+            panic!("host missed Eve knock");
+        })
+        .await
+        .unwrap();
+
+        host_act_tx
+            .send(HostAction::RespondJoinRequest {
+                request_id: eve_req_id,
+                decision: KnockDecision::AcceptAndTrust,
+            })
+            .await
+            .unwrap();
+
+        let eve_joined = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = eve_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(eve_joined);
+
+        eve_cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let (eve2_ev_tx, mut eve2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_eve2_act_tx, eve2_act_rx) = mpsc::channel(8);
+        let (_eve2_vout_tx, eve2_vout_rx) = mpsc::channel(8);
+        let (eve2_vin_tx, _eve2_vin_rx) = mpsc::channel(8);
+        let eve2_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Eve".into(),
+                room_code: String::new(),
+                password: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: eve_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            eve2_act_rx,
+            eve2_vout_rx,
+            eve2_vin_tx,
+            move |ev| {
+                let _ = eve2_ev_tx.send(ev);
+            },
+            eve2_cancel.clone(),
+        ));
+
+        let eve_auto_rejoined = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = eve2_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(eve_auto_rejoined);
+
+        // 3. Frank knocks -> Accept once (no trust) -> enters room
+        let (frank_ev_tx, mut frank_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_frank_act_tx, frank_act_rx) = mpsc::channel(8);
+        let (_frank_vout_tx, frank_vout_rx) = mpsc::channel(8);
+        let (frank_vin_tx, _frank_vin_rx) = mpsc::channel(8);
+        let frank_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Frank".into(),
+                room_code: String::new(),
+                password: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: frank_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            frank_act_rx,
+            frank_vout_rx,
+            frank_vin_tx,
+            move |ev| {
+                let _ = frank_ev_tx.send(ev);
+            },
+            frank_cancel.clone(),
+        ));
+
+        let frank_req_id = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::JoinRequestReceived {
+                    request_id,
+                    username,
+                    ..
+                } = ev
+                {
+                    if username == "Frank" {
+                        return request_id;
+                    }
+                }
+            }
+            panic!("host missed Frank knock");
+        })
+        .await
+        .unwrap();
+
+        host_act_tx
+            .send(HostAction::RespondJoinRequest {
+                request_id: frank_req_id,
+                decision: KnockDecision::Accept,
+            })
+            .await
+            .unwrap();
+
+        let frank_joined = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = frank_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(frank_joined);
+
+        dave_cancel.cancel();
+        eve2_cancel.cancel();
+        frank_cancel.cancel();
+        host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn host_send_chat_with_zero_and_multiple_peers_never_blocks() {
+        use std::time::Duration;
+        use crate::net::events::ChatEntry;
+
+        let host_sk = SecretKey::generate();
+        let host_node_id = host_sk.public().to_string();
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "SendTest".into(),
+                password: "pw".into(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = tokio::time::timeout(Duration::from_secs(5), addr_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Host sends English & Persian messages with 0 connected peers
+        for msg_text in ["hello solo", "سلام چخبر"] {
+            host_act_tx
+                .try_send(HostAction::SendChat(msg_text.into()))
+                .unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = host_ev_rx.recv().await {
+                    if let AppEvent::ChatReceived(ChatEntry::User {
+                        sender_node_id,
+                        text,
+                        ..
+                    }) = ev
+                    {
+                        if text == msg_text {
+                            return sender_node_id;
+                        }
+                    }
+                }
+                panic!("missing solo host chat");
+            })
+            .await
+            .unwrap();
+            assert_eq!(got, host_node_id);
+        }
+
+        // 2. Connect a peer and verify Host Send reaches both Host and Peer cleanly
+        let c1_sk = SecretKey::generate();
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c1_act_tx, c1_act_rx) = mpsc::channel(16);
+        let (_c1_vout_tx, c1_vout_rx) = mpsc::channel(8);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel(8);
+        let c1_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "PeerOne".into(),
+                room_code: String::new(),
+                password: Some("pw".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            c1_cancel.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        host_act_tx
+            .try_send(HostAction::SendChat("hello peer".into()))
+            .unwrap();
+        let peer_got = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if let AppEvent::ChatReceived(ChatEntry::User { text, .. }) = ev {
+                    if text == "hello peer" {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(peer_got);
+
+        c1_cancel.cancel();
         host_cancel.cancel();
     }
 }

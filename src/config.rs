@@ -153,6 +153,28 @@ pub struct SavedRoom {
     pub last_joined: u64,
 }
 
+impl SavedRoom {
+    /// Returns the host's username for display, or a short `ekip1:...` fallback
+    /// for legacy entries that stored `"Ekip Squad"` or have no host name yet.
+    pub fn display_label(&self) -> String {
+        let trimmed = self.room_name.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Ekip Squad") {
+            return trimmed.to_string();
+        }
+        short_ekip_id(&self.room_code)
+    }
+}
+
+pub fn short_ekip_id(room_code: &str) -> String {
+    let trimmed = room_code.trim();
+    let prefix: String = trimmed.chars().take(11).collect();
+    if trimmed.chars().count() > 11 {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 /// Non-secret user preferences stored in `config.toml`.
 /// Private keys and remembered passwords are NEVER stored here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -179,22 +201,10 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let default_name = std::env::var("USERNAME")
-            .or_else(|_| std::env::var("USER"))
-            .unwrap_or_else(|_| "Player".to_string());
-        let trimmed: String = default_name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(24)
-            .collect();
         Self {
-            username: if trimmed.trim().is_empty() {
-                "Player".to_string()
-            } else {
-                trimmed
-            },
+            username: String::new(),
             last_room_code: String::new(),
-            last_room_name: "Ekip Squad".to_string(),
+            last_room_name: String::new(),
             remember_password: false,
             audio: AudioConfig::default(),
             hotkeys: HotkeysConfig::default(),
@@ -287,11 +297,19 @@ impl AppConfig {
         if code_trimmed.is_empty() {
             return;
         }
+        let clean_name = {
+            let t = room_name.trim();
+            if t.eq_ignore_ascii_case("Ekip Squad") {
+                String::new()
+            } else {
+                t.to_string()
+            }
+        };
         self.saved_rooms.retain(|r| r.room_code != code_trimmed);
         self.saved_rooms.insert(
             0,
             SavedRoom {
-                room_name,
+                room_name: clean_name,
                 room_code: code_trimmed,
                 last_joined,
             },
@@ -321,8 +339,9 @@ mod tests {
         let path = temp_dir.join("config.toml");
 
         let mut cfg = AppConfig::default();
-        cfg.username = "Kerim".into();
-        cfg.last_room_code = "ekip1:abc123".into();
+        assert_eq!(cfg.username, "");
+        cfg.username = "TestUser".into();
+        cfg.last_room_code = "ekip1:testroom".into();
         cfg.audio.bitrate = BitratePreset::Studio;
         cfg.audio.noise_suppression = NoiseSuppressionMode::Strong;
         cfg.audio.mic_gain_db = 14.0;
@@ -339,7 +358,7 @@ mod tests {
         );
         cfg.trusted_peers.push(TrustedPeer {
             node_id: "node_abc".into(),
-            display_name: "Kian".into(),
+            display_name: "TestPeer".into(),
             added_at: 12345,
         });
         cfg.banned_peers.push(BannedPeer {
@@ -353,5 +372,25 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn saved_room_never_stores_generic_label_and_falls_back_cleanly() {
+        let legacy = SavedRoom {
+            room_name: "Ekip Squad".into(),
+            room_code: "ekip1:88cadf99887766".into(),
+            last_joined: 1,
+        };
+        assert_eq!(legacy.display_label(), "ekip1:88cad…");
+
+        let mut cfg = AppConfig::default();
+        cfg.upsert_saved_room("Ekip Squad".into(), "ekip1:88cadf99887766".into(), 10);
+        assert_eq!(cfg.saved_rooms[0].room_name, "");
+        assert_eq!(cfg.saved_rooms[0].display_label(), "ekip1:88cad…");
+
+        cfg.upsert_saved_room("TestHost".into(), "ekip1:88cadf99887766".into(), 20);
+        assert_eq!(cfg.saved_rooms.len(), 1);
+        assert_eq!(cfg.saved_rooms[0].room_name, "TestHost");
+        assert_eq!(cfg.saved_rooms[0].display_label(), "TestHost");
     }
 }

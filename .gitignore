@@ -3,4 +3,11 @@
 *.pdb
 config.toml
 *.key
+*.pem
+ekip_crash.log
 *.log
+*.png
+*.jpg
+*.jpeg
+!assets/icon.png
+!assets/icon.jpeg

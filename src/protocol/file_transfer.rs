@@ -43,6 +43,7 @@ impl From<WireAttachmentKind> for AttachmentKind {
 pub struct FileStreamHeader {
     pub transfer_id: u64,
     pub sender_id: PeerId,
+    pub sender_node_id: String,
     pub sender_name: String,
     pub file_name: String,
     pub mime_type: String,
@@ -319,6 +320,13 @@ impl AttachmentCache {
 
     pub fn get(&self, transfer_id: u64) -> Option<&CachedAttachment> {
         self.entries.get(&transfer_id)
+    }
+
+    pub fn remove(&mut self, transfer_id: u64) {
+        if let Some(prev) = self.entries.remove(&transfer_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            self.order.retain(|&x| x != transfer_id);
+        }
     }
 
     pub fn clear(&mut self) {

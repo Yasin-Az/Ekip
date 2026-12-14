@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod diagnostics;
 mod hotkeys;
 mod net;
 mod protocol;
@@ -25,6 +26,7 @@ use crate::ui::icons::generate_window_icon;
 use crate::ui::EkipApp;
 
 fn main() -> eframe::Result<()> {
+    diagnostics::install_panic_hook();
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -50,8 +52,10 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Ekip — Private Voice & Text Chat")
-            .with_inner_size([1040.0, 640.0])
-            .with_min_inner_size([760.0, 500.0])
+            .with_decorations(false)
+            .with_inner_size([420.0, 540.0])
+            .with_min_inner_size([420.0, 480.0])
+            .with_resizable(false)
             .with_icon(generate_window_icon()),
         ..Default::default()
     };
@@ -76,6 +80,7 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx.clone(),
                 shutdown_threads.clone(),
             );
+            let local_node_id = secret_key.public().to_string();
             spawn_network_supervisor(
                 secret_key,
                 ui_rx,
@@ -94,6 +99,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(EkipApp::new(
                 cc,
                 config,
+                local_node_id,
                 initial_pw,
                 combined_warn,
                 ui_tx,

@@ -15,7 +15,8 @@ use tracing::{debug, info, warn};
 use crate::config::{BannedPeer, TrustedPeer};
 use crate::net::endpoint::{build_ekip_endpoint, EndpointProfile};
 use crate::net::events::{
-    AppEvent, AttachmentKind, ChatEntry, NetworkMetrics, PathKind, PeerDisplay, SessionState,
+    AppEvent, AttachmentKind, ChatEntry, KnockDecision, NetworkMetrics, PathKind, PeerDisplay,
+    SessionState,
 };
 use crate::net::ProcessCpuSampler;
 use crate::protocol::auth::{derive_room_psk, generate_challenge, generate_salt, verify_auth_proof};
@@ -34,12 +35,16 @@ use crate::protocol::types::{
 };
 
 const MAX_UNAUTH_CONNS: usize = 8;
+const MAX_PENDING_KNOCKS: usize = 12;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_FAIL_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 pub enum HostAction {
     SendChat(String),
+    DeleteMessage {
+        msg_id: u64,
+    },
     SendAttachment {
         transfer_id: u64,
         file_name: String,
@@ -49,10 +54,19 @@ pub enum HostAction {
     },
     UpdateLocalMuteState { muted: bool, deafened: bool },
     KickPeer(PeerId),
+    RespondJoinRequest {
+        request_id: u64,
+        decision: KnockDecision,
+    },
     UpdateAccessLists {
         trusted: Vec<TrustedPeer>,
         banned: Vec<BannedPeer>,
     },
+}
+
+struct PendingKnock {
+    node_id: String,
+    reply_tx: tokio::sync::oneshot::Sender<KnockDecision>,
 }
 
 pub struct HostLaunchParams {
@@ -113,6 +127,7 @@ struct RoomState {
     host_info: PeerInfo,
     peers: HashMap<PeerId, ConnectedPeer>,
     next_peer_id: PeerId,
+    chat_owners: HashMap<u64, String>,
 }
 
 impl RoomState {
@@ -151,10 +166,17 @@ pub async fn run_host_session(
 ) {
     let emit: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(emit);
 
-    // Derive Argon2id PSK in blocking pool concurrently with iroh Endpoint bind (never block UI).
+    // Derive Argon2id PSK in blocking pool concurrently with iroh Endpoint bind (only when password is set).
     let room_salt = generate_salt();
     let password = params.password;
-    let psk_fut = tokio::task::spawn_blocking(move || derive_room_psk(&password, &room_salt));
+    let password_required = !password.is_empty();
+    let psk_fut = tokio::task::spawn_blocking(move || {
+        if password.is_empty() {
+            Ok([0u8; 32])
+        } else {
+            derive_room_psk(&password, &room_salt)
+        }
+    });
 
     let custom_relay_parsed = params
         .custom_relay_url
@@ -234,12 +256,17 @@ pub async fn run_host_session(
         host_info,
         peers: HashMap::new(),
         next_peer_id: 2,
+        chat_owners: HashMap::new(),
     }));
 
     let access = Arc::new(RwLock::new(AccessList {
         trusted: params.trusted_peers,
         banned: params.banned_peers,
     }));
+    let pending_knocks: Arc<RwLock<HashMap<u64, PendingKnock>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let next_knock_id = Arc::new(AtomicU64::new(1));
+    let next_msg_id = Arc::new(AtomicU64::new(0x8000_0000_0000_0000));
 
     emit(AppEvent::SessionChanged(SessionState::Hosting {
         room_code: room_code.clone(),
@@ -289,10 +316,12 @@ pub async fn run_host_session(
         });
     }
 
-    // Task: handle local Host UI actions (chat send, mute/deafen, kick/ban, access list updates).
+    // Task: handle local Host UI actions (chat send/delete, mute/deafen, kick/ban, knock decisions, access lists).
     {
         let state = state.clone();
         let access = access.clone();
+        let pending_knocks = pending_knocks.clone();
+        let next_msg_id = next_msg_id.clone();
         let emit = emit.clone();
         let host_deafened = host_deafened.clone();
         let cancel = cancel.clone();
@@ -306,15 +335,21 @@ pub async fn run_host_session(
                             HostAction::SendChat(raw_text) => {
                                 if let Some(text) = sanitize_chat_text(&raw_text) {
                                     let ts = unix_ms();
+                                    let msg_id = next_msg_id.fetch_add(1, Ordering::Relaxed);
                                     let sender_name;
+                                    let sender_node_id;
                                     let txs: Vec<mpsc::Sender<ControlMessage>>;
                                     {
-                                        let guard = state.read().await;
+                                        let mut guard = state.write().await;
                                         sender_name = guard.host_info.username.clone();
+                                        sender_node_id = guard.host_info.endpoint_id.clone();
+                                        guard.chat_owners.insert(msg_id, sender_node_id.clone());
                                         txs = guard.peers.values().map(|p| p.ctrl_tx.clone()).collect();
                                     }
                                     let bcast = ControlMessage::ChatBroadcast {
+                                        msg_id,
                                         sender_id: HOST_PEER_ID,
+                                        sender_node_id: sender_node_id.clone(),
                                         sender_name: sender_name.clone(),
                                         text: text.clone(),
                                         sent_at_unix_ms: ts,
@@ -323,11 +358,30 @@ pub async fn run_host_session(
                                         let _ = tx.try_send(bcast.clone());
                                     }
                                     emit(AppEvent::ChatReceived(ChatEntry::User {
+                                        msg_id,
                                         sender_id: HOST_PEER_ID,
+                                        sender_node_id,
                                         sender_name,
                                         text,
                                         sent_at_unix_ms: ts,
                                     }));
+                                }
+                            }
+                            HostAction::DeleteMessage { msg_id } => {
+                                let txs_opt: Option<Vec<mpsc::Sender<ControlMessage>>> = {
+                                    let mut guard = state.write().await;
+                                    if guard.chat_owners.remove(&msg_id).is_some() {
+                                        Some(guard.peers.values().map(|p| p.ctrl_tx.clone()).collect())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(txs) = txs_opt {
+                                    let bcast = ControlMessage::DeleteMessage { msg_id };
+                                    for tx in txs {
+                                        let _ = tx.try_send(bcast.clone());
+                                    }
+                                    emit(AppEvent::MessageDeleted { msg_id });
                                 }
                             }
                             HostAction::UpdateLocalMuteState { muted, deafened } => {
@@ -402,6 +456,16 @@ pub async fn run_host_session(
                                 acc.trusted = trusted;
                                 acc.banned = banned;
                             }
+                            HostAction::RespondJoinRequest { request_id, decision } => {
+                                let pending = {
+                                    let mut pk = pending_knocks.write().await;
+                                    pk.remove(&request_id)
+                                };
+                                if let Some(entry) = pending {
+                                    let _ = entry.reply_tx.send(decision);
+                                }
+                                emit(AppEvent::JoinRequestCleared { request_id });
+                            }
                             HostAction::SendAttachment {
                                 transfer_id,
                                 file_name,
@@ -420,15 +484,18 @@ pub async fn run_host_session(
                                 }
                                 let clean_file = sanitize_file_name(&file_name);
                                 let ts = unix_ms();
-                                let (sender_name, peer_conns) = {
-                                    let guard = state.read().await;
+                                let (sender_name, sender_node_id, peer_conns) = {
+                                    let mut guard = state.write().await;
+                                    let node_id = guard.host_info.endpoint_id.clone();
+                                    guard.chat_owners.insert(transfer_id, node_id.clone());
                                     let conns: Vec<Connection> =
                                         guard.peers.values().map(|p| p.conn.clone()).collect();
-                                    (guard.host_info.username.clone(), conns)
+                                    (guard.host_info.username.clone(), node_id, conns)
                                 };
                                 let header = FileStreamHeader {
                                     transfer_id,
                                     sender_id: HOST_PEER_ID,
+                                    sender_node_id: sender_node_id.clone(),
                                     sender_name: sender_name.clone(),
                                     file_name: clean_file.clone(),
                                     mime_type: mime_type.clone(),
@@ -440,6 +507,7 @@ pub async fn run_host_session(
                                 emit(AppEvent::AttachmentCompleted {
                                     transfer_id,
                                     sender_id: HOST_PEER_ID,
+                                    sender_node_id,
                                     sender_name,
                                     file_name: clean_file.clone(),
                                     mime_type,
@@ -576,6 +644,9 @@ pub async fn run_host_session(
 
                 let state = state.clone();
                 let access = access.clone();
+                let pending_knocks = pending_knocks.clone();
+                let next_knock_id = next_knock_id.clone();
+                let next_msg_id = next_msg_id.clone();
                 let emit = emit.clone();
                 let voice_in_tx = voice_in_tx.clone();
                 let voice_pkts_sec = voice_pkts_sec.clone();
@@ -588,9 +659,13 @@ pub async fn run_host_session(
                         permit,
                         room_salt,
                         room_psk,
+                        password_required,
                         host_endpoint_bytes,
                         state,
                         access,
+                        pending_knocks,
+                        next_knock_id,
+                        next_msg_id,
                         emit,
                         voice_in_tx,
                         voice_pkts_sec,
@@ -629,6 +704,11 @@ enum AuthBranchResult {
         muted: bool,
         deafened: bool,
     },
+    KnockPending {
+        username: String,
+        muted: bool,
+        deafened: bool,
+    },
     Banned,
 }
 
@@ -638,9 +718,13 @@ async fn handle_incoming_peer(
     permit: tokio::sync::OwnedSemaphorePermit,
     room_salt: [u8; 16],
     room_psk: [u8; 32],
+    password_required: bool,
     host_endpoint_bytes: [u8; 32],
     state: Arc<RwLock<RoomState>>,
     access: Arc<RwLock<AccessList>>,
+    pending_knocks: Arc<RwLock<HashMap<u64, PendingKnock>>>,
+    next_knock_id: Arc<AtomicU64>,
+    next_msg_id: Arc<AtomicU64>,
     emit: Arc<dyn Fn(AppEvent) + Send + Sync>,
     voice_in_tx: mpsc::Sender<Bytes>,
     voice_pkts_sec: Arc<AtomicU64>,
@@ -694,7 +778,7 @@ async fn handle_incoming_peer(
                 )),
                 _ => bail!("expected TrustedJoin from trusted peer"),
             }
-        } else {
+        } else if password_required {
             let challenge = generate_challenge();
             write_control_message(
                 &mut send_stream,
@@ -729,6 +813,30 @@ async fn handle_incoming_peer(
                     },
                 )),
                 _ => bail!("expected AuthResponse"),
+            }
+        } else {
+            write_control_message(&mut send_stream, &ControlMessage::KnockPrompt).await?;
+            let resp = read_control_message(&mut recv_stream)
+                .await?
+                .context("EOF before KnockRequest")?;
+
+            match resp {
+                ControlMessage::KnockRequest {
+                    username,
+                    muted,
+                    deafened,
+                } => Ok((
+                    conn,
+                    send_stream,
+                    recv_stream,
+                    client_id,
+                    AuthBranchResult::KnockPending {
+                        username,
+                        muted,
+                        deafened,
+                    },
+                )),
+                _ => bail!("expected KnockRequest"),
             }
         }
     })
@@ -800,6 +908,137 @@ async fn handle_incoming_peer(
                 });
             }
             (username, muted, deafened)
+        }
+        AuthBranchResult::KnockPending {
+            username,
+            muted,
+            deafened,
+        } => {
+            let clean_knock_name = sanitize_username(&username);
+            let client_node_id = client_id.to_string();
+
+            {
+                let guard = state.read().await;
+                if guard.peers.len() + 1 >= MAX_ROOM_PEERS {
+                    drop(guard);
+                    let _ = write_control_message(
+                        &mut send_stream,
+                        &ControlMessage::JoinReject {
+                            reason: "Room is full (max 16 peers)".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send_stream.finish();
+                    tokio::time::sleep(AUTH_FAIL_DELAY).await;
+                    conn.close(2u32.into(), b"room full");
+                    bail!("room full");
+                }
+            }
+
+            let req_id = next_knock_id.fetch_add(1, Ordering::Relaxed);
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<KnockDecision>();
+
+            {
+                let mut pk = pending_knocks.write().await;
+                let superseded: Vec<u64> = pk
+                    .iter()
+                    .filter(|(_, p)| p.node_id == client_node_id)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for old_id in superseded {
+                    pk.remove(&old_id);
+                    emit(AppEvent::JoinRequestCleared { request_id: old_id });
+                }
+                if pk.len() >= MAX_PENDING_KNOCKS {
+                    drop(pk);
+                    let _ = write_control_message(
+                        &mut send_stream,
+                        &ControlMessage::JoinReject {
+                            reason: "Too many pending join requests".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send_stream.finish();
+                    tokio::time::sleep(AUTH_FAIL_DELAY).await;
+                    conn.close(2u32.into(), b"knock queue full");
+                    bail!("pending knock queue full");
+                }
+                pk.insert(
+                    req_id,
+                    PendingKnock {
+                        node_id: client_node_id.clone(),
+                        reply_tx,
+                    },
+                );
+            }
+
+            emit(AppEvent::JoinRequestReceived {
+                request_id: req_id,
+                node_id: client_node_id.clone(),
+                username: clean_knock_name.clone(),
+            });
+
+            let decision = tokio::select! {
+                _ = cancel.cancelled() => {
+                    pending_knocks.write().await.remove(&req_id);
+                    emit(AppEvent::JoinRequestCleared { request_id: req_id });
+                    let _ = write_control_message(&mut send_stream, &ControlMessage::JoinReject {
+                        reason: "Host closed the room".to_string(),
+                    }).await;
+                    let _ = send_stream.finish();
+                    conn.close(0u32.into(), b"host closed");
+                    return Ok(());
+                }
+                _ = read_control_message(&mut recv_stream) => {
+                    pending_knocks.write().await.remove(&req_id);
+                    emit(AppEvent::JoinRequestCleared { request_id: req_id });
+                    conn.close(0u32.into(), b"peer cancelled");
+                    return Ok(());
+                }
+                dec = reply_rx => match dec {
+                    Ok(d) => d,
+                    Err(_) => {
+                        let _ = write_control_message(&mut send_stream, &ControlMessage::JoinReject {
+                            reason: "Request superseded".to_string(),
+                        }).await;
+                        let _ = send_stream.finish();
+                        conn.close(0u32.into(), b"superseded");
+                        return Ok(());
+                    }
+                }
+            };
+
+            match decision {
+                KnockDecision::Reject => {
+                    let _ = write_control_message(
+                        &mut send_stream,
+                        &ControlMessage::JoinReject {
+                            reason: "Request declined by host".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send_stream.finish();
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    conn.close(1u32.into(), b"declined");
+                    bail!("host declined join request for {}", client_id.fmt_short());
+                }
+                KnockDecision::Accept => {
+                    info!("Host accepted knock from {}", client_id.fmt_short());
+                    (username, muted, deafened)
+                }
+                KnockDecision::AcceptAndTrust => {
+                    info!("Host accepted & trusted {}", client_id.fmt_short());
+                    {
+                        let mut acc = access.write().await;
+                        acc.trust(client_node_id, clean_knock_name);
+                        emit(AppEvent::AccessListsUpdated {
+                            trusted_peers: acc.trusted.clone(),
+                            banned_peers: acc.banned.clone(),
+                        });
+                    }
+                    (username, muted, deafened)
+                }
+            }
         }
     };
 
@@ -941,12 +1180,14 @@ async fn handle_incoming_peer(
     });
 
     // Dedicated unidirectional QUIC stream listener for file/image attachments
+    let client_node_id_str = client_id.to_string();
     let uni_cancel = cancel.child_token();
     let uni_handle = tokio::spawn({
         let conn = conn.clone();
         let state = state.clone();
         let emit = emit.clone();
         let sender_name = clean_name.clone();
+        let sender_node_id = client_node_id_str.clone();
         let uni_cancel = uni_cancel.clone();
         async move {
             loop {
@@ -958,9 +1199,11 @@ async fn handle_incoming_peer(
                                 let state = state.clone();
                                 let emit = emit.clone();
                                 let sender_name = sender_name.clone();
+                                let sender_node_id = sender_node_id.clone();
                                 tokio::spawn(async move {
                                     handle_host_incoming_file(
                                         peer_id,
+                                        sender_node_id,
                                         sender_name,
                                         recv,
                                         state,
@@ -979,9 +1222,11 @@ async fn handle_incoming_peer(
 
     let leave_reason = control_reader_loop(
         peer_id,
+        &client_node_id_str,
         &clean_name,
         &mut recv_stream,
         &state,
+        &next_msg_id,
         &emit,
         &cancel,
     )
@@ -1001,6 +1246,7 @@ async fn handle_incoming_peer(
 
 async fn handle_host_incoming_file(
     sender_id: PeerId,
+    verified_sender_node_id: String,
     verified_sender_name: String,
     mut recv: RecvStream,
     state: Arc<RwLock<RoomState>>,
@@ -1015,12 +1261,29 @@ async fn handle_host_incoming_file(
     };
     // Enforce verified sender metadata rather than trusting client header fields.
     header.sender_id = sender_id;
+    header.sender_node_id = verified_sender_node_id.clone();
     header.sender_name = verified_sender_name;
+    {
+        let mut guard = state.write().await;
+        if let Some(existing_owner) = guard.chat_owners.get(&header.transfer_id) {
+            if existing_owner != &verified_sender_node_id {
+                warn!(
+                    "Rejected spoofed attachment transfer_id={} from peer {}",
+                    header.transfer_id, sender_id
+                );
+                return;
+            }
+        }
+        guard
+            .chat_owners
+            .insert(header.transfer_id, verified_sender_node_id);
+    }
     let kind: AttachmentKind = header.kind.into();
 
     emit(AppEvent::AttachmentProgress {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
+        sender_node_id: header.sender_node_id.clone(),
         sender_name: header.sender_name.clone(),
         file_name: header.file_name.clone(),
         mime_type: header.mime_type.clone(),
@@ -1035,6 +1298,7 @@ async fn handle_host_incoming_file(
         emit(AppEvent::AttachmentProgress {
             transfer_id: header_ref.transfer_id,
             sender_id: header_ref.sender_id,
+            sender_node_id: header_ref.sender_node_id.clone(),
             sender_name: header_ref.sender_name.clone(),
             file_name: header_ref.file_name.clone(),
             mime_type: header_ref.mime_type.clone(),
@@ -1061,6 +1325,7 @@ async fn handle_host_incoming_file(
     emit(AppEvent::AttachmentCompleted {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
+        sender_node_id: header.sender_node_id.clone(),
         sender_name: header.sender_name.clone(),
         file_name: header.file_name.clone(),
         mime_type: header.mime_type.clone(),
@@ -1113,11 +1378,14 @@ async fn control_writer_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn control_reader_loop(
     peer_id: PeerId,
+    peer_node_id: &str,
     username: &str,
     recv_stream: &mut RecvStream,
     state: &Arc<RwLock<RoomState>>,
+    next_msg_id: &Arc<AtomicU64>,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
     cancel: &CancellationToken,
 ) -> LeaveReason {
@@ -1153,13 +1421,17 @@ async fn control_reader_loop(
                     Ok(Some(ControlMessage::ChatSend { text })) => {
                         if let Some(clean) = sanitize_chat_text(&text) {
                             let ts = unix_ms();
+                            let msg_id = next_msg_id.fetch_add(1, Ordering::Relaxed);
                             let txs: Vec<mpsc::Sender<ControlMessage>>;
                             {
-                                let guard = state.read().await;
+                                let mut guard = state.write().await;
+                                guard.chat_owners.insert(msg_id, peer_node_id.to_string());
                                 txs = guard.peers.values().map(|p| p.ctrl_tx.clone()).collect();
                             }
                             let bcast = ControlMessage::ChatBroadcast {
+                                msg_id,
                                 sender_id: peer_id,
+                                sender_node_id: peer_node_id.to_string(),
                                 sender_name: username.to_string(),
                                 text: clean.clone(),
                                 sent_at_unix_ms: ts,
@@ -1168,11 +1440,37 @@ async fn control_reader_loop(
                                 let _ = tx.try_send(bcast.clone());
                             }
                             emit(AppEvent::ChatReceived(ChatEntry::User {
+                                msg_id,
                                 sender_id: peer_id,
+                                sender_node_id: peer_node_id.to_string(),
                                 sender_name: username.to_string(),
                                 text: clean,
                                 sent_at_unix_ms: ts,
                             }));
+                        }
+                    }
+                    Ok(Some(ControlMessage::DeleteMessage { msg_id })) => {
+                        let txs_opt: Option<Vec<mpsc::Sender<ControlMessage>>> = {
+                            let mut guard = state.write().await;
+                            let authorized = guard
+                                .chat_owners
+                                .get(&msg_id)
+                                .is_some_and(|owner| owner == peer_node_id);
+                            if authorized {
+                                guard.chat_owners.remove(&msg_id);
+                                Some(guard.peers.values().map(|p| p.ctrl_tx.clone()).collect())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(txs) = txs_opt {
+                            let bcast = ControlMessage::DeleteMessage { msg_id };
+                            for tx in txs {
+                                let _ = tx.try_send(bcast.clone());
+                            }
+                            emit(AppEvent::MessageDeleted { msg_id });
+                        } else {
+                            debug!("Ignored unauthorized/unknown DeleteMessage msg_id={msg_id} from peer {peer_id}");
                         }
                     }
                     Ok(Some(ControlMessage::Disconnect)) | Ok(None) => {

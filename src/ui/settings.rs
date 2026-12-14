@@ -4,9 +4,9 @@ use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, VoiceMode};
 use crate::net::events::AudioDeviceStatus;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_github_icon, ACCENT_CYAN, ACCENT_EMERALD, AMBER_WARN, APP_VERSION, BG_ELEVATED, BG_MAIN,
-    BG_SIDEBAR, BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, DEVELOPER_URL, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_github_icon, ACCENT_CYAN, ACCENT_EMERALD, AMBER_WARN, APP_VERSION, BG_MAIN, BG_SIDEBAR,
+    BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, DEVELOPER_URL, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 pub struct SettingsModalState {
@@ -19,6 +19,8 @@ pub struct SettingsModalState {
     pub hotkey_warning: Option<String>,
     pub mic_test_enabled: bool,
     pub recording_ptt_bind: bool,
+    pub recording_mute_bind: bool,
+    pub recording_deafen_bind: bool,
 }
 
 impl SettingsModalState {
@@ -33,6 +35,8 @@ impl SettingsModalState {
             hotkey_warning: None,
             mic_test_enabled: false,
             recording_ptt_bind: false,
+            recording_mute_bind: false,
+            recording_deafen_bind: false,
         }
     }
 }
@@ -53,6 +57,7 @@ pub fn render_settings_modal(
     mic_level_db: f32,
     local_speaking: bool,
     captured_ptt_bind: Option<Option<String>>,
+    captured_global_bind: Option<Option<String>>,
 ) -> SettingsAction {
     if !state.open {
         return SettingsAction::None;
@@ -66,13 +71,40 @@ pub fn render_settings_modal(
             state.recording_ptt_bind = false;
         }
     }
+    if state.recording_mute_bind {
+        if let Some(res) = captured_global_bind.clone() {
+            if let Some(combo) = res {
+                state.draft_config.hotkeys.toggle_mute = combo;
+            }
+            state.recording_mute_bind = false;
+        }
+    }
+    if state.recording_deafen_bind {
+        if let Some(res) = captured_global_bind {
+            if let Some(combo) = res {
+                state.draft_config.hotkeys.toggle_deafen = combo;
+            }
+            state.recording_deafen_bind = false;
+        }
+    }
 
+    let any_recording =
+        state.recording_ptt_bind || state.recording_mute_bind || state.recording_deafen_bind;
     let mut action = SettingsAction::None;
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 64.0).clamp(440.0, 560.0);
-    let modal_h = (screen.height() - 64.0).clamp(380.0, 620.0);
-    let inner_w = (modal_w - 40.0).max(360.0);
-    let inner_h = (modal_h - 32.0).max(300.0);
+    let (modal_w, modal_h) = if screen.width() >= 520.0 && screen.height() >= 580.0 {
+        (
+            (screen.width() - 64.0).clamp(440.0, 560.0),
+            (screen.height() - 64.0).clamp(380.0, 620.0),
+        )
+    } else {
+        (
+            (screen.width() - 24.0).clamp(320.0, 560.0),
+            (screen.height() - 24.0).clamp(340.0, 620.0),
+        )
+    };
+    let inner_w = (modal_w - 40.0).max(280.0);
+    let inner_h = (modal_h - 32.0).max(280.0);
 
     // Subtle dim backdrop so modal separation stays crisp over both Lobby and Room UI
     egui::Area::new(egui::Id::new("ekip_settings_backdrop"))
@@ -85,12 +117,12 @@ pub fn render_settings_modal(
                 Rounding::ZERO,
                 Color32::from_rgba_unmultiplied(8, 10, 14, 155),
             );
-            if bg_resp.clicked() && !state.recording_ptt_bind {
+            if bg_resp.clicked() && !any_recording {
                 action = SettingsAction::Close;
             }
         });
 
-    if !state.recording_ptt_bind && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !any_recording && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action = SettingsAction::Close;
     }
 
@@ -640,21 +672,69 @@ pub fn render_settings_modal(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Toggle Mute:").color(TEXT_SECONDARY));
                         ui.add_sized(
-                            [180.0, 26.0],
+                            [165.0, 26.0],
                             egui::TextEdit::singleline(&mut state.draft_config.hotkeys.toggle_mute)
-                                .hint_text("Ctrl+Shift+M"),
+                                .hint_text("Ctrl+Shift+M or +"),
                         );
+                        let lbl = if state.recording_mute_bind {
+                            "Press keys..."
+                        } else {
+                            "Bind"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(11.5).color(if state.recording_mute_bind {
+                                BG_MAIN
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(if state.recording_mute_bind {
+                            AMBER_WARN
+                        } else {
+                            BG_SIDEBAR
+                        })
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(72.0, 26.0));
+                        if ui.add(btn).clicked() {
+                            state.recording_mute_bind = !state.recording_mute_bind;
+                            state.recording_deafen_bind = false;
+                            state.recording_ptt_bind = false;
+                        }
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Toggle Deafen:").color(TEXT_SECONDARY));
                         ui.add_sized(
-                            [180.0, 26.0],
+                            [165.0, 26.0],
                             egui::TextEdit::singleline(
                                 &mut state.draft_config.hotkeys.toggle_deafen,
                             )
-                            .hint_text("Ctrl+Shift+D"),
+                            .hint_text("Ctrl+Shift+D or Numpad+"),
                         );
+                        let lbl = if state.recording_deafen_bind {
+                            "Press keys..."
+                        } else {
+                            "Bind"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(lbl).size(11.5).color(if state.recording_deafen_bind {
+                                BG_MAIN
+                            } else {
+                                TEXT_PRIMARY
+                            }),
+                        )
+                        .fill(if state.recording_deafen_bind {
+                            AMBER_WARN
+                        } else {
+                            BG_SIDEBAR
+                        })
+                        .rounding(Rounding::same(5.0))
+                        .min_size(Vec2::new(72.0, 26.0));
+                        if ui.add(btn).clicked() {
+                            state.recording_deafen_bind = !state.recording_deafen_bind;
+                            state.recording_mute_bind = false;
+                            state.recording_ptt_bind = false;
+                        }
                     });
 
                     ui.add_space(14.0);

@@ -4,15 +4,23 @@ use std::path::PathBuf;
 use egui::{Align, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use image::ImageEncoder;
 
+use crate::diagnostics::{phase as hb_phase, UiHeartbeat};
 use crate::net::events::{AttachmentInfo, AttachmentKind, ChatEntry, PeerDisplay, SessionState};
 use crate::protocol::file_transfer::{format_bytes, AttachmentCache};
-use crate::ui::bidi::{contains_arabic_or_persian, format_display_text};
+use crate::ui::bidi::{format_display_text, format_editor_text};
 use crate::ui::icons::{
-    draw_file_icon, draw_paperclip_icon, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_TEAL_TEXT,
-    BG_CARD_HOVER, BG_ELEVATED, BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE, HOST_BADGE_BG,
-    HOST_BADGE_BORDER, HOST_BADGE_TEXT, TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_file_icon, draw_paperclip_icon, draw_trash_icon, ACCENT_CYAN, ACCENT_EMERALD,
+    ACCENT_TEAL_TEXT, AMBER_WARN, BG_CARD_HOVER, BG_ELEVATED, BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE,
+    DANGER_RED, HOST_BADGE_BG, HOST_BADGE_BORDER, HOST_BADGE_TEXT, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::ui::sidebar::avatar_color;
+
+const SELF_BUBBLE_BG: Color32 = Color32::from_rgb(0x12, 0x2B, 0x28);
+const SELF_BUBBLE_BORDER: Color32 = Color32::from_rgba_premultiplied(4, 41, 28, 56);
+const SELF_BUBBLE_TS: Color32 = Color32::from_rgb(0x74, 0xA8, 0x9F);
+const PEER_BUBBLE_BG: Color32 = BG_ELEVATED;
+const PEER_BUBBLE_BORDER: Color32 = BORDER_SUBTLE;
 
 pub struct StagedImage {
     pub file_name: String,
@@ -62,15 +70,21 @@ pub enum ChatAction {
         bytes: Vec<u8>,
     },
     SaveAttachmentAs(u64),
+    DeleteMessage(u64),
+    CancelPendingJoin,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_chat_area(
     ui: &mut egui::Ui,
     state: &mut ChatUiState,
     session: &SessionState,
+    is_local_host: bool,
+    local_node_id: &str,
     peers: &[PeerDisplay],
     messages: &[ChatEntry],
     attachment_cache: &AttachmentCache,
+    heartbeat: Option<&UiHeartbeat>,
 ) -> ChatAction {
     let mut action = ChatAction::None;
 
@@ -98,12 +112,10 @@ pub fn render_chat_area(
         action = ChatAction::SendPaths(dropped_paths);
     }
 
-    let show_rtl_preview = contains_arabic_or_persian(&state.draft);
     let show_staged = state.staged_image.is_some();
     let header_h = 34.0;
-    let preview_h = if show_rtl_preview { 34.0 } else { 0.0 };
     let staged_h = if show_staged { 66.0 } else { 0.0 };
-    let input_bar_h = 64.0 + preview_h + staged_h;
+    let input_bar_h = 62.0 + staged_h;
     let feed_h = (ui.available_height() - header_h - input_bar_h).max(80.0);
 
     // Top section header: GROUP TEXT CHAT
@@ -130,11 +142,63 @@ pub fn render_chat_area(
     }
 
     // Message feed area
+    if let Some(hb) = heartbeat {
+        hb.set_phase(hb_phase::UI_CHAT_FEED);
+    }
     let feed_rect = Rect::from_min_size(
         Pos2::new(rect.left(), rect.top() + header_h),
         Vec2::new(rect.width(), feed_h),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(feed_rect), |ui| {
+        if matches!(session, SessionState::WaitingForApproval) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(350));
+            ui.vertical_centered(|ui| {
+                ui.add_space(((feed_rect.height() - 170.0) * 0.42).max(24.0));
+                egui::Frame::none()
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, AMBER_WARN))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::symmetric(24.0, 20.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(380.0);
+                        ui.vertical_centered(|ui| {
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Waiting for Host approval...")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "This room has no password. Waiting for the host to accept your join request.",
+                                )
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(14.0);
+                            let cancel_btn = egui::Button::new(
+                                RichText::new("Cancel")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_SIDEBAR)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(104.0, 32.0));
+                            if ui.add(cancel_btn).clicked() {
+                                action = ChatAction::CancelPendingJoin;
+                            }
+                        });
+                    });
+            });
+            return;
+        }
+
         let scroll_output = egui::ScrollArea::vertical()
             .id_salt("ekip_chat_scroll")
             .auto_shrink([false, false])
@@ -144,7 +208,7 @@ pub fn render_chat_area(
 
                 let top_banner = match session {
                     SessionState::Hosting { .. } => {
-                        "Room is live! Share Room Code & Password with your ekip."
+                        "Room is live! Share EkipID (and Password, if set) with your ekip."
                     }
                     SessionState::Connected { .. } => {
                         "Connected to Ekip voice & text room. Chat clears automatically when session ends."
@@ -164,14 +228,17 @@ pub fn render_chat_area(
                     );
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
+                // Group consecutive messages from the same sender within 2 minutes (120,000 ms).
+                let mut prev_sender: Option<(u16, &str, u64)> = None;
                 for entry in messages {
                     match entry {
                         ChatEntry::System {
                             text,
                             sent_at_unix_ms,
                         } => {
+                            prev_sender = None;
                             let ts = format_local_hhmm(*sent_at_unix_ms);
                             render_system_notice_banner(
                                 ui,
@@ -180,40 +247,80 @@ pub fn render_chat_area(
                             );
                         }
                         ChatEntry::User {
+                            msg_id,
                             sender_id,
+                            sender_node_id,
                             sender_name,
                             text,
                             sent_at_unix_ms,
                         } => {
+                            let grouped = prev_sender.is_some_and(|(pid, pnode, pts)| {
+                                pid == *sender_id
+                                    && pnode == sender_node_id.as_str()
+                                    && *sent_at_unix_ms >= pts
+                                    && sent_at_unix_ms.saturating_sub(pts) <= 120_000
+                            });
+                            prev_sender =
+                                Some((*sender_id, sender_node_id.as_str(), *sent_at_unix_ms));
+
+                            let is_self =
+                                !local_node_id.is_empty() && local_node_id == sender_node_id;
                             let is_host = peers
                                 .iter()
                                 .find(|p| p.peer_id == *sender_id)
                                 .is_some_and(|p| p.is_host);
-                            render_chat_message_card(
+                            let can_delete = is_local_host || is_self;
+                            ui.add_space(if grouped { 2.0 } else { 8.0 });
+                            if render_chat_message_card(
                                 ui,
+                                *msg_id,
+                                is_self,
                                 sender_name,
                                 is_host,
+                                can_delete,
+                                grouped,
                                 text,
                                 *sent_at_unix_ms,
                                 feed_rect.width(),
-                            );
+                            ) {
+                                action = ChatAction::DeleteMessage(*msg_id);
+                            }
                         }
                         ChatEntry::Attachment {
+                            msg_id,
                             sender_id,
+                            sender_node_id,
                             sender_name,
                             caption: _,
                             attachment,
                             sent_at_unix_ms,
                         } => {
+                            let grouped = prev_sender.is_some_and(|(pid, pnode, pts)| {
+                                pid == *sender_id
+                                    && pnode == sender_node_id.as_str()
+                                    && *sent_at_unix_ms >= pts
+                                    && sent_at_unix_ms.saturating_sub(pts) <= 120_000
+                            });
+                            prev_sender =
+                                Some((*sender_id, sender_node_id.as_str(), *sent_at_unix_ms));
+
+                            let is_self =
+                                !local_node_id.is_empty() && local_node_id == sender_node_id;
                             let is_host = peers
                                 .iter()
                                 .find(|p| p.peer_id == *sender_id)
                                 .is_some_and(|p| p.is_host);
+                            let can_delete = is_local_host || is_self;
+                            ui.add_space(if grouped { 2.0 } else { 8.0 });
                             if let Some(att_act) = render_attachment_card(
                                 ui,
                                 state,
+                                *msg_id,
+                                is_self,
                                 sender_name,
                                 is_host,
+                                can_delete,
+                                grouped,
                                 attachment,
                                 *sent_at_unix_ms,
                                 feed_rect.width(),
@@ -286,6 +393,9 @@ pub fn render_chat_area(
     });
 
     // Bottom input bar
+    if let Some(hb) = heartbeat {
+        hb.set_phase(hb_phase::UI_CHAT_INPUT);
+    }
     let bar_rect = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - input_bar_h),
         Pos2::new(rect.right(), rect.bottom()),
@@ -296,10 +406,12 @@ pub fn render_chat_area(
         Stroke::new(1.0_f32, BORDER_SUBTLE),
     );
 
+    let input_enabled = !matches!(session, SessionState::WaitingForApproval);
     ui.allocate_new_ui(
         egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(16.0, 10.0))),
         |ui| {
-            // Clipboard screenshot preview bar
+            ui.add_enabled_ui(input_enabled, |ui| {
+                // Clipboard screenshot preview bar
             let mut clear_staged = false;
             if let Some(staged) = &state.staged_image {
                 egui::Frame::none()
@@ -369,74 +481,86 @@ pub fn render_chat_area(
                 state.staged_image = None;
             }
 
-            if show_rtl_preview {
-                let shaped_preview = format_display_text(&state.draft);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let send_btn_w = 78.0;
+                let row_h = 40.0;
+                let pill_w = (ui.available_width() - send_btn_w - 8.0).max(120.0);
+
+                // Unified input container: paperclip integrated inside left + borderless TextEdit
+                let mut enter_pressed = false;
+                let mut edit_resp_opt: Option<egui::Response> = None;
+
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(0x14, 0x19, 0x24))
+                    .fill(BG_ELEVATED)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(6.0, 0.0))
                     .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("RTL:")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(ACCENT_TEAL_TEXT),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(shaped_preview)
-                                        .size(12.5)
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
+                        ui.set_width((pill_w - 12.0).max(108.0));
+                        ui.set_height(row_h);
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            // Paperclip button integrated inside left side of input container
+                            let (clip_rect, clip_resp) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                            if ui.is_rect_visible(clip_rect) {
+                                if clip_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        clip_rect,
+                                        Rounding::same(7.0),
+                                        BG_CARD_HOVER,
+                                    );
+                                }
+                                draw_paperclip_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(clip_rect.center(), Vec2::splat(17.0)),
+                                    if clip_resp.hovered() {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    },
+                                );
+                            }
+                            if clip_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Attach file or image (max 50 MB)")
+                                .clicked()
+                            {
+                                action = ChatAction::PickFileToSend;
+                            }
+
+                            let edit_w = (ui.available_width() - 4.0).max(60.0);
+                            let mut persian_layouter =
+                                |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                                    let shaped = format_editor_text(string);
+                                    let mut job = egui::text::LayoutJob::single_section(
+                                        shaped,
+                                        egui::TextFormat {
+                                            font_id: egui::TextStyle::Body.resolve(ui.style()),
+                                            color: TEXT_PRIMARY,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.wrap.max_width = wrap_width;
+                                    ui.fonts(|f| f.layout_job(job))
+                                };
+                            let edit = egui::TextEdit::singleline(&mut state.draft)
+                                .id(egui::Id::new("ekip_chat_input"))
+                                .frame(false)
+                                .hint_text("Message Ekip... (Ctrl+V to paste image)")
+                                .char_limit(500)
+                                .margin(egui::Margin::symmetric(6.0, 10.0))
+                                .desired_width(edit_w)
+                                .layouter(&mut persian_layouter);
+                            let resp = ui.add_sized([edit_w, row_h], edit);
+                            enter_pressed = resp.lost_focus()
+                                && ui
+                                    .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                            edit_resp_opt = Some(resp);
                         });
                     });
-                ui.add_space(6.0);
-            }
-
-            ui.horizontal(|ui| {
-                // Attach file paperclip button
-                let (clip_rect, clip_resp) =
-                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-                if ui.is_rect_visible(clip_rect) {
-                    ui.painter().rect(
-                        clip_rect,
-                        Rounding::same(8.0),
-                        if clip_resp.hovered() {
-                            BG_CARD_HOVER
-                        } else {
-                            BG_ELEVATED
-                        },
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
-                    );
-                    draw_paperclip_icon(
-                        ui.painter(),
-                        Rect::from_center_size(clip_rect.center(), Vec2::splat(20.0)),
-                        TEXT_PRIMARY,
-                    );
-                }
-                if clip_resp
-                    .on_hover_text("Attach file or image (max 50 MB)")
-                    .clicked()
-                {
-                    action = ChatAction::PickFileToSend;
-                }
-
-                let send_btn_w = 78.0;
-                let edit_w = (ui.available_width() - send_btn_w - 10.0).max(80.0);
-                let edit = egui::TextEdit::singleline(&mut state.draft)
-                    .hint_text("Message Ekip... (Ctrl+V to paste image)")
-                    .char_limit(500)
-                    .margin(egui::Margin::symmetric(12.0, 10.0))
-                    .desired_width(edit_w);
-                let resp = ui.add_sized([edit_w, 38.0], edit);
-
-                let enter_pressed = resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
 
                 let send_btn = egui::Button::new(
                     RichText::new("Send")
@@ -445,8 +569,9 @@ pub fn render_chat_area(
                         .color(BG_MAIN),
                 )
                 .fill(ACCENT_CYAN)
-                .rounding(Rounding::same(8.0))
-                .min_size(Vec2::new(send_btn_w, 38.0));
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(10.0))
+                .min_size(Vec2::new(send_btn_w, row_h));
 
                 let clicked_send = ui.add(send_btn).clicked();
 
@@ -467,68 +592,137 @@ pub fn render_chat_area(
                         state.scroll_to_bottom_requested = true;
                     }
                     if enter_pressed {
-                        resp.request_focus();
+                        if let Some(resp) = edit_resp_opt {
+                            resp.request_focus();
+                        }
                     }
                 }
+            });
             });
         },
     );
 
-    // Full-size Image Preview Modal
+    // Fullscreen Image Lightbox Overlay
     if let Some(modal_id) = state.modal_preview_transfer_id {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             state.modal_preview_transfer_id = None;
         } else if let Some(cached) = attachment_cache.get(modal_id) {
             if let Some(tex) = ensure_image_texture(ui.ctx(), state, modal_id, &cached.bytes) {
-                let mut open = true;
+                let screen = ui.ctx().screen_rect();
                 let file_title = cached.info.file_name.clone();
                 let size_str = format_bytes(cached.info.size_bytes);
                 let natural = tex.size_vec2();
-                let max_w = (ui.ctx().screen_rect().width() * 0.78).min(860.0).max(260.0);
-                let max_h = (ui.ctx().screen_rect().height() * 0.72).min(640.0).max(200.0);
-                let scale = (max_w / natural.x.max(1.0))
-                    .min(max_h / natural.y.max(1.0))
-                    .min(1.0);
-                let disp = natural * scale;
 
-                egui::Window::new(format!("Preview — {file_title}"))
-                    .open(&mut open)
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .frame(
-                        egui::Frame::window(&ui.ctx().style())
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(12.0))
-                            .inner_margin(egui::Margin::same(14.0)),
-                    )
+                let mut close_lightbox = false;
+                let mut save_clicked = false;
+
+                egui::Area::new(egui::Id::new("ekip_image_lightbox"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen.min)
                     .show(ui.ctx(), |ui| {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp))
-                                .rounding(Rounding::same(8.0)),
+                        ui.set_clip_rect(screen);
+                        let (bg_rect, bg_resp) =
+                            ui.allocate_exact_size(screen.size(), Sense::click());
+                        ui.painter().rect_filled(
+                            bg_rect,
+                            Rounding::ZERO,
+                            Color32::from_rgba_unmultiplied(8, 10, 14, 232),
                         );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{file_title}  ·  {size_str}"))
-                                    .size(12.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                let save_btn = egui::Button::new(
-                                    RichText::new("Save As...").strong().color(BG_MAIN),
-                                )
-                                .fill(ACCENT_CYAN)
-                                .rounding(Rounding::same(6.0));
-                                if ui.add(save_btn).clicked() {
-                                    action = ChatAction::SaveAttachmentAs(modal_id);
-                                }
+
+                        // Top header bar (file info on left, Save As... and Close X on right)
+                        let top_bar_h = 56.0;
+                        let top_bar_rect =
+                            Rect::from_min_size(screen.min, Vec2::new(screen.width(), top_bar_h));
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(top_bar_rect), |ui| {
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(18.0);
+                                ui.label(
+                                    RichText::new(format!("{file_title}  ·  {size_str}"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(18.0);
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("X")
+                                            .size(14.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(34.0, 32.0));
+                                    if ui
+                                        .add(close_btn)
+                                        .on_hover_text("Close (Esc)")
+                                        .clicked()
+                                    {
+                                        close_lightbox = true;
+                                    }
+
+                                    ui.add_space(8.0);
+
+                                    let save_btn = egui::Button::new(
+                                        RichText::new("Save As...")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(BG_MAIN),
+                                    )
+                                    .fill(ACCENT_CYAN)
+                                    .rounding(Rounding::same(8.0))
+                                    .min_size(Vec2::new(96.0, 32.0));
+                                    if ui.add(save_btn).clicked() {
+                                        save_clicked = true;
+                                    }
+                                });
                             });
                         });
+
+                        // Centered image scaled proportionally to fit the viewport
+                        let content_area = Rect::from_min_max(
+                            Pos2::new(screen.left() + 28.0, screen.top() + top_bar_h + 8.0),
+                            Pos2::new(screen.right() - 28.0, screen.bottom() - 28.0),
+                        );
+                        let avail_w = content_area.width().max(120.0);
+                        let avail_h = content_area.height().max(120.0);
+                        let scale = (avail_w / natural.x.max(1.0))
+                            .min(avail_h / natural.y.max(1.0))
+                            .min(1.5);
+                        let disp = natural * scale;
+                        let img_rect = Rect::from_center_size(content_area.center(), disp);
+
+                        ui.painter().rect(
+                            img_rect.expand(2.0),
+                            Rounding::same(8.0),
+                            Color32::from_rgb(0x0B, 0x0E, 0x14),
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
+
+                        let img_resp = ui
+                            .allocate_new_ui(egui::UiBuilder::new().max_rect(img_rect), |ui| {
+                                ui.add(
+                                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp))
+                                        .rounding(Rounding::same(8.0))
+                                        .sense(Sense::click()),
+                                )
+                            })
+                            .inner;
+
+                        if bg_resp.clicked()
+                            && !img_resp.hovered()
+                            && !ui.rect_contains_pointer(top_bar_rect)
+                        {
+                            close_lightbox = true;
+                        }
                     });
 
-                if !open {
+                if save_clicked {
+                    action = ChatAction::SaveAttachmentAs(modal_id);
+                }
+                if close_lightbox {
                     state.modal_preview_transfer_id = None;
                 }
             } else {
@@ -613,352 +807,469 @@ fn try_read_clipboard_image(ctx: &egui::Context) -> Option<StagedImage> {
 }
 
 fn render_system_notice_banner(ui: &mut egui::Ui, text: &str, feed_w: f32) {
-    let banner_w = (feed_w - 36.0).max(200.0);
+    let row_w = (feed_w - 36.0).max(200.0);
+    ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.add_space(18.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 18.0),
+            egui::Layout::top_down(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(format_display_text(text))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+    });
+    ui.add_space(3.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bubble_row(
+    ui: &mut egui::Ui,
+    hov_id: egui::Id,
+    feed_w: f32,
+    is_self: bool,
+    grouped: bool,
+    can_delete: bool,
+    sender_name: &str,
+    is_host: bool,
+    ts: &str,
+    content_w: f32,
+    add_body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut delete_clicked = false;
+    let prev_hovered = ui.memory(|m| m.data.get_temp::<bool>(hov_id).unwrap_or(false));
+    let row_w = (feed_w - 12.0).max(220.0);
+
+    let (fill, border, rounding, ts_col) = if is_self {
+        (
+            SELF_BUBBLE_BG,
+            SELF_BUBBLE_BORDER,
+            Rounding {
+                nw: 14.0,
+                ne: 14.0,
+                sw: 14.0,
+                se: 4.0,
+            },
+            SELF_BUBBLE_TS,
+        )
+    } else {
+        (
+            PEER_BUBBLE_BG,
+            PEER_BUBBLE_BORDER,
+            Rounding {
+                nw: 14.0,
+                ne: 14.0,
+                sw: 4.0,
+                se: 14.0,
+            },
+            TEXT_MUTED,
+        )
+    };
+
+    let render_bubble_frame = |ui: &mut egui::Ui| {
         egui::Frame::none()
-            .fill(Color32::from_rgb(0x13, 0x18, 0x21))
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(8.0))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .rounding(rounding)
             .inner_margin(egui::Margin::symmetric(12.0, 8.0))
             .show(ui, |ui| {
-                ui.set_width(banner_w - 24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(format_display_text(text))
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                    );
+                ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(content_w);
+                    if !is_self && !grouped {
+                        let shaped_name = format_display_text(sender_name);
+                        let name_col = if is_host {
+                            ACCENT_TEAL_TEXT
+                        } else {
+                            avatar_color(sender_name)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(&shaped_name)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(name_col),
+                            );
+                            if is_host {
+                                egui::Frame::none()
+                                    .fill(HOST_BADGE_BG)
+                                    .stroke(Stroke::new(1.0_f32, HOST_BADGE_BORDER))
+                                    .rounding(Rounding::same(4.0))
+                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("HOST")
+                                                .size(9.0)
+                                                .strong()
+                                                .color(HOST_BADGE_TEXT),
+                                        );
+                                    });
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+
+                    add_body(ui);
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(ts).size(10.0).color(ts_col));
+                        });
+                    });
                 });
             });
+    };
+
+    let render_delete_slot = |ui: &mut egui::Ui, clicked_out: &mut bool| {
+        if !can_delete {
+            return;
+        }
+        let (del_rect, del_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+        if prev_hovered || del_resp.hovered() {
+            let col = if del_resp.hovered() {
+                DANGER_RED
+            } else {
+                TEXT_SECONDARY
+            };
+            draw_trash_icon(ui.painter(), del_rect.shrink(3.5), col);
+        }
+        if del_resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Delete message")
+            .clicked()
+        {
+            *clicked_out = true;
+        }
+    };
+
+    let row_resp = ui
+        .allocate_ui(Vec2::new(row_w, 0.0), |ui| {
+            if is_self {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    render_bubble_frame(ui);
+                    ui.add_space(4.0);
+                    render_delete_slot(ui, &mut delete_clicked);
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    if !grouped {
+                        let (av_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                        let av_center = av_rect.center();
+                        let av_bg = if is_host {
+                            Color32::from_rgb(0x16, 0x3D, 0x38)
+                        } else {
+                            Color32::from_rgb(0x22, 0x2A, 0x3A)
+                        };
+                        ui.painter().circle_filled(av_center, 13.5, av_bg);
+                        let initial = sender_name
+                            .chars()
+                            .next()
+                            .unwrap_or('?')
+                            .to_uppercase()
+                            .to_string();
+                        ui.painter().text(
+                            av_center,
+                            egui::Align2::CENTER_CENTER,
+                            initial,
+                            egui::FontId::proportional(11.5),
+                            if is_host {
+                                ACCENT_TEAL_TEXT
+                            } else {
+                                TEXT_PRIMARY
+                            },
+                        );
+                    } else {
+                        ui.add_space(28.0);
+                    }
+                    ui.add_space(6.0);
+                    render_bubble_frame(ui);
+                    ui.add_space(4.0);
+                    render_delete_slot(ui, &mut delete_clicked);
+                });
+            }
+        })
+        .response;
+
+    let is_hovered = ui.rect_contains_pointer(row_resp.rect);
+    ui.memory_mut(|m| {
+        m.data.insert_temp(hov_id, is_hovered);
     });
-    ui.add_space(6.0);
+    delete_clicked
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_attachment_card(
     ui: &mut egui::Ui,
     state: &mut ChatUiState,
+    msg_id: u64,
+    is_self: bool,
     sender_name: &str,
     is_host: bool,
+    can_delete: bool,
+    grouped: bool,
     attachment: &AttachmentInfo,
     sent_at_unix_ms: u64,
     feed_w: f32,
     attachment_cache: &AttachmentCache,
 ) -> Option<ChatAction> {
     let mut act = None;
-    let shaped_name = format_display_text(sender_name);
-    let max_card_w = (feed_w - 56.0).max(240.0);
     let ts = format_local_hhmm(sent_at_unix_ms);
-    let name_col = if is_host {
-        ACCENT_TEAL_TEXT
+    let card_hov_id = ui.id().with(("att_card_hov", msg_id));
+    let max_bubble_w = (feed_w * 0.70).clamp(200.0, 580.0);
+    let max_inner_w = (max_bubble_w - 24.0).max(160.0);
+
+    let cached_opt = attachment_cache.get(attachment.transfer_id);
+    let image_tex = if attachment.kind == AttachmentKind::Image
+        && !state.transfer_progress.contains_key(&attachment.transfer_id)
+    {
+        cached_opt.and_then(|cached| {
+            ensure_image_texture(ui.ctx(), state, attachment.transfer_id, &cached.bytes)
+        })
     } else {
-        avatar_color(sender_name)
+        None
     };
 
-    ui.horizontal(|ui| {
-        ui.add_space(18.0);
-        egui::Frame::none()
-            .fill(BG_ELEVATED)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.set_max_width(max_card_w);
+    let progress_opt = state
+        .transfer_progress
+        .get(&attachment.transfer_id)
+        .copied();
+    let mut content_w = if let Some(ref tex) = image_tex {
+        let nat = tex.size_vec2();
+        let img_max_w = max_inner_w.min(310.0);
+        let scale = (img_max_w / nat.x.max(1.0))
+            .min(240.0 / nat.y.max(1.0))
+            .min(1.0);
+        (nat.x * scale).max(180.0).min(max_inner_w)
+    } else if progress_opt.is_some() {
+        max_inner_w.min(265.0)
+    } else if cached_opt.is_some() {
+        max_inner_w.min(295.0)
+    } else {
+        max_inner_w.min(270.0)
+    };
+
+    if !is_self && !grouped {
+        let name_w = ui
+            .painter()
+            .layout_no_wrap(
+                format_display_text(sender_name),
+                egui::FontId::proportional(12.5),
+                TEXT_PRIMARY,
+            )
+            .size()
+            .x
+            + if is_host { 52.0 } else { 8.0 };
+        content_w = content_w.max(name_w).min(max_inner_w);
+    }
+
+    let mut open_preview = false;
+    let delete_clicked = render_bubble_row(
+        ui,
+        card_hov_id,
+        feed_w,
+        is_self,
+        grouped,
+        can_delete,
+        sender_name,
+        is_host,
+        &ts,
+        content_w,
+        |ui| {
+            if let Some((done, total)) = progress_opt {
+                let frac = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.label(
+                    RichText::new(&attachment.file_name)
+                        .size(12.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(ACCENT_EMERALD)
+                        .text(format!("{} / {}", format_bytes(done), format_bytes(total))),
+                );
+            } else if let Some(ref tex) = image_tex {
+                let nat = tex.size_vec2();
+                let img_max_w = max_inner_w.min(310.0);
+                let scale = (img_max_w / nat.x.max(1.0))
+                    .min(240.0 / nat.y.max(1.0))
+                    .min(1.0);
+                let disp = nat * scale;
+                let img_resp = ui.add(
+                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), disp))
+                        .rounding(Rounding::same(8.0))
+                        .sense(Sense::click()),
+                );
+                if img_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to preview full image")
+                    .clicked()
+                {
+                    open_preview = true;
+                }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let (av_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    let av_center = av_rect.center();
-                    let av_bg = if is_host {
-                        Color32::from_rgb(0x16, 0x3D, 0x38)
-                    } else {
-                        Color32::from_rgb(0x28, 0x31, 0x42)
-                    };
-                    ui.painter().circle_filled(av_center, 14.0, av_bg);
-                    let initial = sender_name
-                        .chars()
-                        .next()
-                        .unwrap_or('?')
-                        .to_uppercase()
-                        .to_string();
-                    ui.painter().text(
-                        av_center,
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(12.0),
-                        if is_host { ACCENT_TEAL_TEXT } else { TEXT_PRIMARY },
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}",
+                            attachment.file_name,
+                            format_bytes(attachment.size_bytes)
+                        ))
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
                     );
-
+                    if ui.small_button("Save As...").clicked() {
+                        act = Some(ChatAction::SaveAttachmentAs(attachment.transfer_id));
+                    }
+                });
+            } else if cached_opt.is_some() {
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    draw_file_icon(ui.painter(), icon_rect, ACCENT_CYAN);
                     ui.add_space(4.0);
-
                     ui.vertical(|ui| {
-                        ui.set_max_width((max_card_w - 64.0).max(160.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(&shaped_name)
-                                    .size(13.0)
+                        ui.set_max_width((content_w - 118.0).max(80.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&attachment.file_name)
+                                    .size(12.5)
                                     .strong()
-                                    .color(name_col),
-                            );
-                            if is_host {
-                                egui::Frame::none()
-                                    .fill(HOST_BADGE_BG)
-                                    .stroke(Stroke::new(1.0_f32, HOST_BADGE_BORDER))
-                                    .rounding(Rounding::same(4.0))
-                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("HOST")
-                                                .size(9.5)
-                                                .strong()
-                                                .color(HOST_BADGE_TEXT),
-                                        );
-                                    });
-                            }
-                            ui.label(RichText::new(ts).size(10.5).color(TEXT_SECONDARY));
-                        });
-                        ui.add_space(4.0);
-
-                        if let Some(&(done, total)) = state.transfer_progress.get(&attachment.transfer_id) {
-                            let frac = if total > 0 {
-                                (done as f32 / total as f32).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            egui::Frame::none()
-                                .fill(BG_SIDEBAR)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(egui::Margin::same(10.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(270.0);
-                                    ui.label(
-                                        RichText::new(&attachment.file_name)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .fill(ACCENT_EMERALD)
-                                            .text(format!(
-                                                "{} / {}",
-                                                format_bytes(done),
-                                                format_bytes(total)
-                                            )),
-                                    );
-                                });
-                        } else if let Some(cached) = attachment_cache.get(attachment.transfer_id) {
-                            let mut rendered_image = false;
-                            if attachment.kind == AttachmentKind::Image {
-                                if let Some(tex) = ensure_image_texture(
-                                    ui.ctx(),
-                                    state,
-                                    attachment.transfer_id,
-                                    &cached.bytes,
-                                ) {
-                                    rendered_image = true;
-                                    let nat = tex.size_vec2();
-                                    let scale = (320.0 / nat.x.max(1.0))
-                                        .min(240.0 / nat.y.max(1.0))
-                                        .min(1.0);
-                                    let disp = nat * scale;
-                                    let img_resp = ui.add(
-                                        egui::Image::new(egui::load::SizedTexture::new(
-                                            tex.id(),
-                                            disp,
-                                        ))
-                                        .rounding(Rounding::same(8.0))
-                                        .sense(Sense::click()),
-                                    );
-                                    if img_resp
-                                        .on_hover_text("Click to preview full image")
-                                        .clicked()
-                                    {
-                                        state.modal_preview_transfer_id =
-                                            Some(attachment.transfer_id);
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}  ·  {}",
-                                                attachment.file_name,
-                                                format_bytes(attachment.size_bytes)
-                                            ))
-                                            .size(11.0)
-                                            .color(TEXT_SECONDARY),
-                                        );
-                                        if ui.small_button("Save As...").clicked() {
-                                            act = Some(ChatAction::SaveAttachmentAs(
-                                                attachment.transfer_id,
-                                            ));
-                                        }
-                                    });
-                                }
-                            }
-
-                            if !rendered_image {
-                                egui::Frame::none()
-                                    .fill(BG_SIDEBAR)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let (icon_rect, _) = ui.allocate_exact_size(
-                                                Vec2::splat(28.0),
-                                                Sense::hover(),
-                                            );
-                                            draw_file_icon(ui.painter(), icon_rect, ACCENT_CYAN);
-                                            ui.add_space(4.0);
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(&attachment.file_name)
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format_bytes(
-                                                        attachment.size_bytes,
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(TEXT_SECONDARY),
-                                                );
-                                            });
-                                            ui.add_space(12.0);
-                                            let save_btn = egui::Button::new(
-                                                RichText::new("Save As...")
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(BG_MAIN),
-                                            )
-                                            .fill(ACCENT_CYAN)
-                                            .rounding(Rounding::same(6.0));
-                                            if ui.add(save_btn).clicked() {
-                                                act = Some(ChatAction::SaveAttachmentAs(
-                                                    attachment.transfer_id,
-                                                ));
-                                            }
-                                        });
-                                    });
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}] ({}) — evicted from 150 MB session cache",
-                                    attachment.file_name,
-                                    format_bytes(attachment.size_bytes)
-                                ))
-                                .size(11.5)
-                                .italics()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(format_bytes(attachment.size_bytes))
+                                .size(11.0)
                                 .color(TEXT_SECONDARY),
-                            );
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save As...")
+                                .size(11.5)
+                                .strong()
+                                .color(BG_MAIN),
+                        )
+                        .fill(ACCENT_CYAN)
+                        .rounding(Rounding::same(6.0));
+                        if ui.add(save_btn).clicked() {
+                            act = Some(ChatAction::SaveAttachmentAs(attachment.transfer_id));
                         }
                     });
                 });
-            });
-    });
-    ui.add_space(8.0);
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "[{}] ({}) — evicted from 150 MB session cache",
+                        attachment.file_name,
+                        format_bytes(attachment.size_bytes)
+                    ))
+                    .size(11.5)
+                    .italics()
+                    .color(TEXT_SECONDARY),
+                );
+            }
+        },
+    );
+
+    if open_preview {
+        state.modal_preview_transfer_id = Some(attachment.transfer_id);
+    }
+    if delete_clicked && act.is_none() {
+        act = Some(ChatAction::DeleteMessage(msg_id));
+    }
     act
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_chat_message_card(
     ui: &mut egui::Ui,
+    msg_id: u64,
+    is_self: bool,
     sender_name: &str,
     is_host: bool,
+    can_delete: bool,
+    grouped: bool,
     text: &str,
     sent_at_unix_ms: u64,
     feed_w: f32,
-) {
-    let shaped_name = format_display_text(sender_name);
+) -> bool {
     let shaped_body = format_display_text(text);
-    let max_card_w = (feed_w - 56.0).max(200.0);
     let ts = format_local_hhmm(sent_at_unix_ms);
-    let name_col = if is_host {
-        ACCENT_TEAL_TEXT
+    let card_hov_id = ui.id().with(("msg_card_hov", msg_id));
+
+    let max_bubble_w = (feed_w * 0.70).clamp(180.0, 620.0);
+    let max_inner_w = (max_bubble_w - 24.0).max(120.0);
+
+    let body_w = ui
+        .painter()
+        .layout(
+            shaped_body.clone(),
+            egui::FontId::proportional(13.0),
+            TEXT_PRIMARY,
+            max_inner_w,
+        )
+        .size()
+        .x;
+    let ts_w = ui
+        .painter()
+        .layout_no_wrap(ts.clone(), egui::FontId::proportional(10.0), TEXT_MUTED)
+        .size()
+        .x;
+    let hdr_w = if !is_self && !grouped {
+        ui.painter()
+            .layout_no_wrap(
+                format_display_text(sender_name),
+                egui::FontId::proportional(12.5),
+                TEXT_PRIMARY,
+            )
+            .size()
+            .x
+            + if is_host { 52.0 } else { 8.0 }
     } else {
-        avatar_color(sender_name)
+        0.0
     };
 
-    ui.horizontal(|ui| {
-        ui.add_space(18.0);
-        egui::Frame::none()
-            .fill(BG_ELEVATED)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-            .show(ui, |ui| {
-                ui.set_max_width(max_card_w);
-                ui.horizontal(|ui| {
-                    let (av_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    let av_center = av_rect.center();
-                    let av_bg = if is_host {
-                        Color32::from_rgb(0x16, 0x3D, 0x38)
-                    } else {
-                        Color32::from_rgb(0x28, 0x31, 0x42)
-                    };
-                    ui.painter().circle_filled(av_center, 14.0, av_bg);
-                    let initial = sender_name
-                        .chars()
-                        .next()
-                        .unwrap_or('?')
-                        .to_uppercase()
-                        .to_string();
-                    ui.painter().text(
-                        av_center,
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(12.0),
-                        if is_host { ACCENT_TEAL_TEXT } else { TEXT_PRIMARY },
-                    );
+    let content_w = (body_w.max(ts_w + 8.0).max(hdr_w) + 6.0).clamp(56.0, max_inner_w);
 
-                    ui.add_space(4.0);
-
-                    ui.vertical(|ui| {
-                        ui.set_max_width((max_card_w - 64.0).max(120.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(&shaped_name)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(name_col),
-                            );
-                            if is_host {
-                                egui::Frame::none()
-                                    .fill(HOST_BADGE_BG)
-                                    .stroke(Stroke::new(1.0_f32, HOST_BADGE_BORDER))
-                                    .rounding(Rounding::same(4.0))
-                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("HOST")
-                                                .size(9.5)
-                                                .strong()
-                                                .color(HOST_BADGE_TEXT),
-                                        );
-                                    });
-                            }
-                            ui.label(RichText::new(ts).size(10.5).color(TEXT_SECONDARY));
-                        });
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&shaped_body).size(13.0).color(TEXT_PRIMARY),
-                            )
-                            .selectable(true)
-                            .wrap(),
-                        );
-                    });
-                });
-            });
-    });
-    ui.add_space(8.0);
+    render_bubble_row(
+        ui,
+        card_hov_id,
+        feed_w,
+        is_self,
+        grouped,
+        can_delete,
+        sender_name,
+        is_host,
+        &ts,
+        content_w,
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&shaped_body)
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
+                )
+                .selectable(true)
+                .wrap(),
+            );
+        },
+    )
 }
 
 fn format_local_hhmm(unix_ms: u64) -> String {
@@ -1015,4 +1326,140 @@ fn windows_unix_ms_to_local_hhmm(unix_ms: u64) -> Option<(u16, u16)> {
         }
     }
     Some((st.hour, st.minute))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::configure_fonts;
+
+    #[test]
+    fn chat_render_send_english_and_persian_never_blocks() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut state = ChatUiState::default();
+        let cache = AttachmentCache::default();
+        let session = SessionState::Hosting {
+            room_code: "ekip1:test".into(),
+            room_name: "Test".into(),
+        };
+        let peers = vec![PeerDisplay {
+            peer_id: 1,
+            endpoint_id: "host_node".into(),
+            username: "Host".into(),
+            muted: false,
+            deafened: false,
+            is_host: true,
+            speaking: false,
+        }];
+        let mut messages: Vec<ChatEntry> = Vec::new();
+
+        for (step, draft_text) in ["hello world", "سلام چخبر", "grouped msg"].iter().enumerate() {
+            state.draft = (*draft_text).to_string();
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("ekip_chat_input")));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 560.0))),
+                ..Default::default()
+            };
+            raw.events.push(egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut sent_text = None;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let ChatAction::SendMessage(txt) = render_chat_area(
+                        ui,
+                        &mut state,
+                        &session,
+                        true,
+                        "host_node",
+                        &peers,
+                        &messages,
+                        &cache,
+                        None,
+                    ) {
+                        sent_text = Some(txt);
+                    }
+                });
+            });
+            assert_eq!(sent_text.as_deref(), Some(*draft_text));
+
+            messages.push(ChatEntry::User {
+                msg_id: (step as u64) + 1,
+                sender_id: 1,
+                sender_node_id: "host_node".into(),
+                sender_name: "Host".into(),
+                text: (*draft_text).to_string(),
+                sent_at_unix_ms: 1_700_000_000_000 + (step as u64) * 5_000,
+            });
+
+            let raw2 = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 560.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw2, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_chat_area(
+                        ui,
+                        &mut state,
+                        &session,
+                        true,
+                        "host_node",
+                        &peers,
+                        &messages,
+                        &cache,
+                        None,
+                    );
+                });
+            });
+        }
+
+        // Also include an incoming peer bubble + attachment entry to test both bubble sides
+        messages.push(ChatEntry::User {
+            msg_id: 50,
+            sender_id: 2,
+            sender_node_id: "peer_node".into(),
+            sender_name: "TestPeer".into(),
+            text: "Looks great on my end!".into(),
+            sent_at_unix_ms: 1_700_000_020_000,
+        });
+        messages.push(ChatEntry::Attachment {
+            msg_id: 99,
+            sender_id: 1,
+            sender_node_id: "host_node".into(),
+            sender_name: "Host".into(),
+            caption: None,
+            attachment: AttachmentInfo {
+                transfer_id: 99,
+                file_name: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                size_bytes: 128,
+                kind: AttachmentKind::File,
+            },
+            sent_at_unix_ms: 1_700_000_030_000,
+        });
+        let raw_att = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 560.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_att, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_chat_area(
+                    ui,
+                    &mut state,
+                    &session,
+                    true,
+                    "host_node",
+                    &peers,
+                    &messages,
+                    &cache,
+                    None,
+                );
+            });
+        });
+    }
 }

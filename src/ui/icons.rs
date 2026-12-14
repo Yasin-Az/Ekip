@@ -1,11 +1,11 @@
 use egui::{Color32, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2};
 
-// Deep Obsidian Theme Palette
-pub const BG_MAIN: Color32 = Color32::from_rgb(0x0F, 0x12, 0x18);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x12, 0x16, 0x1E);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x1B, 0x24);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x22, 0x2D);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x2B, 0x38);
+// Modern Obsidian Layered Palette
+pub const BG_MAIN: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x14);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x11, 0x16, 0x1F);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x1E, 0x2A);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x26, 0x35);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16); // rgba(255,255,255,0.06)
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEF);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
@@ -267,18 +267,18 @@ pub fn draw_disconnect_icon(painter: &egui::Painter, rect: Rect, color: Color32)
     );
 }
 
-/// Interactive Mic toggle button matching SPEC.md Section 9 & obsidian mockup styling.
+/// Interactive Mic toggle button with crisp rounded-square styling and red active background.
 pub fn mic_toggle_button(ui: &mut Ui, muted: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, border, icon_col) = if muted {
             (
                 if resp.hovered() {
-                    DANGER_TINT_HOVER
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 72)
                 } else {
-                    DANGER_TINT
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 48)
                 },
-                Stroke::new(1.0_f32, DANGER_RED),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)),
                 DANGER_RED,
             )
         } else {
@@ -299,19 +299,19 @@ pub fn mic_toggle_button(ui: &mut Ui, muted: bool, size: Vec2) -> Response {
     resp
 }
 
-/// Interactive Headphone toggle button matching SPEC.md Section 9 & obsidian mockup styling.
+/// Interactive Headphone toggle button with crisp rounded-square styling and amber active background.
 pub fn headphone_toggle_button(ui: &mut Ui, deafened: bool, size: Vec2) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, border, icon_col) = if deafened {
             (
                 if resp.hovered() {
-                    DANGER_TINT_HOVER
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 72)
                 } else {
-                    DANGER_TINT
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 48)
                 },
-                Stroke::new(1.0_f32, DANGER_RED),
-                DANGER_RED,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 130)),
+                AMBER_WARN,
             )
         } else {
             (
@@ -329,6 +329,23 @@ pub fn headphone_toggle_button(ui: &mut Ui, deafened: bool, size: Vec2) -> Respo
         draw_headphone_icon(ui.painter(), icon_rect, deafened, icon_col);
     }
     resp
+}
+
+/// Crisp dual-sheet Copy icon for the header EkipID pill.
+pub fn draw_copy_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.10).max(1.25), color);
+    let back = Rect::from_min_max(
+        Pos2::new(rect.left() + w * 0.12, rect.top() + w * 0.10),
+        Pos2::new(rect.right() - w * 0.28, rect.bottom() - w * 0.30),
+    );
+    let front = Rect::from_min_max(
+        Pos2::new(rect.left() + w * 0.30, rect.top() + w * 0.30),
+        Pos2::new(rect.right() - w * 0.10, rect.bottom() - w * 0.10),
+    );
+    painter.rect_stroke(back, Rounding::same(2.0), stroke);
+    painter.rect_filled(front, Rounding::same(2.0), BG_ELEVATED);
+    painter.rect_stroke(front, Rounding::same(2.0), stroke);
 }
 
 pub fn draw_paperclip_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -409,4 +426,137 @@ pub fn draw_github_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         Pos2::new(hc.x + head_r * 0.42, c.y + r * 0.94),
     );
     painter.rect_filled(stem, Rounding::ZERO, color);
+}
+
+/// Minimal trash-can icon for deleting chat messages.
+pub fn draw_trash_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.10).max(1.2), color);
+    let c = rect.center();
+    let lid_y = c.y - w * 0.24;
+    // Top handle
+    painter.line_segment(
+        [
+            Pos2::new(c.x - w * 0.12, lid_y - w * 0.10),
+            Pos2::new(c.x + w * 0.12, lid_y - w * 0.10),
+        ],
+        stroke,
+    );
+    // Lid bar
+    painter.line_segment(
+        [
+            Pos2::new(c.x - w * 0.34, lid_y),
+            Pos2::new(c.x + w * 0.34, lid_y),
+        ],
+        stroke,
+    );
+    // Body trapezoid/box
+    let body_top = lid_y + w * 0.08;
+    let body_bot = c.y + w * 0.34;
+    painter.add(egui::Shape::line(
+        vec![
+            Pos2::new(c.x - w * 0.24, body_top),
+            Pos2::new(c.x - w * 0.20, body_bot),
+            Pos2::new(c.x + w * 0.20, body_bot),
+            Pos2::new(c.x + w * 0.24, body_top),
+        ],
+        stroke,
+    ));
+    // Inner vertical ribs
+    painter.line_segment(
+        [
+            Pos2::new(c.x - w * 0.07, body_top + w * 0.06),
+            Pos2::new(c.x - w * 0.06, body_bot - w * 0.06),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + w * 0.07, body_top + w * 0.06),
+            Pos2::new(c.x + w * 0.06, body_bot - w * 0.06),
+        ],
+        stroke,
+    );
+}
+
+/// Sleek custom window minimize (`—`) vector icon.
+pub fn draw_win_minimize_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let half = (w * 0.42).max(4.0);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - half, c.y + 0.5),
+            Pos2::new(c.x + half, c.y + 0.5),
+        ],
+        Stroke::new(1.25_f32, color),
+    );
+}
+
+/// Sleek custom window maximize / restore (`□`) vector icon.
+pub fn draw_win_maximize_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    maximized: bool,
+    color: Color32,
+) {
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new(1.2_f32, color);
+    if maximized {
+        let sz = (w * 0.62).max(6.0);
+        let front = Rect::from_min_size(
+            Pos2::new(rect.center().x - sz * 0.58, rect.center().y - sz * 0.42),
+            Vec2::splat(sz),
+        );
+        let back_offset = Vec2::new(sz * 0.28, -sz * 0.28);
+        painter.line_segment(
+            [
+                Pos2::new(front.left() + back_offset.x, front.top()),
+                Pos2::new(front.left() + back_offset.x, front.top() + back_offset.y),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(front.left() + back_offset.x, front.top() + back_offset.y),
+                Pos2::new(front.right() + back_offset.x, front.top() + back_offset.y),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(front.right() + back_offset.x, front.top() + back_offset.y),
+                Pos2::new(front.right() + back_offset.x, front.bottom() + back_offset.y),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(front.right(), front.bottom() + back_offset.y),
+                Pos2::new(front.right() + back_offset.x, front.bottom() + back_offset.y),
+            ],
+            stroke,
+        );
+        painter.rect_stroke(front, Rounding::same(1.5), stroke);
+    } else {
+        let half = (w * 0.38).max(4.0);
+        let sq = Rect::from_center_size(rect.center(), Vec2::splat(half * 2.0));
+        painter.rect_stroke(sq, Rounding::same(1.5), stroke);
+    }
+}
+
+/// Sleek custom window close (`×`) vector icon.
+pub fn draw_win_close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let d = (w * 0.36).max(3.5);
+    let stroke = Stroke::new(1.3_f32, color);
+    painter.line_segment(
+        [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
+        stroke,
+    );
 }

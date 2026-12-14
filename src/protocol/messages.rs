@@ -51,7 +51,9 @@ pub enum ControlMessage {
         text: String, // Max 500 chars
     },
     ChatBroadcast {
+        msg_id: u64,
         sender_id: PeerId,
+        sender_node_id: String,
         sender_name: String,
         text: String,
         sent_at_unix_ms: u64,
@@ -67,6 +69,19 @@ pub enum ControlMessage {
     },
     Kicked {
         reason: String,
+    },
+
+    /// Chat Message Deletion (Client -> Host request, Host -> Clients confirmed broadcast)
+    DeleteMessage {
+        msg_id: u64,
+    },
+
+    /// Passwordless Room Knock / Host Approval Flow
+    KnockPrompt,
+    KnockRequest {
+        username: String,
+        muted: bool,
+        deafened: bool,
     },
 }
 

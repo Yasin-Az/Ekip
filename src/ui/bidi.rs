@@ -4,9 +4,56 @@ use arabic_reshaper::ArabicReshaper;
 use unicode_bidi::BidiInfo;
 
 static RESHAPER: OnceLock<ArabicReshaper<'static>> = OnceLock::new();
+static RESHAPER_1TO1: OnceLock<ArabicReshaper<'static>> = OnceLock::new();
 
 fn get_reshaper() -> &'static ArabicReshaper<'static> {
     RESHAPER.get_or_init(ArabicReshaper::new)
+}
+
+fn get_1to1_reshaper() -> &'static ArabicReshaper<'static> {
+    RESHAPER_1TO1.get_or_init(|| {
+        let mut r = ArabicReshaper::new();
+        r.configuration.insert("support_ligatures", false);
+        r.configuration.insert("delete_harakat", false);
+        r.configuration.insert("delete_tatweel", false);
+        r.configuration.insert("support_zwj", false);
+        r
+    })
+}
+
+/// Shapes Persian/Arabic text into connected contextual glyphs with strict 1:1
+/// character count first, then applies Unicode Bidi visual reordering so `TextEdit`
+/// renders connected RTL text in-place while preserving exact cursor/backspace alignment.
+pub fn format_editor_text(text: &str) -> String {
+    if !contains_arabic_or_persian(text) {
+        return text.to_string();
+    }
+    let shaped = get_1to1_reshaper().reshape(text);
+    if shaped.chars().count() != text.chars().count() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(shaped.len());
+    for (idx, line) in shaped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let bidi = BidiInfo::new(line, None);
+        if let Some(para) = bidi.paragraphs.first() {
+            out.push_str(&bidi.reorder_line(para, para.range.clone()));
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if out.chars().count() == text.chars().count() {
+        out
+    } else {
+        shaped
+    }
 }
 
 pub fn contains_arabic_or_persian(text: &str) -> bool {
@@ -73,5 +120,28 @@ mod tests {
         assert!(formatted
             .chars()
             .any(|c| ('\u{FB50}'..='\u{FEFF}').contains(&c)));
+    }
+
+    #[test]
+    fn format_editor_text_shapes_first_then_reorders_1to1() {
+        let input = "سلام چخبر";
+        let out = format_editor_text(input);
+        assert_eq!(out.chars().count(), input.chars().count());
+        let chars: Vec<char> = out.chars().collect();
+        // Last logical letter ('ر' final/isolated) must appear first visually (leftmost),
+        // and first logical letter ('س' initial \u{FEB3}) must appear last visually (rightmost).
+        assert_eq!(chars.last().copied(), Some('\u{FEB3}'));
+        assert!(out
+            .chars()
+            .any(|c| ('\u{FB50}'..='\u{FEFF}').contains(&c)));
+
+        let with_lam_alef = "سلام دنیا! لا";
+        let out2 = format_editor_text(with_lam_alef);
+        assert_eq!(out2.chars().count(), with_lam_alef.chars().count());
+
+        let with_zwnj = "می‌خوام test";
+        let out3 = format_editor_text(with_zwnj);
+        assert_eq!(out3.chars().count(), with_zwnj.chars().count());
+        assert!(out3.contains("test"));
     }
 }

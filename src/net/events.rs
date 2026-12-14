@@ -57,13 +57,17 @@ pub struct AttachmentInfo {
 #[derive(Debug, Clone)]
 pub enum ChatEntry {
     User {
+        msg_id: u64,
         sender_id: u16,
+        sender_node_id: String,
         sender_name: String,
         text: String,
         sent_at_unix_ms: u64,
     },
     Attachment {
+        msg_id: u64,
         sender_id: u16,
+        sender_node_id: String,
         sender_name: String,
         caption: Option<String>,
         attachment: AttachmentInfo,
@@ -81,8 +85,16 @@ pub enum SessionState {
     WaitingForHost { attempt: u32 },
     Connecting,
     Authenticating,
+    WaitingForApproval,
     Hosting { room_code: String, room_name: String },
     Connected { room_name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnockDecision {
+    Accept,
+    AcceptAndTrust,
+    Reject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +114,7 @@ pub enum CueKind {
     PeerLeave,
     PttPress,
     PttRelease,
+    JoinRequest,
 }
 
 /// Commands sent from UI to the backend supervisor/runtime.
@@ -162,6 +175,13 @@ pub enum UiCommand {
         trusted_peers: Vec<TrustedPeer>,
         banned_peers: Vec<BannedPeer>,
     },
+    DeleteMessage {
+        msg_id: u64,
+    },
+    RespondJoinRequest {
+        request_id: u64,
+        decision: KnockDecision,
+    },
 }
 
 /// Events sent from Network / Audio engines to the UI.
@@ -203,6 +223,17 @@ pub enum AppEvent {
         mic_level_db: f32,
     },
     ChatReceived(ChatEntry),
+    MessageDeleted {
+        msg_id: u64,
+    },
+    JoinRequestReceived {
+        request_id: u64,
+        node_id: String,
+        username: String,
+    },
+    JoinRequestCleared {
+        request_id: u64,
+    },
     MetricsUpdated(NetworkMetrics),
     AudioDevicesEnumerated {
         inputs: Vec<String>,
@@ -218,6 +249,7 @@ pub enum AppEvent {
     AttachmentProgress {
         transfer_id: u64,
         sender_id: u16,
+        sender_node_id: String,
         sender_name: String,
         file_name: String,
         mime_type: String,
@@ -229,6 +261,7 @@ pub enum AppEvent {
     AttachmentCompleted {
         transfer_id: u64,
         sender_id: u16,
+        sender_node_id: String,
         sender_name: String,
         file_name: String,
         mime_type: String,

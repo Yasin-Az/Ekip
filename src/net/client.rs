@@ -34,6 +34,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub enum ClientAction {
     SendChat(String),
+    DeleteMessage {
+        msg_id: u64,
+    },
     SendAttachment {
         transfer_id: u64,
         file_name: String,
@@ -72,7 +75,7 @@ pub async fn run_client_session(
             Ok(parsed) => parsed.to_endpoint_addr(),
             Err(e) => {
                 emit(AppEvent::NetworkError {
-                    message: format!("Invalid Room Code: {e}"),
+                    message: format!("Invalid EkipID: {e}"),
                 });
                 emit(AppEvent::SessionChanged(SessionState::Disconnected));
                 return;
@@ -100,6 +103,7 @@ pub async fn run_client_session(
     };
 
     let clean_username = sanitize_username(&params.username);
+    let my_node_id = ep.id().to_string();
     let local_muted = Arc::new(AtomicBool::new(params.initial_muted));
     let local_deafened = Arc::new(AtomicBool::new(params.initial_deafened));
 
@@ -163,6 +167,7 @@ pub async fn run_client_session(
                 &clean_username,
                 local_muted.load(Ordering::Relaxed),
                 local_deafened.load(Ordering::Relaxed),
+                &emit,
             ) => res,
         };
 
@@ -178,9 +183,23 @@ pub async fn run_client_session(
                 backoff = Duration::from_secs(2);
                 info!("Connected to room '{}' as peer_id={}", room_name, your_peer_id);
 
+                let host_name = roster
+                    .iter()
+                    .find(|p| p.is_host)
+                    .map(|p| p.username.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| {
+                        let trimmed = room_name.trim();
+                        if trimmed.eq_ignore_ascii_case("Ekip Squad") {
+                            String::new()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    });
+
                 if !params.room_code.trim().is_empty() {
                     emit(AppEvent::SavedRoomSuccess {
-                        room_name: room_name.clone(),
+                        room_name: host_name,
                         room_code: params.room_code.clone(),
                     });
                 }
@@ -214,6 +233,7 @@ pub async fn run_client_session(
                 match run_connected_loop(
                     conn,
                     your_peer_id,
+                    my_node_id.clone(),
                     clean_username.clone(),
                     send_stream,
                     recv_stream,
@@ -296,12 +316,25 @@ async fn perform_auth(
     username: &str,
     muted: bool,
     deafened: bool,
+    emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) -> Result<AuthOutcome> {
     let host_endpoint_bytes = *conn.remote_id().as_bytes();
     let password = password.map(ToOwned::to_owned);
     let username = username.to_string();
 
-    timeout(AUTH_TIMEOUT, async move {
+    enum PromptReplyWait {
+        Standard {
+            send_stream: SendStream,
+            recv_stream: RecvStream,
+        },
+        WaitingApproval {
+            send_stream: SendStream,
+            recv_stream: RecvStream,
+        },
+        EarlyReject(String),
+    }
+
+    let wait_mode = timeout(AUTH_TIMEOUT, async {
         let (mut send_stream, mut recv_stream) =
             conn.accept_bi().await.context("accept control stream")?;
 
@@ -311,7 +344,7 @@ async fn perform_auth(
 
         match challenge_msg {
             ControlMessage::JoinReject { reason } => {
-                return Ok(AuthOutcome::Rejected(reason));
+                return Ok(PromptReplyWait::EarlyReject(reason));
             }
             ControlMessage::TrustedPrompt => {
                 write_control_message(
@@ -323,16 +356,20 @@ async fn perform_auth(
                     },
                 )
                 .await?;
+                Ok(PromptReplyWait::Standard {
+                    send_stream,
+                    recv_stream,
+                })
             }
             ControlMessage::AuthChallenge {
                 room_salt,
                 challenge,
             } => {
-                let Some(pw) = password else {
+                let Some(pw) = password.filter(|p| !p.is_empty()) else {
                     let _ = write_control_message(&mut send_stream, &ControlMessage::Disconnect)
                         .await;
                     let _ = send_stream.finish();
-                    return Ok(AuthOutcome::Rejected("Password required".to_string()));
+                    return Ok(PromptReplyWait::EarlyReject("Password required".to_string()));
                 };
 
                 let room_psk =
@@ -357,38 +394,78 @@ async fn perform_auth(
                     },
                 )
                 .await?;
+                Ok(PromptReplyWait::Standard {
+                    send_stream,
+                    recv_stream,
+                })
             }
-            _ => bail!("expected AuthChallenge or TrustedPrompt"),
-        }
-
-        let reply = read_control_message(&mut recv_stream)
-            .await?
-            .context("EOF waiting for JoinAccept/JoinReject")?;
-
-        match reply {
-            ControlMessage::JoinAccept {
-                your_peer_id,
-                room_name,
-                roster,
-            } => Ok(AuthOutcome::Accepted {
-                your_peer_id,
-                room_name,
-                roster,
-                send_stream,
-                recv_stream,
-            }),
-            ControlMessage::JoinReject { reason } => Ok(AuthOutcome::Rejected(reason)),
-            _ => bail!("unexpected auth reply message"),
+            ControlMessage::KnockPrompt => {
+                write_control_message(
+                    &mut send_stream,
+                    &ControlMessage::KnockRequest {
+                        username,
+                        muted,
+                        deafened,
+                    },
+                )
+                .await?;
+                emit(AppEvent::SessionChanged(SessionState::WaitingForApproval));
+                Ok(PromptReplyWait::WaitingApproval {
+                    send_stream,
+                    recv_stream,
+                })
+            }
+            _ => bail!("expected AuthChallenge, TrustedPrompt, or KnockPrompt"),
         }
     })
     .await
-    .context("auth timeout")?
+    .context("auth timeout")??;
+
+    let (send_stream, recv_stream, reply) = match wait_mode {
+        PromptReplyWait::EarlyReject(reason) => return Ok(AuthOutcome::Rejected(reason)),
+        PromptReplyWait::Standard {
+            send_stream,
+            mut recv_stream,
+        } => {
+            let reply = timeout(AUTH_TIMEOUT, read_control_message(&mut recv_stream))
+                .await
+                .context("auth reply timeout")??
+                .context("EOF waiting for JoinAccept/JoinReject")?;
+            (send_stream, recv_stream, reply)
+        }
+        PromptReplyWait::WaitingApproval {
+            send_stream,
+            mut recv_stream,
+        } => {
+            let reply = read_control_message(&mut recv_stream)
+                .await?
+                .context("EOF waiting for host approval")?;
+            (send_stream, recv_stream, reply)
+        }
+    };
+
+    match reply {
+        ControlMessage::JoinAccept {
+            your_peer_id,
+            room_name,
+            roster,
+        } => Ok(AuthOutcome::Accepted {
+            your_peer_id,
+            room_name,
+            roster,
+            send_stream,
+            recv_stream,
+        }),
+        ControlMessage::JoinReject { reason } => Ok(AuthOutcome::Rejected(reason)),
+        _ => bail!("unexpected auth reply message"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_connected_loop(
     conn: Connection,
     my_peer_id: PeerId,
+    my_node_id: String,
     my_username: String,
     mut send_stream: SendStream,
     mut recv_stream: RecvStream,
@@ -429,6 +506,7 @@ async fn run_connected_loop(
     let exit = run_connected_loop_inner(
         &conn,
         my_peer_id,
+        &my_node_id,
         &my_username,
         &mut send_stream,
         &mut recv_stream,
@@ -452,6 +530,7 @@ async fn run_connected_loop(
 async fn run_connected_loop_inner(
     conn: &Connection,
     my_peer_id: PeerId,
+    my_node_id: &str,
     my_username: &str,
     send_stream: &mut SendStream,
     recv_stream: &mut RecvStream,
@@ -490,6 +569,11 @@ async fn run_connected_loop_inner(
                             }
                         }
                     }
+                    Some(ClientAction::DeleteMessage { msg_id }) => {
+                        if write_control_message(send_stream, &ControlMessage::DeleteMessage { msg_id }).await.is_err() {
+                            return ConnectedExit::HostLost;
+                        }
+                    }
                     Some(ClientAction::SendAttachment {
                         transfer_id,
                         file_name,
@@ -511,6 +595,7 @@ async fn run_connected_loop_inner(
                         let header = FileStreamHeader {
                             transfer_id,
                             sender_id: my_peer_id,
+                            sender_node_id: my_node_id.to_string(),
                             sender_name: my_username.to_string(),
                             file_name: clean_file.clone(),
                             mime_type: mime_type.clone(),
@@ -527,6 +612,7 @@ async fn run_connected_loop_inner(
                                 emit_prog(AppEvent::AttachmentProgress {
                                     transfer_id: hdr_prog.transfer_id,
                                     sender_id: hdr_prog.sender_id,
+                                    sender_node_id: hdr_prog.sender_node_id.clone(),
                                     sender_name: hdr_prog.sender_name.clone(),
                                     file_name: hdr_prog.file_name.clone(),
                                     mime_type: hdr_prog.mime_type.clone(),
@@ -542,6 +628,7 @@ async fn run_connected_loop_inner(
                                     emit_tx(AppEvent::AttachmentCompleted {
                                         transfer_id,
                                         sender_id: my_peer_id,
+                                        sender_node_id: header.sender_node_id,
                                         sender_name: header.sender_name,
                                         file_name: clean_file,
                                         mime_type,
@@ -632,13 +719,25 @@ async fn run_connected_loop_inner(
                         ControlMessage::StateUpdate { peer_id, muted, deafened } => {
                             emit(AppEvent::PeerStateUpdated { peer_id, muted, deafened });
                         }
-                        ControlMessage::ChatBroadcast { sender_id, sender_name, text, sent_at_unix_ms } => {
+                        ControlMessage::ChatBroadcast {
+                            msg_id,
+                            sender_id,
+                            sender_node_id,
+                            sender_name,
+                            text,
+                            sent_at_unix_ms,
+                        } => {
                             emit(AppEvent::ChatReceived(ChatEntry::User {
+                                msg_id,
                                 sender_id,
+                                sender_node_id,
                                 sender_name,
                                 text,
                                 sent_at_unix_ms,
                             }));
+                        }
+                        ControlMessage::DeleteMessage { msg_id } => {
+                            emit(AppEvent::MessageDeleted { msg_id });
                         }
                         ControlMessage::Kicked { reason } => {
                             conn.close(3u32.into(), b"kicked");
@@ -721,6 +820,7 @@ async fn handle_client_incoming_file(
     emit(AppEvent::AttachmentProgress {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
+        sender_node_id: header.sender_node_id.clone(),
         sender_name: header.sender_name.clone(),
         file_name: header.file_name.clone(),
         mime_type: header.mime_type.clone(),
@@ -735,6 +835,7 @@ async fn handle_client_incoming_file(
         emit(AppEvent::AttachmentProgress {
             transfer_id: header_ref.transfer_id,
             sender_id: header_ref.sender_id,
+            sender_node_id: header_ref.sender_node_id.clone(),
             sender_name: header_ref.sender_name.clone(),
             file_name: header_ref.file_name.clone(),
             mime_type: header_ref.mime_type.clone(),
@@ -760,6 +861,7 @@ async fn handle_client_incoming_file(
     emit(AppEvent::AttachmentCompleted {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
+        sender_node_id: header.sender_node_id,
         sender_name: header.sender_name,
         file_name: header.file_name,
         mime_type: header.mime_type,

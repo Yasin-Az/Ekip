@@ -51,6 +51,10 @@ impl CuePlayer {
             CueKind::PttRelease => {
                 self.push_tone(520.0, 26, 0.07);
             }
+            CueKind::JoinRequest => {
+                self.push_tone(659.25, 50, 0.09);
+                self.push_tone(880.0, 75, 0.09);
+            }
         }
     }
 
