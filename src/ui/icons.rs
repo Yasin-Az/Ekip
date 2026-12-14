@@ -1,0 +1,412 @@
+use egui::{Color32, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2};
+
+// Deep Obsidian Theme Palette
+pub const BG_MAIN: Color32 = Color32::from_rgb(0x0F, 0x12, 0x18);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x12, 0x16, 0x1E);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x1B, 0x24);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x22, 0x2D);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x2B, 0x38);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEF);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub const DEVELOPER_URL: &str = "https://github.com/Yasin-Az";
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x14, 0xB8, 0xA6);
+pub const ACCENT_TEAL_TEXT: Color32 = Color32::from_rgb(0x5E, 0xEA, 0xD4);
+pub const ACCENT_TEAL_BG: Color32 = Color32::from_rgb(0x13, 0x32, 0x32);
+pub const LIVE_PILL_BG: Color32 = Color32::from_rgb(0x0E, 0x2C, 0x24);
+pub const HOST_BADGE_BG: Color32 = Color32::from_rgb(0x1E, 0x28, 0x1B);
+pub const HOST_BADGE_BORDER: Color32 = Color32::from_rgb(0x65, 0xA3, 0x0D);
+pub const HOST_BADGE_TEXT: Color32 = Color32::from_rgb(0xBE, 0xF2, 0x64);
+pub const CROWN_GOLD: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+pub const DANGER_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+pub const DANGER_TINT: Color32 = Color32::from_rgba_premultiplied(35, 10, 10, 0x26);
+pub const DANGER_TINT_HOVER: Color32 = Color32::from_rgba_premultiplied(54, 15, 15, 0x3A);
+pub const DANGER_PILL_BG: Color32 = Color32::from_rgb(0x2B, 0x15, 0x1A);
+pub const AMBER_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+
+/// Decodes the embedded rounded 256x256 PNG app icon into RGBA8 pixels.
+pub fn decode_embedded_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let img = image::load_from_memory(EMBEDDED_ICON_PNG)
+        .expect("decode embedded assets/icon.png")
+        .to_rgba8();
+    let w = img.width();
+    let h = img.height();
+    (img.into_raw(), w, h)
+}
+
+/// Generates the window titlebar & Windows taskbar icon from the embedded `assets/icon.png`.
+pub fn generate_window_icon() -> egui::IconData {
+    let (rgba, width, height) = decode_embedded_icon_rgba();
+    egui::IconData {
+        rgba,
+        width,
+        height,
+    }
+}
+
+/// Returns a cached egui TextureHandle for the embedded app logo (`assets/icon.png`).
+pub fn get_brand_logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let tex_id = egui::Id::new("ekip_embedded_brand_logo");
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(tex_id)) {
+        return existing;
+    }
+    let (rgba, w, h) = decode_embedded_icon_rgba();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let tex = ctx.load_texture("ekip_brand_logo", color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(tex_id, tex.clone()));
+    tex
+}
+
+/// Renders the embedded Ekip logo at `size` with clean rounded edges.
+pub fn render_brand_logo(ui: &mut Ui, size: Vec2) {
+    let tex = get_brand_logo_texture(ui.ctx());
+    ui.add(
+        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+            .rounding(Rounding::same((size.x * 0.20).round())),
+    );
+}
+
+pub const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// Live green audio wave icon (3 concentric right-facing arcs) for speaking members.
+pub fn draw_audio_waves_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = Pos2::new(rect.left() + rect.width() * 0.25, rect.center().y);
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.11).max(1.4), color);
+    for r_mult in [0.22_f32, 0.40, 0.58] {
+        let r = w * r_mult;
+        let steps = 8;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let angle = -0.68 + t * 1.36; // -39 deg .. +39 deg
+            pts.push(Pos2::new(c.x + r * angle.cos(), c.y + r * angle.sin()));
+        }
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+/// Tiny gold crown silhouette for Host status line.
+pub fn draw_crown_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let l = rect.left();
+    let r = rect.right();
+    let t = rect.top() + rect.height() * 0.15;
+    let b = rect.bottom() - rect.height() * 0.12;
+    let mid_x = rect.center().x;
+    let mid_y = rect.top() + rect.height() * 0.52;
+    let pts = vec![
+        Pos2::new(l, b),
+        Pos2::new(l, t + rect.height() * 0.15),
+        Pos2::new(l + rect.width() * 0.27, mid_y),
+        Pos2::new(mid_x, t),
+        Pos2::new(r - rect.width() * 0.27, mid_y),
+        Pos2::new(r, t + rect.height() * 0.15),
+        Pos2::new(r, b),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Vector microphone icon. When `muted == true`, draws a bold diagonal slash (`\`).
+pub fn draw_mic_icon(painter: &egui::Painter, rect: Rect, muted: bool, color: Color32) {
+    let c = rect.center();
+    let w = rect.width().min(rect.height());
+    let stroke_w = (w * 0.105).max(1.5);
+    let stroke = Stroke::new(stroke_w, color);
+
+    let cap_w = w * 0.28;
+    let cap_h = w * 0.44;
+    let cap_rect = Rect::from_center_size(
+        Pos2::new(c.x, c.y - w * 0.09),
+        Vec2::new(cap_w, cap_h),
+    );
+    painter.rect(
+        cap_rect,
+        Rounding::same(cap_w * 0.5),
+        color,
+        Stroke::NONE,
+    );
+
+    let cradle_r = w * 0.26;
+    let cradle_cy = c.y - w * 0.02;
+    let steps = 10;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = (i as f32) / (steps as f32);
+        let angle = std::f32::consts::PI * t;
+        pts.push(Pos2::new(
+            c.x + cradle_r * angle.cos(),
+            cradle_cy + cradle_r * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+
+    let stem_top = cradle_cy + cradle_r;
+    let stem_bot = c.y + w * 0.36;
+    painter.line_segment(
+        [Pos2::new(c.x, stem_top), Pos2::new(c.x, stem_bot)],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - w * 0.18, stem_bot),
+            Pos2::new(c.x + w * 0.18, stem_bot),
+        ],
+        stroke,
+    );
+
+    if muted {
+        let pad = w * 0.16;
+        let p1 = Pos2::new(rect.left() + pad, rect.top() + pad);
+        let p2 = Pos2::new(rect.right() - pad, rect.bottom() - pad);
+        painter.line_segment([p1, p2], Stroke::new(stroke_w * 2.1, BG_ELEVATED));
+        painter.line_segment([p1, p2], Stroke::new((stroke_w * 1.3).max(2.0), color));
+    }
+}
+
+/// Vector headphone icon. When `deafened == true`, draws a bold diagonal slash (`\`).
+pub fn draw_headphone_icon(painter: &egui::Painter, rect: Rect, deafened: bool, color: Color32) {
+    let c = rect.center();
+    let w = rect.width().min(rect.height());
+    let stroke_w = (w * 0.11).max(1.5);
+    let stroke = Stroke::new(stroke_w, color);
+
+    let arc_r = w * 0.31;
+    let arc_cy = c.y + w * 0.02;
+    let steps = 14;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = (i as f32) / (steps as f32);
+        let angle = std::f32::consts::PI * (1.0 + t);
+        pts.push(Pos2::new(
+            c.x + arc_r * angle.cos(),
+            arc_cy + arc_r * angle.sin(),
+        ));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+
+    let cup_w = w * 0.16;
+    let cup_h = w * 0.30;
+    let cup_y = c.y + w * 0.14;
+    let left_cup = Rect::from_center_size(Pos2::new(c.x - arc_r, cup_y), Vec2::new(cup_w, cup_h));
+    let right_cup = Rect::from_center_size(Pos2::new(c.x + arc_r, cup_y), Vec2::new(cup_w, cup_h));
+    let rounding = Rounding::same(cup_w * 0.4);
+    painter.rect_filled(left_cup, rounding, color);
+    painter.rect_filled(right_cup, rounding, color);
+
+    if deafened {
+        let pad = w * 0.16;
+        let p1 = Pos2::new(rect.left() + pad, rect.top() + pad);
+        let p2 = Pos2::new(rect.right() - pad, rect.bottom() - pad);
+        painter.line_segment([p1, p2], Stroke::new(stroke_w * 2.1, BG_ELEVATED));
+        painter.line_segment([p1, p2], Stroke::new((stroke_w * 1.3).max(2.0), color));
+    }
+}
+
+pub fn draw_gear_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.11).max(1.4), color);
+    let r = w * 0.24;
+    painter.circle_stroke(c, r, stroke);
+    for i in 0..8 {
+        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let dir = Vec2::new(angle.cos(), angle.sin());
+        painter.line_segment([c + dir * (r * 1.15), c + dir * (r * 1.6)], stroke);
+    }
+}
+
+/// Horizontal sliders icon matching the bottom-left Settings button in the mockup.
+pub fn draw_sliders_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.10).max(1.4), color);
+    let rows = [
+        (0.24_f32, 0.36_f32),
+        (0.50_f32, 0.68_f32),
+        (0.76_f32, 0.44_f32),
+    ];
+    for (y_frac, knob_frac) in rows {
+        let y = rect.top() + rect.height() * y_frac;
+        let left = rect.left() + w * 0.14;
+        let right = rect.right() - w * 0.14;
+        let kx = left + (right - left) * knob_frac;
+        painter.line_segment([Pos2::new(left, y), Pos2::new(right, y)], stroke);
+        painter.circle_filled(Pos2::new(kx, y), (w * 0.11).max(2.0), color);
+    }
+}
+
+pub fn draw_disconnect_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.11).max(1.5), color);
+    let left = c.x - w * 0.28;
+    let mid_x = c.x - w * 0.04;
+    let top = c.y - w * 0.28;
+    let bot = c.y + w * 0.28;
+    painter.line_segment([Pos2::new(mid_x, top), Pos2::new(left, top)], stroke);
+    painter.line_segment([Pos2::new(left, top), Pos2::new(left, bot)], stroke);
+    painter.line_segment([Pos2::new(left, bot), Pos2::new(mid_x, bot)], stroke);
+
+    let arrow_start = Pos2::new(c.x - w * 0.05, c.y);
+    let arrow_tip = Pos2::new(c.x + w * 0.31, c.y);
+    painter.line_segment([arrow_start, arrow_tip], stroke);
+    painter.line_segment(
+        [
+            arrow_tip,
+            Pos2::new(arrow_tip.x - w * 0.14, arrow_tip.y - w * 0.14),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            arrow_tip,
+            Pos2::new(arrow_tip.x - w * 0.14, arrow_tip.y + w * 0.14),
+        ],
+        stroke,
+    );
+}
+
+/// Interactive Mic toggle button matching SPEC.md Section 9 & obsidian mockup styling.
+pub fn mic_toggle_button(ui: &mut Ui, muted: bool, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, border, icon_col) = if muted {
+            (
+                if resp.hovered() {
+                    DANGER_TINT_HOVER
+                } else {
+                    DANGER_TINT
+                },
+                Stroke::new(1.0_f32, DANGER_RED),
+                DANGER_RED,
+            )
+        } else {
+            (
+                if resp.hovered() {
+                    BG_CARD_HOVER
+                } else {
+                    BG_ELEVATED
+                },
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                TEXT_PRIMARY,
+            )
+        };
+        ui.painter().rect(rect, Rounding::same(8.0), fill, border);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size.y * 0.56));
+        draw_mic_icon(ui.painter(), icon_rect, muted, icon_col);
+    }
+    resp
+}
+
+/// Interactive Headphone toggle button matching SPEC.md Section 9 & obsidian mockup styling.
+pub fn headphone_toggle_button(ui: &mut Ui, deafened: bool, size: Vec2) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, border, icon_col) = if deafened {
+            (
+                if resp.hovered() {
+                    DANGER_TINT_HOVER
+                } else {
+                    DANGER_TINT
+                },
+                Stroke::new(1.0_f32, DANGER_RED),
+                DANGER_RED,
+            )
+        } else {
+            (
+                if resp.hovered() {
+                    BG_CARD_HOVER
+                } else {
+                    BG_ELEVATED
+                },
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                TEXT_PRIMARY,
+            )
+        };
+        ui.painter().rect(rect, Rounding::same(8.0), fill, border);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size.y * 0.56));
+        draw_headphone_icon(ui.painter(), icon_rect, deafened, icon_col);
+    }
+    resp
+}
+
+pub fn draw_paperclip_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.11).max(1.5), color);
+    // Angled paperclip capsule loop
+    let pts = [
+        Pos2::new(c.x - w * 0.08, c.y + w * 0.24),
+        Pos2::new(c.x - w * 0.26, c.y + w * 0.06),
+        Pos2::new(c.x + w * 0.08, c.y - w * 0.28),
+        Pos2::new(c.x + w * 0.26, c.y - w * 0.10),
+        Pos2::new(c.x - w * 0.05, c.y + w * 0.21),
+        Pos2::new(c.x - w * 0.17, c.y + w * 0.09),
+        Pos2::new(c.x + w * 0.09, c.y - w * 0.17),
+    ];
+    painter.add(egui::Shape::line(pts.to_vec(), stroke));
+}
+
+pub fn draw_file_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let stroke = Stroke::new((w * 0.09).max(1.4), color);
+    let left = rect.center().x - w * 0.28;
+    let right = rect.center().x + w * 0.28;
+    let top = rect.center().y - w * 0.34;
+    let bot = rect.center().y + w * 0.34;
+    let fold = w * 0.18;
+    let outline = vec![
+        Pos2::new(left, top),
+        Pos2::new(right - fold, top),
+        Pos2::new(right, top + fold),
+        Pos2::new(right, bot),
+        Pos2::new(left, bot),
+        Pos2::new(left, top),
+    ];
+    painter.add(egui::Shape::line(outline, stroke));
+    painter.line_segment(
+        [Pos2::new(right - fold, top), Pos2::new(right - fold, top + fold)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(right - fold, top + fold), Pos2::new(right, top + fold)],
+        stroke,
+    );
+}
+
+/// Minimal 12-14px monochrome GitHub silhouette icon for subtle footer attribution.
+pub fn draw_github_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.44).max(3.0);
+    // Outer ring
+    painter.circle_stroke(c, r, Stroke::new(1.15_f32, color));
+    // Cat-head inner silhouette + ears
+    let head_r = r * 0.50;
+    let hc = Pos2::new(c.x, c.y + r * 0.08);
+    painter.circle_filled(hc, head_r, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(hc.x - head_r * 0.85, hc.y - head_r * 0.2),
+            Pos2::new(hc.x - head_r * 0.90, hc.y - head_r * 1.15),
+            Pos2::new(hc.x - head_r * 0.15, hc.y - head_r * 0.65),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(hc.x + head_r * 0.85, hc.y - head_r * 0.2),
+            Pos2::new(hc.x + head_r * 0.90, hc.y - head_r * 1.15),
+            Pos2::new(hc.x + head_r * 0.15, hc.y - head_r * 0.65),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    // Lower torso stem to ring edge
+    let stem = Rect::from_min_max(
+        Pos2::new(hc.x - head_r * 0.42, hc.y + head_r * 0.4),
+        Pos2::new(hc.x + head_r * 0.42, c.y + r * 0.94),
+    );
+    painter.rect_filled(stem, Rounding::ZERO, color);
+}

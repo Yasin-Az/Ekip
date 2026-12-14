@@ -1,0 +1,914 @@
+pub mod client;
+pub mod endpoint;
+pub mod events;
+pub mod host;
+
+use std::sync::mpsc as std_mpsc;
+use std::time::Instant;
+
+use bytes::Bytes;
+use iroh::SecretKey;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{AudioConfig, PeerAudioPref};
+use crate::net::client::{run_client_session, ClientAction, ClientLaunchParams};
+use crate::net::events::{AppEvent, SessionState, UiCommand};
+use crate::net::host::{run_host_session, HostAction, HostLaunchParams};
+
+pub struct ProcessCpuSampler {
+    last_wall: Instant,
+    last_proc_100ns: u64,
+    num_cpus: f32,
+}
+
+impl ProcessCpuSampler {
+    pub fn new() -> Self {
+        let num_cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as f32)
+            .unwrap_or(1.0)
+            .max(1.0);
+        Self {
+            last_wall: Instant::now(),
+            last_proc_100ns: current_process_cpu_100ns(),
+            num_cpus,
+        }
+    }
+
+    pub fn sample_pct(&mut self) -> f32 {
+        let now = Instant::now();
+        let wall_100ns = (now - self.last_wall).as_secs_f64() * 10_000_000.0;
+        let cur = current_process_cpu_100ns();
+        let delta = cur.saturating_sub(self.last_proc_100ns) as f64;
+        self.last_wall = now;
+        self.last_proc_100ns = cur;
+        if wall_100ns <= 1.0 {
+            return 0.0;
+        }
+        ((delta / (wall_100ns * self.num_cpus as f64)) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+#[cfg(windows)]
+fn current_process_cpu_100ns() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(
+            h_process: isize,
+            lp_creation: *mut FileTime,
+            lp_exit: *mut FileTime,
+            lp_kernel: *mut FileTime,
+            lp_user: *mut FileTime,
+        ) -> i32;
+    }
+    let mut c = FileTime::default();
+    let mut e = FileTime::default();
+    let mut k = FileTime::default();
+    let mut u = FileTime::default();
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) == 0 {
+            return 0;
+        }
+    }
+    let kt = ((k.high as u64) << 32) | (k.low as u64);
+    let ut = ((u.high as u64) << 32) | (u.low as u64);
+    kt.saturating_add(ut)
+}
+
+#[cfg(not(windows))]
+fn current_process_cpu_100ns() -> u64 {
+    0
+}
+
+/// Optional handle to the audio engine (populated in Milestone 3).
+pub trait AudioBackendSink: Send + Sync {
+    fn on_audio_config(&self, _cfg: AudioConfig) {}
+    fn on_local_mute_state(&self, _muted: bool, _deafened: bool) {}
+    fn on_peer_pref(&self, _endpoint_id: String, _pref: PeerAudioPref) {}
+    fn on_ptt_active(&self, _active: bool) {}
+    fn on_mic_test(&self, _enabled: bool) {}
+    fn on_play_cue(&self, _cue: crate::net::events::CueKind) {}
+    fn on_refresh_devices(&self) {}
+    fn on_session_peers(&self, _peers: &[(u16, String)]) {}
+}
+
+enum ActiveSession {
+    None,
+    Host {
+        cancel: CancellationToken,
+        action_tx: mpsc::Sender<HostAction>,
+    },
+    Client {
+        cancel: CancellationToken,
+        action_tx: mpsc::Sender<ClientAction>,
+    },
+}
+
+/// Spawns the network supervisor loop on the active Tokio runtime.
+pub fn spawn_network_supervisor(
+    secret_key: SecretKey,
+    mut ui_rx: mpsc::Receiver<UiCommand>,
+    app_tx: std_mpsc::Sender<AppEvent>,
+    egui_ctx: egui::Context,
+    mut voice_out_rx: mpsc::Receiver<Bytes>,
+    voice_in_tx: mpsc::Sender<Bytes>,
+    audio_sink: std::sync::Arc<dyn AudioBackendSink>,
+) {
+    let emit = move |ev: AppEvent| {
+        let _ = app_tx.send(ev);
+        egui_ctx.request_repaint();
+    };
+
+    // Route outgoing encoded voice frames to whichever session is active.
+    let active_voice_target: std::sync::Arc<tokio::sync::RwLock<Option<mpsc::Sender<Bytes>>>> =
+        std::sync::Arc::new(tokio::sync::RwLock::new(None));
+
+    {
+        let active_voice_target = active_voice_target.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = voice_out_rx.recv().await {
+                if let Some(tx) = active_voice_target.read().await.as_ref() {
+                    let _ = tx.try_send(frame);
+                }
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        let mut active = ActiveSession::None;
+
+        while let Some(cmd) = ui_rx.recv().await {
+            match cmd {
+                UiCommand::StartHost {
+                    username,
+                    room_name,
+                    password,
+                    custom_relay_url,
+                    muted,
+                    deafened,
+                    trusted_peers,
+                    banned_peers,
+                } => {
+                    stop_active(&mut active, &active_voice_target).await;
+
+                    let cancel = CancellationToken::new();
+                    let (action_tx, action_rx) = mpsc::channel::<HostAction>(64);
+                    let (v_tx, v_rx) = mpsc::channel::<Bytes>(64);
+                    *active_voice_target.write().await = Some(v_tx);
+
+                    audio_sink.on_local_mute_state(muted, deafened);
+
+                    let emit_clone = emit.clone();
+                    let sink_clone = audio_sink.clone();
+                    let sk = secret_key.clone();
+                    let cancel_clone = cancel.clone();
+                    let vin_tx = voice_in_tx.clone();
+
+                    tokio::spawn(async move {
+                        run_host_session(
+                            HostLaunchParams {
+                                username,
+                                room_name,
+                                password,
+                                custom_relay_url,
+                                initial_muted: muted,
+                                initial_deafened: deafened,
+                                secret_key: sk,
+                                local_only: false,
+                                ready_addr_tx: None,
+                                trusted_peers,
+                                banned_peers,
+                            },
+                            action_rx,
+                            v_rx,
+                            vin_tx,
+                            move |ev| {
+                                forward_roster_to_audio(&ev, sink_clone.as_ref());
+                                emit_clone(ev);
+                            },
+                            cancel_clone,
+                        )
+                        .await;
+                    });
+
+                    active = ActiveSession::Host { cancel, action_tx };
+                }
+                UiCommand::JoinRoom {
+                    username,
+                    room_code,
+                    password,
+                    custom_relay_url,
+                    muted,
+                    deafened,
+                } => {
+                    stop_active(&mut active, &active_voice_target).await;
+
+                    let cancel = CancellationToken::new();
+                    let (action_tx, action_rx) = mpsc::channel::<ClientAction>(64);
+                    let (v_tx, v_rx) = mpsc::channel::<Bytes>(64);
+                    *active_voice_target.write().await = Some(v_tx);
+
+                    audio_sink.on_local_mute_state(muted, deafened);
+
+                    let emit_clone = emit.clone();
+                    let sink_clone = audio_sink.clone();
+                    let sk = secret_key.clone();
+                    let cancel_clone = cancel.clone();
+                    let vin_tx = voice_in_tx.clone();
+
+                    tokio::spawn(async move {
+                        run_client_session(
+                            ClientLaunchParams {
+                                username,
+                                room_code,
+                                password,
+                                custom_relay_url,
+                                initial_muted: muted,
+                                initial_deafened: deafened,
+                                secret_key: sk,
+                                local_only: false,
+                                explicit_addr: None,
+                            },
+                            action_rx,
+                            v_rx,
+                            vin_tx,
+                            move |ev| {
+                                forward_roster_to_audio(&ev, sink_clone.as_ref());
+                                emit_clone(ev);
+                            },
+                            cancel_clone,
+                        )
+                        .await;
+                    });
+
+                    active = ActiveSession::Client { cancel, action_tx };
+                }
+                UiCommand::Disconnect => {
+                    stop_active(&mut active, &active_voice_target).await;
+                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                }
+                UiCommand::SendChat { text } => match &active {
+                    ActiveSession::Host { action_tx, .. } => {
+                        let _ = action_tx.try_send(HostAction::SendChat(text));
+                    }
+                    ActiveSession::Client { action_tx, .. } => {
+                        let _ = action_tx.try_send(ClientAction::SendChat(text));
+                    }
+                    ActiveSession::None => {}
+                },
+                UiCommand::UpdateLocalMuteState { muted, deafened } => {
+                    audio_sink.on_local_mute_state(muted, deafened);
+                    match &active {
+                        ActiveSession::Host { action_tx, .. } => {
+                            let _ = action_tx
+                                .try_send(HostAction::UpdateLocalMuteState { muted, deafened });
+                        }
+                        ActiveSession::Client { action_tx, .. } => {
+                            let _ = action_tx
+                                .try_send(ClientAction::UpdateLocalMuteState { muted, deafened });
+                        }
+                        ActiveSession::None => {}
+                    }
+                }
+                UiCommand::UpdateAudioConfig { audio } => {
+                    audio_sink.on_audio_config(audio);
+                }
+                UiCommand::UpdatePeerPref { endpoint_id, pref } => {
+                    audio_sink.on_peer_pref(endpoint_id, pref);
+                }
+                UiCommand::SetPushToTalkActive { active: ptt } => {
+                    audio_sink.on_ptt_active(ptt);
+                }
+                UiCommand::SetMicTest { enabled } => {
+                    audio_sink.on_mic_test(enabled);
+                }
+                UiCommand::SendAttachment {
+                    transfer_id,
+                    file_name,
+                    mime_type,
+                    kind,
+                    bytes,
+                } => match &active {
+                    ActiveSession::Host { action_tx, .. } => {
+                        let _ = action_tx.try_send(HostAction::SendAttachment {
+                            transfer_id,
+                            file_name,
+                            mime_type,
+                            kind,
+                            bytes,
+                        });
+                    }
+                    ActiveSession::Client { action_tx, .. } => {
+                        let _ = action_tx.try_send(ClientAction::SendAttachment {
+                            transfer_id,
+                            file_name,
+                            mime_type,
+                            kind,
+                            bytes,
+                        });
+                    }
+                    ActiveSession::None => {}
+                },
+                UiCommand::PlayCue(cue) => {
+                    audio_sink.on_play_cue(cue);
+                }
+                UiCommand::RefreshDevices => {
+                    audio_sink.on_refresh_devices();
+                }
+                UiCommand::KickPeer { peer_id } => {
+                    if let ActiveSession::Host { action_tx, .. } = &active {
+                        let _ = action_tx.try_send(HostAction::KickPeer(peer_id));
+                    }
+                }
+                UiCommand::UpdateAccessLists {
+                    trusted_peers,
+                    banned_peers,
+                } => {
+                    if let ActiveSession::Host { action_tx, .. } = &active {
+                        let _ = action_tx.try_send(HostAction::UpdateAccessLists {
+                            trusted: trusted_peers,
+                            banned: banned_peers,
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn forward_roster_to_audio(ev: &AppEvent, sink: &dyn AudioBackendSink) {
+    match ev {
+        AppEvent::RosterReplaced { peers, .. } => {
+            let list: Vec<(u16, String)> = peers
+                .iter()
+                .map(|p| (p.peer_id, p.endpoint_id.clone()))
+                .collect();
+            sink.on_session_peers(&list);
+        }
+        AppEvent::PeerJoined(p) => {
+            sink.on_session_peers(&[(p.peer_id, p.endpoint_id.clone())]);
+        }
+        _ => {}
+    }
+}
+
+async fn stop_active(
+    active: &mut ActiveSession,
+    voice_target: &tokio::sync::RwLock<Option<mpsc::Sender<Bytes>>>,
+) {
+    *voice_target.write().await = None;
+    match std::mem::replace(active, ActiveSession::None) {
+        ActiveSession::None => {}
+        ActiveSession::Host { cancel, .. } | ActiveSession::Client { cancel, .. } => {
+            cancel.cancel();
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::messages::{VoiceDatagram, FLAG_END_OF_TALKSPURT};
+
+    #[tokio::test]
+    async fn host_and_two_clients_auth_chat_mute_and_sfu_forwarding() {
+        use std::time::Duration;
+        let host_sk = SecretKey::generate();
+        let c1_sk = SecretKey::generate();
+        let c2_sk = SecretKey::generate();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_host_vout_tx, host_vout_rx) = mpsc::channel::<Bytes>(32);
+        let (host_vin_tx, mut host_vin_rx) = mpsc::channel::<Bytes>(32);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        let h_cancel = host_cancel.clone();
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "HostPlayer".into(),
+                room_name: "TestRoom".into(),
+                password: "secret-password".into(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            host_vout_rx,
+            host_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            h_cancel,
+        ));
+
+        let host_addr = tokio::time::timeout(Duration::from_secs(5), addr_rx)
+            .await
+            .expect("host bind timeout")
+            .expect("host addr");
+
+        // 1. Test wrong password rejection first
+        let (bad_ev_tx, mut bad_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_bad_act_tx, bad_act_rx) = mpsc::channel(8);
+        let (_bad_vout_tx, bad_vout_rx) = mpsc::channel(8);
+        let (bad_vin_tx, _bad_vin_rx) = mpsc::channel(8);
+        let bad_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Intruder".into(),
+                room_code: String::new(),
+                password: Some("wrong-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: SecretKey::generate(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            bad_act_rx,
+            bad_vout_rx,
+            bad_vin_tx,
+            move |ev| {
+                let _ = bad_ev_tx.send(ev);
+            },
+            bad_cancel.clone(),
+        ));
+
+        let rejected = tokio::time::timeout(Duration::from_secs(12), async {
+            while let Some(ev) = bad_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("channel closed without AuthRejected");
+        })
+        .await
+        .expect("auth rejection timeout");
+        assert!(rejected.contains("Invalid password"));
+
+        // 2. Connect Client 1 (not deafened) and Client 2 (initially deafened)
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (c1_act_tx, c1_act_rx) = mpsc::channel(32);
+        let (c1_vout_tx, c1_vout_rx) = mpsc::channel(32);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel(32);
+        let c1_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                password: Some("secret-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            c1_cancel.clone(),
+        ));
+
+        let c1_roster = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if let AppEvent::RosterReplaced { peers, .. } = ev {
+                    return peers;
+                }
+            }
+            panic!("c1 no roster");
+        })
+        .await
+        .expect("c1 join timeout");
+        assert!(c1_roster.iter().any(|p| p.endpoint_id == c1_sk.public().to_string()));
+
+        let (c2_ev_tx, mut c2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (c2_act_tx, c2_act_rx) = mpsc::channel(32);
+        let (_c2_vout_tx, c2_vout_rx) = mpsc::channel(32);
+        let (c2_vin_tx, mut c2_vin_rx) = mpsc::channel(32);
+        let c2_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                password: Some("secret-password".into()),
+                custom_relay_url: None,
+                initial_muted: true,
+                initial_deafened: true,
+                secret_key: c2_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c2_act_rx,
+            c2_vout_rx,
+            c2_vin_tx,
+            move |ev| {
+                let _ = c2_ev_tx.send(ev);
+            },
+            c2_cancel.clone(),
+        ));
+
+        let c2_roster = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::RosterReplaced { peers, .. } = ev {
+                    return peers;
+                }
+            }
+            panic!("c2 no roster");
+        })
+        .await
+        .expect("c2 join timeout");
+        assert_eq!(c2_roster.len(), 3);
+        let c2_peer_id = c2_roster
+            .iter()
+            .find(|p| p.endpoint_id == c2_sk.public().to_string())
+            .unwrap()
+            .peer_id;
+
+        // 3. Test Chat broadcast from Client 1 -> Host & Client 2
+        c1_act_tx
+            .send(ClientAction::SendChat("Hello Ekip!".into()))
+            .await
+            .unwrap();
+        let got_chat_c2 = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::ChatReceived(crate::net::events::ChatEntry::User { text, .. }) =
+                    ev
+                {
+                    return text;
+                }
+            }
+            panic!("c2 no chat");
+        })
+        .await
+        .expect("chat broadcast timeout");
+        assert_eq!(got_chat_c2, "Hello Ekip!");
+
+        // 4. Voice forwarding: Client 1 sends datagram -> Host receives stamped sender_id, Client 2 (deafened) does NOT!
+        let dg = VoiceDatagram {
+            sender_id: 0,
+            audio_seq: 99,
+            flags: FLAG_END_OF_TALKSPURT,
+            opus_data: Bytes::from_static(b"opus"),
+        }
+        .encode()
+        .unwrap();
+        c1_vout_tx.send(dg.clone()).await.unwrap();
+
+        let host_got = tokio::time::timeout(Duration::from_secs(3), host_vin_rx.recv())
+            .await
+            .expect("host voice timeout")
+            .expect("host voice bytes");
+        let parsed = VoiceDatagram::decode(&host_got).unwrap();
+        assert!(parsed.sender_id >= 2);
+        assert_eq!(parsed.audio_seq, 99);
+
+        // Client 2 is deafened so must receive 0 voice datagrams
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), c2_vin_rx.recv())
+                .await
+                .is_err()
+        );
+
+        // 5. Undeafen Client 2, verify state sync and voice forwarding now reaches Client 2
+        c2_act_tx
+            .send(ClientAction::UpdateLocalMuteState {
+                muted: false,
+                deafened: false,
+            })
+            .await
+            .unwrap();
+
+        let state_synced = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::PeerStateUpdated {
+                    muted: false,
+                    deafened: false,
+                    ..
+                } = ev
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("state sync timeout");
+        assert!(state_synced);
+
+        let dg2 = VoiceDatagram {
+            sender_id: 0,
+            audio_seq: 100,
+            flags: 0,
+            opus_data: Bytes::from_static(b"opus2"),
+        }
+        .encode()
+        .unwrap();
+        c1_vout_tx.send(dg2).await.unwrap();
+
+        let c2_got = tokio::time::timeout(Duration::from_secs(3), c2_vin_rx.recv())
+            .await
+            .expect("c2 voice timeout")
+            .expect("c2 voice bytes");
+        let parsed2 = VoiceDatagram::decode(&c2_got).unwrap();
+        assert_eq!(parsed2.audio_seq, 100);
+
+        // 6. Test Trusted Peer 1-click passwordless rejoin: disconnect Client 1 and reconnect with password=None!
+        c1_cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (c1_re_ev_tx, mut c1_re_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c1_re_act_tx, c1_re_act_rx) = mpsc::channel(16);
+        let (_c1_re_vout_tx, c1_re_vout_rx) = mpsc::channel(16);
+        let (c1_re_vin_tx, _c1_re_vin_rx) = mpsc::channel(16);
+        let c1_re_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                password: None, // Trusted 1-click passwordless join!
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_re_act_rx,
+            c1_re_vout_rx,
+            c1_re_vin_tx,
+            move |ev| {
+                let _ = c1_re_ev_tx.send(ev);
+            },
+            c1_re_cancel.clone(),
+        ));
+
+        let rejoined = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = c1_re_ev_rx.recv().await {
+                if let AppEvent::RosterReplaced { .. } = ev {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("trusted rejoin timeout");
+        assert!(rejoined);
+
+        // 7. Test Host Kick/Ban: Host kicks Client 2 -> Client 2 gets removed & cannot rejoin even with password!
+        host_act_tx.send(HostAction::KickPeer(c2_peer_id)).await.unwrap();
+        let kicked_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("c2 did not receive kick rejection");
+        })
+        .await
+        .expect("kick timeout");
+        assert_eq!(kicked_reason, "You were removed by the host");
+
+        // Verify banned Client 2 is immediately rejected even with the valid password
+        let (ban_ev_tx, mut ban_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_ban_act_tx, ban_act_rx) = mpsc::channel(8);
+        let (_ban_vout_tx, ban_vout_rx) = mpsc::channel(8);
+        let (ban_vin_tx, _ban_vin_rx) = mpsc::channel(8);
+        let ban_cancel = CancellationToken::new();
+
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                password: Some("secret-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c2_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            ban_act_rx,
+            ban_vout_rx,
+            ban_vin_tx,
+            move |ev| {
+                let _ = ban_ev_tx.send(ev);
+            },
+            ban_cancel.clone(),
+        ));
+
+        let ban_reject = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = ban_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("banned c2 was not rejected");
+        })
+        .await
+        .expect("ban reject timeout");
+        assert_eq!(ban_reject, "You were removed by the host");
+
+        c1_re_cancel.cancel();
+        c2_cancel.cancel();
+        host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn dedicated_uni_quic_file_transfer_and_size_limit() {
+        use std::time::Duration;
+        use crate::net::events::AttachmentKind;
+
+        let host_sk = SecretKey::generate();
+        let c1_sk = SecretKey::generate();
+        let c2_sk = SecretKey::generate();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "Files".into(),
+                password: "pw".into(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = addr_rx.await.unwrap();
+
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (c1_act_tx, c1_act_rx) = mpsc::channel(32);
+        let (_c1_vout_tx, c1_vout_rx) = mpsc::channel(8);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel(8);
+        let c1_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                password: Some("pw".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            c1_cancel.clone(),
+        ));
+
+        let (c2_ev_tx, mut c2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c2_act_tx, c2_act_rx) = mpsc::channel(32);
+        let (_c2_vout_tx, c2_vout_rx) = mpsc::channel(8);
+        let (c2_vin_tx, _c2_vin_rx) = mpsc::channel(8);
+        let c2_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                password: Some("pw".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c2_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            c2_act_rx,
+            c2_vout_rx,
+            c2_vin_tx,
+            move |ev| {
+                let _ = c2_ev_tx.send(ev);
+            },
+            c2_cancel.clone(),
+        ));
+
+        for rx in [&mut c1_ev_rx, &mut c2_ev_rx] {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("client roster join timeout");
+        }
+
+        // Alice sends a 128 KB PNG payload via dedicated uni stream -> Host + Bob receive it
+        let payload = vec![0xABu8; 128 * 1024];
+        c1_act_tx
+            .send(ClientAction::SendAttachment {
+                transfer_id: 777,
+                file_name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                kind: AttachmentKind::Image,
+                bytes: payload.clone(),
+            })
+            .await
+            .unwrap();
+
+        let host_got = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::AttachmentCompleted { transfer_id, bytes, file_name, .. } = ev {
+                    if transfer_id == 777 {
+                        return (file_name, bytes);
+                    }
+                }
+            }
+            panic!("host missed attachment");
+        })
+        .await
+        .unwrap();
+        assert_eq!(host_got.0, "shot.png");
+        assert_eq!(host_got.1, payload);
+
+        let bob_got = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::AttachmentCompleted { transfer_id, bytes, sender_name, .. } = ev {
+                    if transfer_id == 777 {
+                        return (sender_name, bytes);
+                    }
+                }
+            }
+            panic!("bob missed relayed attachment");
+        })
+        .await
+        .unwrap();
+        assert_eq!(bob_got.0, "Alice");
+        assert_eq!(bob_got.1, payload);
+
+        // Host rejects oversized > 50 MB attachment locally without OOM
+        host_act_tx
+            .send(HostAction::SendAttachment {
+                transfer_id: 888,
+                file_name: "huge.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                kind: AttachmentKind::File,
+                bytes: vec![0u8; (crate::protocol::file_transfer::MAX_FILE_TRANSFER_BYTES + 1) as usize],
+            })
+            .await
+            .unwrap();
+
+        let rejected = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::AttachmentFailed { transfer_id, .. } = ev {
+                    if transfer_id == 888 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(rejected);
+
+        c1_cancel.cancel();
+        c2_cancel.cancel();
+        host_cancel.cancel();
+    }
+}

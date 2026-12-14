@@ -1,0 +1,527 @@
+use std::collections::VecDeque;
+
+use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_CHUNK};
+
+use crate::audio::codec::{FRAME_SAMPLES, SAMPLE_RATE_HZ};
+use crate::config::{AudioConfig, NoiseSuppressionMode, VoiceMode};
+
+const HANGOVER_FRAMES: u8 = 25; // 25 * 20 ms = 500 ms hangover
+const PREROLL_FRAMES: usize = 10; // 10 * 20 ms = 200 ms lookback buffer
+const PTT_RELEASE_DELAY_FRAMES: u8 = 10; // 10 * 20 ms = 200 ms PTT release delay
+
+// -18 dBFS target RMS (10^(-18/20)), +12 dB max AGC boost (10^(12/20)), -1 dBFS limiter ceiling
+const AGC_TARGET_RMS: f32 = 0.12589;
+const AGC_MAX_BOOST: f32 = 3.98107; // +12 dB max boost
+const AGC_MIN_GAIN: f32 = 0.35;
+const LIMITER_THRESHOLD: f32 = 0.78; // ~ -2.15 dBFS soft knee start
+const LIMITER_CEILING: f32 = 0.89125; // -1 dBFS ceiling
+
+// Per-sample smoothing coefficients at 48 kHz:
+// Fast attack (~10 ms time constant) and smooth release (~120 ms) eliminate per-frame gain clicks/pumping.
+const GAIN_ATTACK_ALPHA: f32 = 0.00208;
+const GAIN_RELEASE_ALPHA: f32 = 0.000174;
+const INPUT_GAIN_SLEW_ALPHA: f32 = 0.004;
+
+/// Modular noise suppressor trait.
+pub trait NoiseSuppressor: Send {
+    /// Processes a 10 ms (480-sample) 48 kHz mono buffer in-place (`[-1.0, 1.0]`).
+    /// Returns voice activity probability in `0.0..=1.0`.
+    fn process_480(&mut self, frame: &mut [f32; RNNOISE_CHUNK]) -> f32;
+}
+
+pub struct RnnoiseSuppressor {
+    state: Box<DenoiseState<'static>>,
+    wet_mix: f32,
+    in_scaled: [f32; RNNOISE_CHUNK],
+    out_scaled: [f32; RNNOISE_CHUNK],
+    /// Delayed dry buffer aligned to RNNoise's 480-sample STFT synthesis latency to avoid comb filtering.
+    prev_dry: [f32; RNNOISE_CHUNK],
+}
+
+impl RnnoiseSuppressor {
+    pub fn new(wet_mix: f32) -> Self {
+        Self {
+            state: DenoiseState::new(),
+            wet_mix: wet_mix.clamp(0.0, 1.0),
+            in_scaled: [0.0; RNNOISE_CHUNK],
+            out_scaled: [0.0; RNNOISE_CHUNK],
+            prev_dry: [0.0; RNNOISE_CHUNK],
+        }
+    }
+}
+
+impl NoiseSuppressor for RnnoiseSuppressor {
+    fn process_480(&mut self, frame: &mut [f32; RNNOISE_CHUNK]) -> f32 {
+        // cpal delivers f32 in [-1.0, 1.0]; nnnoiseless expects 16-bit PCM scale [-32768.0, 32767.0].
+        for (dst, &src) in self.in_scaled.iter_mut().zip(frame.iter()) {
+            *dst = (src * 32768.0).clamp(-32768.0, 32767.0);
+        }
+        let vad_prob = self.state.process_frame(&mut self.out_scaled, &self.in_scaled);
+        let wet = self.wet_mix;
+        let dry = 1.0 - wet;
+
+        for i in 0..RNNOISE_CHUNK {
+            let cur_dry = frame[i];
+            let denoised = (self.out_scaled[i] / 32768.0).clamp(-1.0, 1.0);
+            frame[i] = if dry <= 0.001 {
+                denoised
+            } else {
+                // Phase-aligned wet + dry blend preserves natural vocal highs without comb filtering.
+                (wet * denoised + dry * self.prev_dry[i]).clamp(-1.0, 1.0)
+            };
+            self.prev_dry[i] = cur_dry;
+        }
+        vad_prob
+    }
+}
+
+pub struct PassthroughSuppressor;
+
+impl NoiseSuppressor for PassthroughSuppressor {
+    fn process_480(&mut self, _frame: &mut [f32; RNNOISE_CHUNK]) -> f32 {
+        1.0
+    }
+}
+
+/// 2nd-order Butterworth high-pass filter at 80 Hz (48 kHz sample rate).
+pub struct HighPass80Hz {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl HighPass80Hz {
+    pub fn new() -> Self {
+        let fc = 80.0_f64;
+        let fs = SAMPLE_RATE_HZ as f64;
+        let w0 = 2.0 * std::f64::consts::PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0_f64).sqrt();
+
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+        let b1 = (-(1.0 + cos_w0)) / a0;
+        let b2 = ((1.0 + cos_w0) * 0.5) / a0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+
+        Self {
+            b0: b0 as f32,
+            b1: b1 as f32,
+            b2: b2 as f32,
+            a1: a1 as f32,
+            a2: a2 as f32,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            let x0 = *s;
+            let y0 = self.b0 * x0 + self.b1 * self.x1 + self.b2 * self.x2
+                - self.a1 * self.y1
+                - self.a2 * self.y2;
+            self.x2 = self.x1;
+            self.x1 = x0;
+            self.y2 = self.y1;
+            self.y1 = y0;
+            *s = y0;
+        }
+    }
+}
+
+/// Smooth per-sample Auto Gain Control (max +12 dB boost, -18 dBFS target) + -1 dBFS tanh limiter.
+pub struct AgcAndLimiter {
+    input_gain_smoothed: f32,
+    agc_gain: f32,
+}
+
+impl AgcAndLimiter {
+    pub fn new() -> Self {
+        Self {
+            input_gain_smoothed: 1.0,
+            agc_gain: 1.0,
+        }
+    }
+
+    pub fn process_in_place(
+        &mut self,
+        samples: &mut [f32],
+        target_input_gain_db: f32,
+        agc_enabled: bool,
+        speech_present: bool,
+    ) {
+        let target_input_lin = 10.0_f32.powf(target_input_gain_db.clamp(-6.0, 24.0) / 20.0);
+
+        let target_agc_gain = if agc_enabled {
+            let rms_after_input = compute_rms_linear(samples) * target_input_lin;
+            if rms_after_input > 0.0025 {
+                let desired = (AGC_TARGET_RMS / rms_after_input).clamp(AGC_MIN_GAIN, AGC_MAX_BOOST);
+                if desired < self.agc_gain || speech_present {
+                    desired
+                } else {
+                    self.agc_gain
+                }
+            } else {
+                self.agc_gain
+            }
+        } else {
+            1.0
+        };
+
+        for s in samples.iter_mut() {
+            // Smooth per-sample manual input gain slew
+            self.input_gain_smoothed +=
+                INPUT_GAIN_SLEW_ALPHA * (target_input_lin - self.input_gain_smoothed);
+
+            // Smooth per-sample AGC envelope attack / release (zero step-clicks or pumping)
+            let alpha = if target_agc_gain < self.agc_gain {
+                GAIN_ATTACK_ALPHA
+            } else {
+                GAIN_RELEASE_ALPHA
+            };
+            self.agc_gain += alpha * (target_agc_gain - self.agc_gain);
+
+            let x = *s * self.input_gain_smoothed * self.agc_gain;
+            // Transparent soft limiter only near -1 dBFS (~0.89125)
+            if x.abs() > LIMITER_THRESHOLD {
+                let sign = x.signum();
+                let excess = (x.abs() - LIMITER_THRESHOLD) / (LIMITER_CEILING - LIMITER_THRESHOLD);
+                *s = sign * (LIMITER_THRESHOLD + (LIMITER_CEILING - LIMITER_THRESHOLD) * excess.tanh());
+            } else {
+                *s = x;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureTxPacket {
+    /// Active 20ms PCM frame ready for Opus encoding.
+    Audio([f32; FRAME_SAMPLES]),
+    /// Empty `END_OF_TALKSPURT` marker.
+    EndOfTalkspurt,
+}
+
+pub struct CaptureOutput {
+    pub packets: Vec<CaptureTxPacket>,
+    pub speaking: bool,
+    pub mic_level_db: f32,
+}
+
+pub struct CapturePipeline {
+    hpf: HighPass80Hz,
+    suppressor: Box<dyn NoiseSuppressor>,
+    suppressor_mode: NoiseSuppressionMode,
+    agc: AgcAndLimiter,
+    pre_roll: VecDeque<[f32; FRAME_SAMPLES]>,
+    hangover_left: u8,
+    was_active: bool,
+    pending_eot_packets: u8,
+}
+
+impl CapturePipeline {
+    pub fn new(mode: NoiseSuppressionMode) -> Self {
+        Self {
+            hpf: HighPass80Hz::new(),
+            suppressor: make_suppressor(mode),
+            suppressor_mode: mode,
+            agc: AgcAndLimiter::new(),
+            pre_roll: VecDeque::with_capacity(PREROLL_FRAMES + 1),
+            hangover_left: 0,
+            was_active: false,
+            pending_eot_packets: 0,
+        }
+    }
+
+    pub fn set_noise_suppression(&mut self, mode: NoiseSuppressionMode) {
+        if self.suppressor_mode != mode {
+            self.suppressor = make_suppressor(mode);
+            self.suppressor_mode = mode;
+        }
+    }
+
+    pub fn process_20ms(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        muted: bool,
+        deafened: bool,
+        cfg: &AudioConfig,
+        ptt_active: bool,
+    ) -> CaptureOutput {
+        self.set_noise_suppression(cfg.noise_suppression);
+
+        let mut packets = Vec::new();
+
+        if muted || deafened {
+            self.pre_roll.clear();
+            if self.was_active {
+                self.was_active = false;
+                self.hangover_left = 0;
+                self.pending_eot_packets = 2;
+            }
+            if self.pending_eot_packets > 0 {
+                self.pending_eot_packets -= 1;
+                packets.push(CaptureTxPacket::EndOfTalkspurt);
+            }
+            return CaptureOutput {
+                packets,
+                speaking: false,
+                mic_level_db: -65.0,
+            };
+        }
+
+        let mut buf = *frame;
+
+        // 1. 80 Hz High-Pass Filter removes sub-bass thumps & DC offset
+        self.hpf.process_in_place(&mut buf);
+
+        // 2. Persistent Noise Suppression (two 10 ms 480-sample chunks) BEFORE heavy gain boost
+        let mut c0: [f32; RNNOISE_CHUNK] = buf[..RNNOISE_CHUNK].try_into().unwrap();
+        let mut c1: [f32; RNNOISE_CHUNK] = buf[RNNOISE_CHUNK..].try_into().unwrap();
+        let vad0 = self.suppressor.process_480(&mut c0);
+        let vad1 = self.suppressor.process_480(&mut c1);
+        buf[..RNNOISE_CHUNK].copy_from_slice(&c0);
+        buf[RNNOISE_CHUNK..].copy_from_slice(&c1);
+        let vad_prob = vad0.max(vad1);
+
+        // 3. Apply Mic Input Gain (-6..+24 dB) + Per-Sample AGC (+12 dB max, -18 dBFS target) + Soft Limiter (-1 dBFS)
+        let speech_hint = match cfg.voice_mode {
+            VoiceMode::AlwaysOpen => true,
+            VoiceMode::PushToTalk => ptt_active || self.hangover_left > 0,
+            VoiceMode::VoiceActivation => {
+                vad_prob > 0.25 || compute_rms_db(&buf) + cfg.mic_gain_db >= cfg.vad_threshold_db
+            }
+        };
+        self.agc.process_in_place(
+            &mut buf,
+            cfg.mic_gain_db,
+            cfg.agc_enabled,
+            speech_hint,
+        );
+
+        // 4. Measure RMS dBFS after processing for VAD & live Settings meter
+        let rms_db = compute_rms_db(&buf);
+
+        // 5. Voice Gate (VAD with 500ms hangover, Push-to-Talk with 200ms release delay, or Always Open)
+        let gate_open_now = match cfg.voice_mode {
+            VoiceMode::AlwaysOpen => true,
+            VoiceMode::PushToTalk => ptt_active,
+            VoiceMode::VoiceActivation => {
+                let rnnoise_ok = match self.suppressor_mode {
+                    NoiseSuppressionMode::Light | NoiseSuppressionMode::Strong => vad_prob > 0.30,
+                    NoiseSuppressionMode::Off => true,
+                };
+                rms_db >= cfg.vad_threshold_db && rnnoise_ok
+            }
+        };
+
+        let just_triggered = !self.was_active && gate_open_now;
+
+        let transmit_audio = if gate_open_now {
+            self.hangover_left = match cfg.voice_mode {
+                VoiceMode::VoiceActivation => HANGOVER_FRAMES,
+                VoiceMode::PushToTalk => PTT_RELEASE_DELAY_FRAMES,
+                VoiceMode::AlwaysOpen => 0,
+            };
+            self.was_active = true;
+            self.pending_eot_packets = 0;
+            true
+        } else if self.hangover_left > 0 {
+            self.hangover_left -= 1;
+            true
+        } else {
+            if self.was_active {
+                self.was_active = false;
+                self.pending_eot_packets = 2;
+            }
+            false
+        };
+
+        if transmit_audio {
+            if just_triggered {
+                // Flush the 200ms pre-roll lookback buffer so sentence/word starts are never cut off
+                while let Some(prev) = self.pre_roll.pop_front() {
+                    packets.push(CaptureTxPacket::Audio(prev));
+                }
+            }
+            packets.push(CaptureTxPacket::Audio(buf));
+            CaptureOutput {
+                packets,
+                speaking: true,
+                mic_level_db: rms_db,
+            }
+        } else {
+            if self.pre_roll.len() >= PREROLL_FRAMES {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(buf);
+
+            if self.pending_eot_packets > 0 {
+                self.pending_eot_packets -= 1;
+                packets.push(CaptureTxPacket::EndOfTalkspurt);
+            }
+            CaptureOutput {
+                packets,
+                speaking: false,
+                mic_level_db: rms_db,
+            }
+        }
+    }
+}
+
+fn make_suppressor(mode: NoiseSuppressionMode) -> Box<dyn NoiseSuppressor> {
+    match mode {
+        NoiseSuppressionMode::Off => Box::new(PassthroughSuppressor),
+        NoiseSuppressionMode::Light => Box::new(RnnoiseSuppressor::new(0.60)),
+        NoiseSuppressionMode::Strong => Box::new(RnnoiseSuppressor::new(1.0)),
+    }
+}
+
+pub fn compute_rms_linear(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+pub fn compute_rms_db(samples: &[f32]) -> f32 {
+    let rms = compute_rms_linear(samples) as f64;
+    if rms <= 1e-6 {
+        -65.0
+    } else {
+        (20.0 * rms.log10() as f32).clamp(-65.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rnnoise_scaling_and_preroll_flush_and_eot() {
+        let mut pipe = CapturePipeline::new(NoiseSuppressionMode::Off);
+        let mut cfg = AudioConfig::default();
+        cfg.noise_suppression = NoiseSuppressionMode::Off;
+        cfg.mic_gain_db = 0.0;
+        cfg.agc_enabled = false;
+        cfg.vad_threshold_db = -45.0;
+
+        // Feed 4 quiet frames into the 200ms pre-roll buffer
+        let mut quiet = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in quiet.iter_mut().enumerate() {
+            *s = 0.0005 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48000.0).sin();
+        }
+        for _ in 0..4 {
+            let out = pipe.process_20ms(&quiet, false, false, &cfg, false);
+            assert!(out.packets.is_empty());
+            assert!(!out.speaking);
+        }
+
+        // Now a speech frame crosses VAD threshold -> must flush all 4 pre-roll frames + current frame = 5 frames!
+        let mut loud = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in loud.iter_mut().enumerate() {
+            let env = if i > FRAME_SAMPLES - 64 {
+                (FRAME_SAMPLES - i) as f32 / 64.0
+            } else {
+                1.0
+            };
+            *s = 0.03 * env * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48000.0).sin();
+        }
+        let trig = pipe.process_20ms(&loud, false, false, &cfg, false);
+        assert!(trig.speaking);
+        assert_eq!(trig.packets.len(), 5);
+
+        // Next 25 silent frames stay open for 500ms hangover
+        let silent = [0.0f32; FRAME_SAMPLES];
+        for _ in 0..HANGOVER_FRAMES {
+            let out = pipe.process_20ms(&silent, false, false, &cfg, false);
+            assert!(out.speaking);
+            assert_eq!(out.packets.len(), 1);
+            assert!(matches!(out.packets[0], CaptureTxPacket::Audio(_)));
+        }
+
+        // Next 2 frames emit END_OF_TALKSPURT, then silence
+        let e1 = pipe.process_20ms(&silent, false, false, &cfg, false);
+        let e2 = pipe.process_20ms(&silent, false, false, &cfg, false);
+        let e3 = pipe.process_20ms(&silent, false, false, &cfg, false);
+        assert!(matches!(
+            e1.packets.as_slice(),
+            [CaptureTxPacket::EndOfTalkspurt]
+        ));
+        assert!(matches!(
+            e2.packets.as_slice(),
+            [CaptureTxPacket::EndOfTalkspurt]
+        ));
+        assert!(e3.packets.is_empty());
+    }
+
+    #[test]
+    fn light_and_strong_rnnoise_32768_scaling_and_smooth_agc() {
+        for mode in [NoiseSuppressionMode::Light, NoiseSuppressionMode::Strong] {
+            let mut pipe = CapturePipeline::new(mode);
+            let mut cfg = AudioConfig::default();
+            cfg.noise_suppression = mode;
+            cfg.voice_mode = VoiceMode::AlwaysOpen;
+            cfg.mic_gain_db = 0.0;
+            cfg.agc_enabled = true;
+
+            let mut speech = [0.0f32; FRAME_SAMPLES];
+            for (i, s) in speech.iter_mut().enumerate() {
+                *s = 0.04 * (2.0 * std::f32::consts::PI * 260.0 * i as f32 / 48000.0).sin();
+            }
+            // Feed 2 frames so RNNoise's 480-sample window settles cleanly
+            let _ = pipe.process_20ms(&speech, false, false, &cfg, false);
+            let out = pipe.process_20ms(&speech, false, false, &cfg, false);
+            assert!(out.speaking);
+            assert_eq!(out.packets.len(), 1);
+            if let CaptureTxPacket::Audio(pcm) = out.packets[0] {
+                let rms = compute_rms_linear(&pcm);
+                assert!(rms > 0.03, "mode {mode:?} crushed speech rms={rms}");
+                assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+            } else {
+                panic!("expected Audio frame");
+            }
+        }
+    }
+
+    #[test]
+    fn ptt_has_200ms_release_delay_before_end_of_talkspurt() {
+        let mut pipe = CapturePipeline::new(NoiseSuppressionMode::Off);
+        let mut cfg = AudioConfig::default();
+        cfg.noise_suppression = NoiseSuppressionMode::Off;
+        cfg.voice_mode = VoiceMode::PushToTalk;
+
+        let frame = [0.02f32; FRAME_SAMPLES];
+        let active = pipe.process_20ms(&frame, false, false, &cfg, true);
+        assert!(active.speaking);
+        assert_eq!(active.packets.len(), 1);
+
+        // Release PTT: should hold open for 10 frames (200ms), then send EOT
+        for _ in 0..PTT_RELEASE_DELAY_FRAMES {
+            let tail = pipe.process_20ms(&frame, false, false, &cfg, false);
+            assert!(tail.speaking);
+            assert!(matches!(
+                tail.packets.as_slice(),
+                [CaptureTxPacket::Audio(_)]
+            ));
+        }
+        let e1 = pipe.process_20ms(&frame, false, false, &cfg, false);
+        assert!(!e1.speaking);
+        assert!(matches!(
+            e1.packets.as_slice(),
+            [CaptureTxPacket::EndOfTalkspurt]
+        ));
+    }
+}

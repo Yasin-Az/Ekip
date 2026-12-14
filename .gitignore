@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.pdb
+config.toml
+*.key
+*.log

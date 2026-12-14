@@ -1,0 +1,357 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NoiseSuppressionMode {
+    Off,
+    #[default]
+    #[serde(alias = "Standard")]
+    Light,
+    Strong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BitratePreset {
+    #[serde(alias = "Kbps32")]
+    Balanced,
+    #[default]
+    #[serde(alias = "Kbps48")]
+    High,
+    #[serde(alias = "Kbps64")]
+    Studio,
+}
+
+impl BitratePreset {
+    pub fn bps(self) -> i32 {
+        match self {
+            BitratePreset::Balanced => 48_000,
+            BitratePreset::High => 64_000,
+            BitratePreset::Studio => 96_000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BitratePreset::Balanced => "Balanced (48 kbps · Voice)",
+            BitratePreset::High => "High (64 kbps · Voice, Default)",
+            BitratePreset::Studio => "Studio (96 kbps · Fullband)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VoiceMode {
+    #[default]
+    VoiceActivation,
+    PushToTalk,
+    AlwaysOpen,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PeerAudioPref {
+    /// Gain percentage in 0..=200 (100 = unity gain).
+    pub volume_pct: u16,
+    /// Local mute only affects playback on this machine.
+    pub local_muted: bool,
+}
+
+impl Default for PeerAudioPref {
+    fn default() -> Self {
+        Self {
+            volume_pct: 100,
+            local_muted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub noise_suppression: NoiseSuppressionMode,
+    pub bitrate: BitratePreset,
+    pub voice_mode: VoiceMode,
+    /// Mic input gain in dB (-6.0 ..= 24.0, default 0.0 dB).
+    pub mic_gain_db: f32,
+    /// Lightweight Auto Gain Control targeting -18 dBFS speech RMS.
+    pub agc_enabled: bool,
+    /// VAD RMS threshold in dBFS (-65.0 ..= -15.0, default -45.0).
+    pub vad_threshold_db: f32,
+    /// Push-to-talk key name (e.g. "V", "Left Alt", "Mouse4", "Mouse5", "CapsLock", "Backtick").
+    pub ptt_key: String,
+    /// Play subtle soft press/release cues when Push-to-Talk activates or releases.
+    pub ptt_cues_enabled: bool,
+    pub sound_cues_enabled: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            noise_suppression: NoiseSuppressionMode::Light,
+            bitrate: BitratePreset::High,
+            voice_mode: VoiceMode::VoiceActivation,
+            mic_gain_db: 0.0,
+            agc_enabled: true,
+            vad_threshold_db: -45.0,
+            ptt_key: "V".to_string(),
+            ptt_cues_enabled: true,
+            sound_cues_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub toggle_mute: String,
+    pub toggle_deafen: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            toggle_mute: "Ctrl+Shift+M".to_string(),
+            toggle_deafen: "Ctrl+Shift+D".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct NetworkConfig {
+    /// Blank/None means use iroh's default relays.
+    pub custom_relay_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedPeer {
+    pub node_id: String,
+    pub display_name: String,
+    pub added_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BannedPeer {
+    pub node_id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedRoom {
+    pub room_name: String,
+    pub room_code: String,
+    pub last_joined: u64,
+}
+
+/// Non-secret user preferences stored in `config.toml`.
+/// Private keys and remembered passwords are NEVER stored here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub username: String,
+    pub last_room_code: String,
+    pub last_room_name: String,
+    pub remember_password: bool,
+    pub audio: AudioConfig,
+    pub hotkeys: HotkeysConfig,
+    pub network: NetworkConfig,
+    /// Persisted per-peer playback volume & local mute keyed by stable `endpoint_id`.
+    pub peer_prefs: HashMap<String, PeerAudioPref>,
+    /// Host-side trusted peers (can rejoin without password).
+    pub trusted_peers: Vec<TrustedPeer>,
+    /// Host-side banned peers (rejected immediately on connect).
+    pub banned_peers: Vec<BannedPeer>,
+    /// Client-side 1-click saved rooms (never stores passwords).
+    pub saved_rooms: Vec<SavedRoom>,
+    /// Clicking the window close (X) button hides Ekip to the Windows System Tray.
+    pub minimize_to_tray: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let default_name = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "Player".to_string());
+        let trimmed: String = default_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(24)
+            .collect();
+        Self {
+            username: if trimmed.trim().is_empty() {
+                "Player".to_string()
+            } else {
+                trimmed
+            },
+            last_room_code: String::new(),
+            last_room_name: "Ekip Squad".to_string(),
+            remember_password: false,
+            audio: AudioConfig::default(),
+            hotkeys: HotkeysConfig::default(),
+            network: NetworkConfig::default(),
+            peer_prefs: HashMap::new(),
+            trusted_peers: Vec::new(),
+            banned_peers: Vec::new(),
+            saved_rooms: Vec::new(),
+            minimize_to_tray: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn config_dir() -> PathBuf {
+        if let Some(proj) = ProjectDirs::from("app", "ekip", "Ekip") {
+            proj.config_dir().to_path_buf()
+        } else {
+            PathBuf::from(".")
+        }
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("config.toml")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        Self::load_from(&path)
+    }
+
+    pub fn load_from(path: &PathBuf) -> Self {
+        match fs::read_to_string(path) {
+            Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.audio.mic_gain_db = cfg.audio.mic_gain_db.clamp(0.0, 24.0);
+                    cfg.audio.vad_threshold_db = cfg.audio.vad_threshold_db.clamp(-65.0, -15.0);
+                    for pref in cfg.peer_prefs.values_mut() {
+                        pref.volume_pct = pref.volume_pct.min(200);
+                    }
+                    cfg
+                }
+                Err(err) => {
+                    warn!("Failed to parse config at {:?}: {}; using defaults", path, err);
+                    Self::default()
+                }
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::config_path();
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &PathBuf) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create config directory {:?}", parent))?;
+            }
+        }
+        let encoded = toml::to_string_pretty(self).context("serialize config to TOML")?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, encoded)
+            .with_context(|| format!("write temp config {:?}", tmp_path))?;
+        fs::rename(&tmp_path, path)
+            .or_else(|_| {
+                fs::copy(&tmp_path, path)?;
+                let _ = fs::remove_file(&tmp_path);
+                Ok::<(), std::io::Error>(())
+            })
+            .with_context(|| format!("save config {:?}", path))?;
+        Ok(())
+    }
+
+    pub fn set_peer_pref(&mut self, endpoint_id: String, pref: PeerAudioPref) {
+        self.peer_prefs.insert(
+            endpoint_id,
+            PeerAudioPref {
+                volume_pct: pref.volume_pct.min(200),
+                local_muted: pref.local_muted,
+            },
+        );
+    }
+
+    pub fn upsert_saved_room(&mut self, room_name: String, room_code: String, last_joined: u64) {
+        let code_trimmed = room_code.trim().to_string();
+        if code_trimmed.is_empty() {
+            return;
+        }
+        self.saved_rooms.retain(|r| r.room_code != code_trimmed);
+        self.saved_rooms.insert(
+            0,
+            SavedRoom {
+                room_name,
+                room_code: code_trimmed,
+                last_joined,
+            },
+        );
+        self.saved_rooms.truncate(12);
+    }
+
+    pub fn remove_saved_room(&mut self, room_code: &str) {
+        self.saved_rooms.retain(|r| r.room_code != room_code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_preserves_peer_prefs_and_settings() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ekip_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = temp_dir.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.username = "Kerim".into();
+        cfg.last_room_code = "ekip1:abc123".into();
+        cfg.audio.bitrate = BitratePreset::Studio;
+        cfg.audio.noise_suppression = NoiseSuppressionMode::Strong;
+        cfg.audio.mic_gain_db = 14.0;
+        cfg.audio.agc_enabled = false;
+        cfg.audio.voice_mode = VoiceMode::AlwaysOpen;
+        cfg.audio.ptt_cues_enabled = false;
+        cfg.minimize_to_tray = false;
+        cfg.set_peer_pref(
+            "peer_ep_1".into(),
+            PeerAudioPref {
+                volume_pct: 145,
+                local_muted: true,
+            },
+        );
+        cfg.trusted_peers.push(TrustedPeer {
+            node_id: "node_abc".into(),
+            display_name: "Kian".into(),
+            added_at: 12345,
+        });
+        cfg.banned_peers.push(BannedPeer {
+            node_id: "node_bad".into(),
+            display_name: "Troll".into(),
+        });
+        cfg.upsert_saved_room("Squad".into(), "ekip1:xyz".into(), 999);
+
+        cfg.save_to(&path).expect("save config");
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded, cfg);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

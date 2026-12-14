@@ -1,0 +1,149 @@
+use std::fs;
+use std::path::PathBuf;
+
+use iroh::SecretKey;
+use keyring::{Entry, Error as KeyringError};
+use tracing::warn;
+
+use crate::config::AppConfig;
+
+const SERVICE_NAME: &str = "Ekip";
+const IDENTITY_ACCOUNT: &str = "identity_secret_key";
+const PASSWORD_ACCOUNT: &str = "remembered_room_password";
+
+fn identity_file_path() -> PathBuf {
+    AppConfig::config_dir().join("identity.key")
+}
+
+fn load_key_file(path: &PathBuf) -> Option<SecretKey> {
+    let raw = fs::read_to_string(path).ok()?;
+    let bytes = decode_hex_32(&raw)?;
+    Some(SecretKey::from_bytes(&bytes))
+}
+
+fn save_key_file(path: &PathBuf, key: &SecretKey) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, encode_hex(&key.to_bytes()))
+}
+
+/// Loads persistent Ed25519 SecretKey from OS Credential Manager, falling back to
+/// `identity.key` next to `config.toml` so Host Room Code & Peer NodeId never change across restarts.
+pub fn load_or_create_identity() -> (SecretKey, Option<String>) {
+    let key_file = identity_file_path();
+
+    if let Ok(entry) = Entry::new(SERVICE_NAME, IDENTITY_ACCOUNT) {
+        match entry.get_password() {
+            Ok(hex_str) => {
+                if let Some(bytes) = decode_hex_32(&hex_str) {
+                    return (SecretKey::from_bytes(&bytes), None);
+                }
+                warn!("Corrupt identity key in Credential Manager; checking local key file");
+            }
+            Err(KeyringError::NoEntry) => {
+                // If an identity.key already exists (e.g. from prior keyring fallback), adopt it.
+                if let Some(existing) = load_key_file(&key_file) {
+                    let _ = entry.set_password(&encode_hex(&existing.to_bytes()));
+                    return (existing, None);
+                }
+                let fresh = SecretKey::generate();
+                if entry.set_password(&encode_hex(&fresh.to_bytes())).is_ok() {
+                    return (fresh, None);
+                }
+                if let Err(err) = save_key_file(&key_file, &fresh) {
+                    warn!("Failed to persist identity.key: {}", err);
+                    return (
+                        fresh,
+                        Some("Could not persist identity key; using ephemeral identity for this session.".into()),
+                    );
+                }
+                return (fresh, None);
+            }
+            Err(err) => {
+                warn!("Credential Manager read failed ({}); using local identity.key", err);
+            }
+        }
+    }
+
+    // Fallback: persistent local identity.key next to config.toml
+    if let Some(existing) = load_key_file(&key_file) {
+        return (existing, None);
+    }
+
+    let fresh = SecretKey::generate();
+    if let Err(err) = save_key_file(&key_file, &fresh) {
+        warn!("Failed to persist identity.key: {}", err);
+        return (
+            fresh,
+            Some("Could not persist identity key; using ephemeral identity for this session.".into()),
+        );
+    }
+    (fresh, None)
+}
+
+pub fn load_remembered_password() -> (String, Option<String>) {
+    let Ok(entry) = Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) else {
+        return (String::new(), None);
+    };
+    match entry.get_password() {
+        Ok(pw) => (pw, None),
+        Err(KeyringError::NoEntry) => (String::new(), None),
+        Err(err) => {
+            warn!("Failed reading remembered password from Credential Manager: {}", err);
+            (
+                String::new(),
+                Some("Could not read remembered password from Windows Credential Manager.".into()),
+            )
+        }
+    }
+}
+
+pub fn save_remembered_password(password: &str) -> Option<String> {
+    if password.is_empty() {
+        clear_remembered_password();
+        return None;
+    }
+    match Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) {
+        Ok(entry) => {
+            if let Err(err) = entry.set_password(password) {
+                warn!("Failed saving password to Credential Manager: {}", err);
+                return Some("Could not save password to Windows Credential Manager; kept in RAM only.".into());
+            }
+            None
+        }
+        Err(err) => {
+            warn!("Credential Manager entry error: {}", err);
+            Some("Windows Credential Manager unavailable; password kept in RAM only.".into())
+        }
+    }
+}
+
+pub fn clear_remembered_password() {
+    if let Ok(entry) = Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) {
+        let _ = entry.delete_credential();
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}

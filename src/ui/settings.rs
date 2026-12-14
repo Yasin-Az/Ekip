@@ -1,0 +1,801 @@
+use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
+
+use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, VoiceMode};
+use crate::net::events::AudioDeviceStatus;
+use crate::ui::bidi::format_display_text;
+use crate::ui::icons::{
+    draw_github_icon, ACCENT_CYAN, ACCENT_EMERALD, AMBER_WARN, APP_VERSION, BG_ELEVATED, BG_MAIN,
+    BG_SIDEBAR, BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, DEVELOPER_URL, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+pub struct SettingsModalState {
+    pub open: bool,
+    pub draft_config: AppConfig,
+    pub available_inputs: Vec<String>,
+    pub available_outputs: Vec<String>,
+    pub input_status: AudioDeviceStatus,
+    pub output_status: AudioDeviceStatus,
+    pub hotkey_warning: Option<String>,
+    pub mic_test_enabled: bool,
+    pub recording_ptt_bind: bool,
+}
+
+impl SettingsModalState {
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            open: false,
+            draft_config: config,
+            available_inputs: Vec::new(),
+            available_outputs: Vec::new(),
+            input_status: AudioDeviceStatus::Ok,
+            output_status: AudioDeviceStatus::Ok,
+            hotkey_warning: None,
+            mic_test_enabled: false,
+            recording_ptt_bind: false,
+        }
+    }
+}
+
+pub enum SettingsAction {
+    None,
+    RefreshDevices,
+    SetMicTest(bool),
+    ApplyAndSave(AppConfig),
+    RevokeTrusted(String),
+    UnbanPeer(String),
+    Close,
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    state: &mut SettingsModalState,
+    mic_level_db: f32,
+    local_speaking: bool,
+    captured_ptt_bind: Option<Option<String>>,
+) -> SettingsAction {
+    if !state.open {
+        return SettingsAction::None;
+    }
+
+    if state.recording_ptt_bind {
+        if let Some(res) = captured_ptt_bind {
+            if let Some(key_name) = res {
+                state.draft_config.audio.ptt_key = key_name;
+            }
+            state.recording_ptt_bind = false;
+        }
+    }
+
+    let mut action = SettingsAction::None;
+    let screen = ctx.screen_rect();
+    let modal_w = (screen.width() - 64.0).clamp(440.0, 560.0);
+    let modal_h = (screen.height() - 64.0).clamp(380.0, 620.0);
+    let inner_w = (modal_w - 40.0).max(360.0);
+    let inner_h = (modal_h - 32.0).max(300.0);
+
+    // Subtle dim backdrop so modal separation stays crisp over both Lobby and Room UI
+    egui::Area::new(egui::Id::new("ekip_settings_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (_, bg_resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(8, 10, 14, 155),
+            );
+            if bg_resp.clicked() && !state.recording_ptt_bind {
+                action = SettingsAction::Close;
+            }
+        });
+
+    if !state.recording_ptt_bind && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = SettingsAction::Close;
+    }
+
+    let header_h = 42.0_f32;
+    let footer_h = 92.0_f32;
+    let scroll_h = (inner_h - header_h - footer_h).max(120.0);
+
+    egui::Window::new("Settings")
+        .id(egui::Id::new("ekip_settings_modal"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(inner_w, inner_h))
+        .max_size(Vec2::new(inner_w, inner_h))
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(Color32::from_rgb(0x14, 0x18, 0x20))
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            ui.set_height(inner_h);
+
+            // 1. Fixed Header
+            ui.allocate_ui(Vec2::new(inner_w, header_h), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            RichText::new("×").size(16.0).color(TEXT_SECONDARY),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::splat(26.0));
+                        if ui.add(close_btn).on_hover_text("Close").clicked() {
+                            action = SettingsAction::Close;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let (h_div, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [h_div.left_center(), h_div.right_center()],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+            });
+
+            // 2. Bounded Scrollable Content Area
+            ui.allocate_ui(Vec2::new(inner_w, scroll_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ekip_settings_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                    // Audio Devices
+                    section_heading(ui, "Audio Devices");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Input (Mic)").color(TEXT_SECONDARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Refresh").clicked() {
+                                action = SettingsAction::RefreshDevices;
+                            }
+                            render_device_badge(ui, &state.input_status);
+                        });
+                    });
+                    let selected_in = state
+                        .draft_config
+                        .audio
+                        .input_device
+                        .clone()
+                        .unwrap_or_else(|| "System Default".to_string());
+                    egui::ComboBox::from_id_salt("settings_input_dev")
+                        .width(ui.available_width())
+                        .selected_text(&selected_in)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    state.draft_config.audio.input_device.is_none(),
+                                    "System Default",
+                                )
+                                .clicked()
+                            {
+                                state.draft_config.audio.input_device = None;
+                            }
+                            for dev in &state.available_inputs {
+                                let is_sel = state.draft_config.audio.input_device.as_deref()
+                                    == Some(dev.as_str());
+                                if ui.selectable_label(is_sel, dev).clicked() {
+                                    state.draft_config.audio.input_device = Some(dev.clone());
+                                }
+                            }
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Output (Headphones)").color(TEXT_SECONDARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            render_device_badge(ui, &state.output_status);
+                        });
+                    });
+                    let selected_out = state
+                        .draft_config
+                        .audio
+                        .output_device
+                        .clone()
+                        .unwrap_or_else(|| "System Default".to_string());
+                    egui::ComboBox::from_id_salt("settings_output_dev")
+                        .width(ui.available_width())
+                        .selected_text(&selected_out)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    state.draft_config.audio.output_device.is_none(),
+                                    "System Default",
+                                )
+                                .clicked()
+                            {
+                                state.draft_config.audio.output_device = None;
+                            }
+                            for dev in &state.available_outputs {
+                                let is_sel = state.draft_config.audio.output_device.as_deref()
+                                    == Some(dev.as_str());
+                                if ui.selectable_label(is_sel, dev).clicked() {
+                                    state.draft_config.audio.output_device = Some(dev.clone());
+                                }
+                            }
+                        });
+
+                    ui.add_space(14.0);
+                    section_heading(ui, "Voice Processing & Mic Gain");
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Noise Suppression:").color(TEXT_SECONDARY));
+                        ui.radio_value(
+                            &mut state.draft_config.audio.noise_suppression,
+                            NoiseSuppressionMode::Off,
+                            "Off (Raw / Crisp)",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.noise_suppression,
+                            NoiseSuppressionMode::Light,
+                            "Light (60% Mix)",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.noise_suppression,
+                            NoiseSuppressionMode::Strong,
+                            "Strong (100% RNNoise)",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mic Input Gain:").color(TEXT_SECONDARY));
+                        ui.add(
+                            egui::Slider::new(
+                                &mut state.draft_config.audio.mic_gain_db,
+                                -6.0..=24.0,
+                            )
+                            .suffix(" dB")
+                            .step_by(0.5),
+                        );
+                    });
+
+                    ui.checkbox(
+                        &mut state.draft_config.audio.agc_enabled,
+                        "Auto Gain Control (AGC — +12 dB max, -18 dBFS target, -1 dBFS limiter)",
+                    );
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Audio Quality:").color(TEXT_SECONDARY));
+                        egui::ComboBox::from_id_salt("settings_bitrate")
+                            .width(240.0)
+                            .selected_text(state.draft_config.audio.bitrate.label())
+                            .show_ui(ui, |ui| {
+                                for preset in [
+                                    BitratePreset::Balanced,
+                                    BitratePreset::High,
+                                    BitratePreset::Studio,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.draft_config.audio.bitrate,
+                                        preset,
+                                        preset.label(),
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(8.0);
+                    // Live mic level meter WITH overlaid VAD threshold marker
+                    let norm_level = ((mic_level_db + 65.0) / 65.0).clamp(0.0, 1.0);
+                    let norm_thresh =
+                        ((state.draft_config.audio.vad_threshold_db + 65.0) / 65.0).clamp(0.0, 1.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Mic Level:").color(TEXT_SECONDARY));
+                        let bar_w = 240.0;
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, 14.0), egui::Sense::hover());
+                        ui.painter().rect(
+                            bar_rect,
+                            Rounding::same(4.0),
+                            BG_MAIN,
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
+                        if norm_level > 0.01 {
+                            let fill_rect = Rect::from_min_max(
+                                bar_rect.min,
+                                Pos2::new(
+                                    bar_rect.left() + bar_rect.width() * norm_level,
+                                    bar_rect.bottom(),
+                                ),
+                            );
+                            let bar_col = if local_speaking {
+                                ACCENT_EMERALD
+                            } else {
+                                ACCENT_CYAN
+                            };
+                            ui.painter()
+                                .rect_filled(fill_rect, Rounding::same(4.0), bar_col);
+                        }
+                        if state.draft_config.audio.voice_mode == VoiceMode::VoiceActivation {
+                            let tx = bar_rect.left() + bar_rect.width() * norm_thresh;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(tx, bar_rect.top() - 2.0),
+                                    Pos2::new(tx, bar_rect.bottom() + 2.0),
+                                ],
+                                Stroke::new(2.0_f32, AMBER_WARN),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{mic_level_db:.0} dB"))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let btn_label = if state.mic_test_enabled {
+                            "Stop Microphone Test"
+                        } else {
+                            "Test Microphone (Hear Yourself)"
+                        };
+                        let test_btn = egui::Button::new(
+                            RichText::new(btn_label)
+                                .size(12.0)
+                                .strong()
+                                .color(if state.mic_test_enabled {
+                                    BG_MAIN
+                                } else {
+                                    TEXT_PRIMARY
+                                }),
+                        )
+                        .fill(if state.mic_test_enabled {
+                            ACCENT_EMERALD
+                        } else {
+                            BG_SIDEBAR
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if state.mic_test_enabled {
+                                ACCENT_EMERALD
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(210.0, 26.0));
+                        if ui.add(test_btn).clicked() {
+                            state.mic_test_enabled = !state.mic_test_enabled;
+                            action = SettingsAction::SetMicTest(state.mic_test_enabled);
+                        }
+                        if state.mic_test_enabled {
+                            ui.label(
+                                RichText::new("Loopback active (remote TX paused)")
+                                    .size(11.0)
+                                    .color(ACCENT_EMERALD),
+                            );
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Voice Mode:").color(TEXT_SECONDARY));
+                        ui.radio_value(
+                            &mut state.draft_config.audio.voice_mode,
+                            VoiceMode::VoiceActivation,
+                            "Voice Activity (VAD)",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.voice_mode,
+                            VoiceMode::PushToTalk,
+                            "Push-to-Talk",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.voice_mode,
+                            VoiceMode::AlwaysOpen,
+                            "Always Open",
+                        );
+                    });
+
+                    match state.draft_config.audio.voice_mode {
+                        VoiceMode::VoiceActivation => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("VAD Sensitivity / Threshold:")
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut state.draft_config.audio.vad_threshold_db,
+                                        -65.0..=-15.0,
+                                    )
+                                    .suffix(" dB")
+                                    .step_by(1.0),
+                                );
+                            });
+                        }
+                        VoiceMode::PushToTalk => {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("PTT Keybind:").color(TEXT_SECONDARY));
+                                let rec_text = if state.recording_ptt_bind {
+                                    "Press any key or Mouse4/5 (Esc cancels)...".to_string()
+                                } else {
+                                    format!("Bind: [ {} ]", state.draft_config.audio.ptt_key)
+                                };
+                                let rec_btn = egui::Button::new(
+                                    RichText::new(rec_text)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if state.recording_ptt_bind {
+                                            BG_MAIN
+                                        } else {
+                                            TEXT_PRIMARY
+                                        }),
+                                )
+                                .fill(if state.recording_ptt_bind {
+                                    AMBER_WARN
+                                } else {
+                                    BG_SIDEBAR
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if state.recording_ptt_bind {
+                                        AMBER_WARN
+                                    } else {
+                                        ACCENT_CYAN
+                                    },
+                                ))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(170.0, 26.0));
+                                if ui.add(rec_btn).clicked() {
+                                    state.recording_ptt_bind = !state.recording_ptt_bind;
+                                }
+
+                                egui::ComboBox::from_id_salt("settings_ptt_preset")
+                                    .width(105.0)
+                                    .selected_text("Presets")
+                                    .show_ui(ui, |ui| {
+                                        for key in [
+                                            "Mouse4",
+                                            "Mouse5",
+                                            "Left Alt",
+                                            "V",
+                                            "CapsLock",
+                                            "Backtick",
+                                            "Space",
+                                            "F9",
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut state.draft_config.audio.ptt_key,
+                                                key.to_string(),
+                                                key,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.checkbox(
+                                &mut state.draft_config.audio.ptt_cues_enabled,
+                                "Play subtle press/release Push-to-Talk cues (200ms release tail)",
+                            );
+                        }
+                        VoiceMode::AlwaysOpen => {
+                            ui.label(
+                                RichText::new("Microphone stays open continuously unless muted.")
+                                    .size(11.5)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut state.draft_config.audio.sound_cues_enabled,
+                        "Play sound cues (Mute / Deafen / Join / Leave)",
+                    );
+                    ui.checkbox(
+                        &mut state.draft_config.minimize_to_tray,
+                        "Close button minimizes to System Tray",
+                    );
+
+                    ui.add_space(14.0);
+                    section_heading(ui, "Peer Access Management (Host)");
+                    ui.label(
+                        RichText::new("Trusted Peers (1-click passwordless rejoin)")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    if state.draft_config.trusted_peers.is_empty() {
+                        ui.label(
+                            RichText::new("No trusted peers yet.")
+                                .size(11.5)
+                                .italics()
+                                .color(TEXT_SECONDARY),
+                        );
+                    } else {
+                        for tp in state.draft_config.trusted_peers.clone() {
+                            egui::Frame::none()
+                                .fill(BG_SIDEBAR)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format_display_text(&tp.display_name))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        let short_id: String = tp.node_id.chars().take(12).collect();
+                                        ui.label(
+                                            RichText::new(format!("({short_id}...)"))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Revoke")
+                                                                .size(11.0)
+                                                                .color(AMBER_WARN),
+                                                        )
+                                                        .rounding(Rounding::same(5.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = SettingsAction::RevokeTrusted(
+                                                        tp.node_id.clone(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Banned Peers (blocked from joining)")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    if state.draft_config.banned_peers.is_empty() {
+                        ui.label(
+                            RichText::new("No banned peers.")
+                                .size(11.5)
+                                .italics()
+                                .color(TEXT_SECONDARY),
+                        );
+                    } else {
+                        for bp in state.draft_config.banned_peers.clone() {
+                            egui::Frame::none()
+                                .fill(DANGER_PILL_BG)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgb(0x7F, 0x1D, 0x1D),
+                                ))
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format_display_text(&bp.display_name))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                        let short_id: String = bp.node_id.chars().take(12).collect();
+                                        ui.label(
+                                            RichText::new(format!("({short_id}...)"))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("Unban")
+                                                                .size(11.0)
+                                                                .color(ACCENT_EMERALD),
+                                                        )
+                                                        .rounding(Rounding::same(5.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = SettingsAction::UnbanPeer(
+                                                        bp.node_id.clone(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(3.0);
+                        }
+                    }
+
+                    ui.add_space(14.0);
+                    section_heading(ui, "Global Hotkeys");
+                    if let Some(warn) = &state.hotkey_warning {
+                        ui.label(RichText::new(warn).size(11.5).color(AMBER_WARN));
+                        ui.add_space(4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Toggle Mute:").color(TEXT_SECONDARY));
+                        ui.add_sized(
+                            [180.0, 26.0],
+                            egui::TextEdit::singleline(&mut state.draft_config.hotkeys.toggle_mute)
+                                .hint_text("Ctrl+Shift+M"),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Toggle Deafen:").color(TEXT_SECONDARY));
+                        ui.add_sized(
+                            [180.0, 26.0],
+                            egui::TextEdit::singleline(
+                                &mut state.draft_config.hotkeys.toggle_deafen,
+                            )
+                            .hint_text("Ctrl+Shift+D"),
+                        );
+                    });
+
+                    ui.add_space(14.0);
+                    section_heading(ui, "Network (Advanced)");
+                    ui.label(
+                        RichText::new("Custom Relay URL (leave blank for default iroh relays)")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    let mut relay_str = state
+                        .draft_config
+                        .network
+                        .custom_relay_url
+                        .clone()
+                        .unwrap_or_default();
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::TextEdit::singleline(&mut relay_str)
+                                .hint_text("https://relay.example.com"),
+                        )
+                        .changed()
+                    {
+                        let trimmed = relay_str.trim();
+                        state.draft_config.network.custom_relay_url = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    }
+                    ui.add_space(6.0);
+                });
+            });
+
+            // 3. Fixed Bottom Footer (Dividers + Buttons + Metadata Row with bottom breathing room)
+            ui.allocate_ui(Vec2::new(inner_w, footer_h), |ui| {
+                ui.add_space(8.0);
+                let (f_div, _) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, 1.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [f_div.left_center(), f_div.right_center()],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save & Apply").strong().color(BG_MAIN),
+                        )
+                        .fill(ACCENT_EMERALD)
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(112.0, 32.0));
+                        if ui.add(save_btn).clicked() {
+                            action = SettingsAction::ApplyAndSave(state.draft_config.clone());
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new("Cancel")
+                                    .rounding(Rounding::same(7.0))
+                                    .min_size(Vec2::new(76.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            action = SettingsAction::Close;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Ekip {APP_VERSION}"))
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let link_id = ui.id().with("settings_dev_credit");
+                        let hovered_prev =
+                            ui.memory(|m| m.data.get_temp::<bool>(link_id).unwrap_or(false));
+                        let link_col = if hovered_prev { ACCENT_CYAN } else { TEXT_MUTED };
+
+                        let resp = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                let (gh_rect, gh_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::click());
+                                draw_github_icon(ui.painter(), gh_rect, link_col);
+                                let mut txt =
+                                    RichText::new("Built by Yasin").size(11.5).color(link_col);
+                                if hovered_prev {
+                                    txt = txt.underline();
+                                }
+                                let lbl_resp =
+                                    ui.add(egui::Label::new(txt).sense(egui::Sense::click()));
+                                gh_resp.union(lbl_resp)
+                            })
+                            .inner
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                        let is_hov = resp.hovered();
+                        ui.memory_mut(|m| m.data.insert_temp(link_id, is_hov));
+                        if resp.clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(DEVELOPER_URL));
+                        }
+                    });
+                });
+            });
+        });
+
+    action
+}
+
+fn section_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(13.0)
+            .strong()
+            .color(ACCENT_CYAN),
+    );
+    ui.add_space(4.0);
+}
+
+fn render_device_badge(ui: &mut egui::Ui, status: &AudioDeviceStatus) {
+    match status {
+        AudioDeviceStatus::Ok => {}
+        AudioDeviceStatus::Recovering { reason } => {
+            ui.label(
+                RichText::new(format!("Recovering ({reason})"))
+                    .size(11.0)
+                    .color(AMBER_WARN),
+            );
+        }
+        AudioDeviceStatus::Error { reason } => {
+            ui.label(
+                RichText::new(format!("Error: {reason}"))
+                    .size(11.0)
+                    .color(DANGER_RED),
+            );
+        }
+    }
+}

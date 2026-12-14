@@ -1,0 +1,46 @@
+[package]
+name = "ekip"
+version = "1.0.0-beta"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+arabic_reshaper = "0.4.2"
+arboard = "3.7.0"
+argon2 = "0.5"
+audiopus = "0.2"
+blake3 = "1.5"
+bytes = "1"
+cpal = "0.15"
+directories = "5"
+eframe = "0.29"
+egui = "0.29"
+global-hotkey = "0.6"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+iroh = "1.7.0"
+keyring = { version = "3", features = ["windows-native"] }
+nnnoiseless = "0.5"
+postcard = { version = "1.2.0", features = ["alloc"] }
+rand = "0.8"
+rfd = "0.18.0"
+ringbuf = "0.4"
+rubato = "0.16"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = "0.7"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tray-icon = "0.28.0"
+unicode-bidi = "0.3.18"
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"] }
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[build-dependencies]
+winresource = "0.1.34"
