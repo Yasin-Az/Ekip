@@ -9,6 +9,7 @@ mod protocol;
 mod secrets;
 mod tray;
 mod ui;
+mod updater;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc as std_mpsc, Arc};
@@ -27,6 +28,7 @@ use crate::ui::EkipApp;
 
 fn main() -> eframe::Result<()> {
     diagnostics::install_panic_hook();
+    updater::cleanup_stale_old_executable();
     tracing_subscriber::fmt().with_max_level(Level::INFO).init();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

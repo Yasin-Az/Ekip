@@ -15,6 +15,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use egui::{Color32, Rounding, Stroke};
 use tokio::sync::mpsc;
 use tracing::warn;
+use zeroize::Zeroize;
 
 use crate::config::{AppConfig, AudioConfig, HotkeysConfig};
 use crate::diagnostics::{phase as hb_phase, spawn_ui_heartbeat_watchdog, UiHeartbeat};
@@ -23,15 +24,20 @@ use crate::net::events::{
     PeerDisplay, SessionState, UiCommand,
 };
 use crate::protocol::file_transfer::{
-    infer_attachment_kind, sanitize_file_name, AttachmentCache, MAX_FILE_TRANSFER_BYTES,
+    infer_attachment_kind, sanitize_file_name, validate_image_attachment, AttachmentCache,
+    MAX_FILE_TRANSFER_BYTES, MAX_IMAGE_BYTES,
 };
 use crate::tray::TrayController;
 use crate::ui::chat::{render_chat_area, ChatAction, ChatUiState};
 use crate::ui::connect::{render_connect_screen, ConnectAction, ConnectFormState, ConnectTab};
 use crate::ui::header::{render_top_header, HeaderAction};
-use crate::ui::settings::{render_settings_modal, SettingsAction, SettingsModalState};
+use crate::ui::settings::{
+    render_login_update_modal, render_settings_modal, LoginUpdateModalAction, SettingsAction,
+    SettingsModalState, SettingsUpdateStatus,
+};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarState};
 use crate::ui::theme::{active_theme, apply_theme, set_active_theme};
+use crate::updater::{UpdateCheckOutcome, UpdaterController, UpdaterEvent};
 
 /// Explicit Mute / Deafen state machine (SPEC.md Section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,8 +183,11 @@ pub struct EkipApp {
     in_room_view: bool,
     last_window_room_mode: bool,
     pending_initial_center: bool,
-    pending_window_recenter_frames: u8,
+    window_maximized: bool,
+    saved_restore_rect: Option<(egui::Pos2, egui::Vec2)>,
     is_local_host: bool,
+    room_locked: bool,
+    safety_code: Option<String>,
     active_room_code: String,
     session: SessionState,
     metrics: NetworkMetrics,
@@ -196,6 +205,8 @@ pub struct EkipApp {
     sidebar_state: SidebarState,
     chat_state: ChatUiState,
     settings_modal: SettingsModalState,
+    login_update_modal_open: bool,
+    login_update_status_reset_at: Option<Instant>,
     pending_kick: Option<(u16, String)>,
     pending_join_requests: Vec<PendingJoinRequest>,
     last_preview_audio: AudioConfig,
@@ -211,6 +222,8 @@ pub struct EkipApp {
     app_rx: std_mpsc::Receiver<AppEvent>,
     bg_action_tx: std_mpsc::Sender<BgUiAction>,
     bg_action_rx: std_mpsc::Receiver<BgUiAction>,
+    updater: UpdaterController,
+    updater_rx: std_mpsc::Receiver<UpdaterEvent>,
     hooks: Box<dyn AppHooks>,
 }
 
@@ -268,6 +281,8 @@ impl EkipApp {
         let settings_modal = SettingsModalState::new(config.clone());
         let last_preview_audio = config.audio.clone();
         let last_preview_hotkeys = config.hotkeys.clone();
+        let (updater, updater_rx) =
+            UpdaterController::new(tokio::runtime::Handle::current(), cc.egui_ctx.clone());
 
         let _ = ui_tx.try_send(UiCommand::RefreshDevices);
         let heartbeat = UiHeartbeat::new();
@@ -284,8 +299,11 @@ impl EkipApp {
             in_room_view: false,
             last_window_room_mode: false,
             pending_initial_center: true,
-            pending_window_recenter_frames: 0,
+            window_maximized: false,
+            saved_restore_rect: None,
             is_local_host: false,
+            room_locked: false,
+            safety_code: None,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
             metrics: NetworkMetrics::default(),
@@ -302,6 +320,8 @@ impl EkipApp {
             sidebar_state: SidebarState::default(),
             chat_state: ChatUiState::default(),
             settings_modal,
+            login_update_modal_open: false,
+            login_update_status_reset_at: None,
             pending_kick: None,
             pending_join_requests: Vec::new(),
             last_preview_audio,
@@ -315,6 +335,8 @@ impl EkipApp {
             app_rx,
             bg_action_tx,
             bg_action_rx,
+            updater,
+            updater_rx,
             hooks,
         }
     }
@@ -334,6 +356,9 @@ impl EkipApp {
         } else {
             self.force_quit.store(true, Ordering::SeqCst);
             self.shutdown_threads.store(true, Ordering::SeqCst);
+            self.reset_room_state();
+            self.connect_form.password.zeroize();
+            self.active_room_code.zeroize();
             let _ = self.config.save();
             if let Some(tray) = self.tray.take() {
                 tray.shutdown_and_remove();
@@ -345,25 +370,66 @@ impl EkipApp {
         }
     }
 
-    fn plan_fullscreen_toggle(is_fs: bool, is_max: bool) -> (Vec<egui::ViewportCommand>, u8) {
-        if is_fs || is_max {
+    fn plan_maximize_toggle(
+        currently_maximized: bool,
+        current_rect: Option<(egui::Pos2, egui::Vec2)>,
+        saved_restore_rect: Option<(egui::Pos2, egui::Vec2)>,
+        work_area: egui::Rect,
+    ) -> (
+        bool,
+        Option<(egui::Pos2, egui::Vec2)>,
+        Vec<egui::ViewportCommand>,
+    ) {
+        if currently_maximized {
+            let (restore_pos, restore_size) = saved_restore_rect.unwrap_or_else(|| {
+                let (sz, _, pos) = compute_centered_window_rect(work_area, true);
+                (pos, sz)
+            });
             (
+                false,
+                None,
                 vec![
                     egui::ViewportCommand::Maximized(false),
-                    egui::ViewportCommand::Fullscreen(false),
+                    egui::ViewportCommand::InnerSize(restore_size),
+                    egui::ViewportCommand::OuterPosition(restore_pos),
                 ],
-                4,
             )
         } else {
-            (vec![egui::ViewportCommand::Fullscreen(true)], 0)
+            let next_saved = current_rect.or(saved_restore_rect);
+            (
+                true,
+                next_saved,
+                vec![
+                    egui::ViewportCommand::Maximized(false),
+                    egui::ViewportCommand::OuterPosition(work_area.min),
+                    egui::ViewportCommand::InnerSize(work_area.size()),
+                ],
+            )
         }
     }
 
-    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let (cmds, recenter_frames) = Self::plan_fullscreen_toggle(is_fs, is_max);
-        self.pending_window_recenter_frames = recenter_frames;
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        let os_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let currently_maximized = self.window_maximized || os_max;
+        let current_rect = ctx.input(|i| {
+            match (i.viewport().outer_rect, i.viewport().inner_rect) {
+                (Some(outer), Some(inner))
+                    if inner.width() >= 400.0 && inner.height() >= 300.0 =>
+                {
+                    Some((outer.min, inner.size()))
+                }
+                _ => None,
+            }
+        });
+        let work_area = active_monitor_work_area_logical(ctx);
+        let (next_max, next_saved, cmds) = Self::plan_maximize_toggle(
+            currently_maximized,
+            current_rect,
+            self.saved_restore_rect,
+            work_area,
+        );
+        self.window_maximized = next_max;
+        self.saved_restore_rect = next_saved;
         for cmd in cmds {
             ctx.send_viewport_cmd(cmd);
         }
@@ -373,43 +439,28 @@ impl EkipApp {
     fn sync_window_mode(&mut self, ctx: &egui::Context) {
         let mode_changed = self.last_window_room_mode != self.in_room_view;
         let initial_center = self.pending_initial_center && !self.in_room_view;
-        let viewport_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        let mut recenter_now = false;
-        if self.pending_window_recenter_frames > 0 && !mode_changed {
-            if !viewport_fs {
-                recenter_now = true;
-                self.pending_window_recenter_frames = 0;
-            } else {
-                self.pending_window_recenter_frames =
-                    self.pending_window_recenter_frames.saturating_sub(1);
-                if self.pending_window_recenter_frames == 0 {
-                    recenter_now = true;
-                } else {
-                    ctx.request_repaint();
-                }
-            }
-        }
-        if !mode_changed && !initial_center && !recenter_now {
+        if !mode_changed && !initial_center {
             return;
         }
         self.pending_initial_center = false;
         self.last_window_room_mode = self.in_room_view;
+        if mode_changed {
+            self.window_maximized = false;
+            self.saved_restore_rect = None;
+        }
 
         let work_area = active_monitor_work_area_logical(ctx);
         let (target_size, min_size, pos) = compute_centered_window_rect(work_area, self.in_room_view);
 
         if self.in_room_view {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         } else {
             if mode_changed {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                if viewport_fs {
-                    self.pending_window_recenter_frames = 4;
-                }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
@@ -499,13 +550,25 @@ impl EkipApp {
     }
 
     fn reset_room_state(&mut self) {
+        for entry in &mut self.chat_messages {
+            zeroize_chat_entry(entry);
+        }
         self.chat_messages.clear();
         self.attachment_cache.clear();
         self.chat_state.textures.clear();
         self.chat_state.failed_image_decode.clear();
         self.chat_state.transfer_progress.clear();
         self.chat_state.modal_preview_transfer_id = None;
-        self.chat_state.staged_image = None;
+        self.chat_state.draft.zeroize();
+        if let Some(mut staged) = self.chat_state.staged_image.take() {
+            staged.png_bytes.zeroize();
+            staged.file_name.zeroize();
+        }
+        if let Some(mut code) = self.safety_code.take() {
+            code.zeroize();
+        }
+        self.room_locked = false;
+        self.login_update_modal_open = false;
         self.peers.clear();
         self.metrics = NetworkMetrics::default();
         self.local_peer_id = 0;
@@ -658,7 +721,7 @@ impl EkipApp {
                         {
                             self.connect_form.room_code = self.active_room_code.clone();
                         }
-                        self.connect_form.password.clear();
+                        self.connect_form.password.zeroize();
                         self.connect_form.status_error =
                             Some("Password required — please enter the room password.".into());
                     } else {
@@ -786,22 +849,31 @@ impl EkipApp {
                 }
                 AppEvent::MessageDeleted { msg_id } => {
                     let mut deleted_tid = None;
-                    self.chat_messages.retain(|entry| match entry {
-                        ChatEntry::User { msg_id: id, .. } => *id != msg_id,
-                        ChatEntry::Attachment {
-                            msg_id: id,
-                            attachment,
-                            ..
-                        } => {
-                            if *id == msg_id {
-                                deleted_tid = Some(attachment.transfer_id);
-                                false
-                            } else {
-                                true
+                    let mut i = 0;
+                    while i < self.chat_messages.len() {
+                        let remove = match &self.chat_messages[i] {
+                            ChatEntry::User { msg_id: id, .. } => *id == msg_id,
+                            ChatEntry::Attachment {
+                                msg_id: id,
+                                attachment,
+                                ..
+                            } => {
+                                if *id == msg_id {
+                                    deleted_tid = Some(attachment.transfer_id);
+                                    true
+                                } else {
+                                    false
+                                }
                             }
+                            ChatEntry::System { .. } => false,
+                        };
+                        if remove {
+                            let mut removed = self.chat_messages.remove(i);
+                            zeroize_chat_entry(&mut removed);
+                        } else {
+                            i += 1;
                         }
-                        ChatEntry::System { .. } => true,
-                    });
+                    }
                     if let Some(tid) = deleted_tid {
                         self.attachment_cache.remove(tid);
                         self.chat_state.textures.remove(&tid);
@@ -906,6 +978,17 @@ impl EkipApp {
                         sent_at_unix_ms,
                     );
                 }
+                AppEvent::SafetyCodeUpdated(code) => {
+                    if let Some(mut prev) = self.safety_code.take() {
+                        prev.zeroize();
+                    }
+                    self.safety_code = code;
+                    ctx.request_repaint();
+                }
+                AppEvent::RoomLockChanged(locked) => {
+                    self.room_locked = locked;
+                    ctx.request_repaint();
+                }
                 AppEvent::AttachmentFailed {
                     transfer_id,
                     file_name,
@@ -943,6 +1026,128 @@ impl EkipApp {
         for (file_name, mime_type, kind, bytes) in queued_sends {
             self.send_attachment_bytes(file_name, mime_type, kind, bytes);
         }
+
+        let mut restart_for_update = false;
+        while let Ok(up_ev) = self.updater_rx.try_recv() {
+            match up_ev {
+                UpdaterEvent::CheckSucceeded(outcome) => match outcome {
+                    UpdateCheckOutcome::UpToDate {
+                        current_version,
+                        latest_tag,
+                        releases_url,
+                    } => {
+                        self.settings_modal.update_status = SettingsUpdateStatus::UpToDate {
+                            current_version,
+                            latest_tag,
+                            releases_url,
+                        };
+                        if !self.in_room_view && !self.settings_modal.open {
+                            let deadline = Instant::now() + std::time::Duration::from_secs(4);
+                            self.login_update_status_reset_at = Some(deadline);
+                            ctx.request_repaint_after(std::time::Duration::from_secs(4));
+                        }
+                    }
+                    UpdateCheckOutcome::UpdateAvailable(rel) => {
+                        self.settings_modal.update_status =
+                            SettingsUpdateStatus::UpdateAvailable(rel);
+                        self.login_update_status_reset_at = None;
+                        if !self.in_room_view && !self.settings_modal.open {
+                            self.login_update_modal_open = true;
+                        }
+                    }
+                },
+                UpdaterEvent::CheckFailed {
+                    message,
+                    releases_url,
+                } => {
+                    self.settings_modal.update_status = SettingsUpdateStatus::Error {
+                        message,
+                        release_url: releases_url,
+                    };
+                    if !self.in_room_view
+                        && !self.settings_modal.open
+                        && !self.login_update_modal_open
+                    {
+                        let deadline = Instant::now() + std::time::Duration::from_secs(6);
+                        self.login_update_status_reset_at = Some(deadline);
+                        ctx.request_repaint_after(std::time::Duration::from_secs(6));
+                    }
+                }
+                UpdaterEvent::DownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    if let SettingsUpdateStatus::Downloading {
+                        downloaded_bytes: dl,
+                        total_bytes: tot,
+                        ..
+                    } = &mut self.settings_modal.update_status
+                    {
+                        *dl = downloaded_bytes;
+                        if total_bytes.is_some() {
+                            *tot = total_bytes;
+                        }
+                    }
+                }
+                UpdaterEvent::Verifying => {
+                    if let SettingsUpdateStatus::Downloading { release, .. } =
+                        self.settings_modal.update_status.clone()
+                    {
+                        self.settings_modal.update_status =
+                            SettingsUpdateStatus::Verifying { release };
+                    }
+                }
+                UpdaterEvent::ApplyingUpdate => {
+                    let rel_opt = match self.settings_modal.update_status.clone() {
+                        SettingsUpdateStatus::Verifying { release }
+                        | SettingsUpdateStatus::Downloading { release, .. } => Some(release),
+                        _ => None,
+                    };
+                    if let Some(release) = rel_opt {
+                        self.settings_modal.update_status =
+                            SettingsUpdateStatus::Applying { release };
+                    }
+                }
+                UpdaterEvent::DownloadCancelled => {
+                    let rel_opt = match self.settings_modal.update_status.clone() {
+                        SettingsUpdateStatus::Downloading { release, .. }
+                        | SettingsUpdateStatus::Verifying { release } => Some(release),
+                        _ => None,
+                    };
+                    self.settings_modal.update_status = match rel_opt {
+                        Some(rel) => SettingsUpdateStatus::UpdateAvailable(rel),
+                        None => SettingsUpdateStatus::Idle,
+                    };
+                }
+                UpdaterEvent::DownloadFailed {
+                    message,
+                    release_url,
+                } => {
+                    self.settings_modal.update_status = SettingsUpdateStatus::Error {
+                        message,
+                        release_url,
+                    };
+                }
+                UpdaterEvent::RestartRequired => {
+                    restart_for_update = true;
+                }
+            }
+        }
+        if restart_for_update {
+            self.force_quit.store(true, Ordering::SeqCst);
+            self.shutdown_threads.store(true, Ordering::SeqCst);
+            let _ = self.config.save();
+            if let Some(tray) = self.tray.take() {
+                tray.shutdown_and_remove();
+            }
+            self.send_cmd(UiCommand::Disconnect);
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                std::process::exit(0);
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -957,6 +1162,18 @@ fn read_and_queue_file(
         .unwrap_or("attachment.bin");
     let clean_name = sanitize_file_name(raw_name);
 
+    let (kind, mime_type) = infer_attachment_kind(&clean_name, None);
+    let max_allowed = if matches!(kind, AttachmentKind::Image) {
+        MAX_IMAGE_BYTES
+    } else {
+        MAX_FILE_TRANSFER_BYTES
+    };
+    let max_label = if matches!(kind, AttachmentKind::Image) {
+        "8 MB"
+    } else {
+        "50 MB"
+    };
+
     match std::fs::metadata(path) {
         Ok(meta) => {
             if meta.len() == 0 {
@@ -966,9 +1183,9 @@ fn read_and_queue_file(
                 ctx.request_repaint();
                 return;
             }
-            if meta.len() > MAX_FILE_TRANSFER_BYTES {
+            if meta.len() > max_allowed {
                 let _ = tx.send(BgUiAction::Warning(format!(
-                    "File '{clean_name}' exceeds the 50 MB limit."
+                    "File '{clean_name}' exceeds the {max_label} limit."
                 )));
                 ctx.request_repaint();
                 return;
@@ -984,13 +1201,27 @@ fn read_and_queue_file(
     }
 
     match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() as u64 > MAX_FILE_TRANSFER_BYTES {
+        Ok(mut bytes) => {
+            if bytes.len() as u64 > max_allowed {
+                bytes.zeroize();
                 let _ = tx.send(BgUiAction::Warning(format!(
-                    "File '{clean_name}' exceeds the 50 MB limit."
+                    "File '{clean_name}' exceeds the {max_label} limit."
                 )));
+            } else if matches!(kind, AttachmentKind::Image) {
+                if let Err(err) = validate_image_attachment(&bytes) {
+                    bytes.zeroize();
+                    let _ = tx.send(BgUiAction::Warning(format!(
+                        "Blocked unsafe or invalid image '{clean_name}': {err}"
+                    )));
+                } else {
+                    let _ = tx.send(BgUiAction::PreparedAttachment {
+                        file_name: clean_name,
+                        mime_type,
+                        kind,
+                        bytes,
+                    });
+                }
             } else {
-                let (kind, mime_type) = infer_attachment_kind(&clean_name, None);
                 let _ = tx.send(BgUiAction::PreparedAttachment {
                     file_name: clean_name,
                     mime_type,
@@ -1017,19 +1248,26 @@ impl eframe::App for EkipApp {
         self.drain_events(ctx);
         self.sync_window_mode(ctx);
 
-        let recording_bind = self.settings_modal.open
-            && (self.settings_modal.recording_ptt_bind
-                || self.settings_modal.recording_mute_bind
-                || self.settings_modal.recording_deafen_bind);
-        if self.in_room_view && !recording_bind && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-            self.toggle_fullscreen(ctx);
-        }
-
         if let Some(save_at) = self.peer_prefs_dirty_until {
             if Instant::now() >= save_at {
                 self.peer_prefs_dirty_until = None;
                 if let Err(e) = self.config.save() {
                     warn!("Failed saving peer pref: {}", e);
+                }
+            }
+        }
+
+        if let Some(reset_at) = self.login_update_status_reset_at {
+            if Instant::now() >= reset_at {
+                self.login_update_status_reset_at = None;
+                if !self.settings_modal.open
+                    && !self.login_update_modal_open
+                    && matches!(
+                        self.settings_modal.update_status,
+                        SettingsUpdateStatus::UpToDate { .. } | SettingsUpdateStatus::Error { .. }
+                    )
+                {
+                    self.settings_modal.update_status = SettingsUpdateStatus::Idle;
                 }
             }
         }
@@ -1076,9 +1314,20 @@ impl eframe::App for EkipApp {
                         &self.session,
                         &self.config.saved_rooms,
                         self.warning_banner.as_deref(),
+                        &self.settings_modal.update_status,
                     );
                     match act {
                         ConnectAction::None => {}
+                        ConnectAction::CheckForUpdates => {
+                            self.login_update_status_reset_at = None;
+                            self.settings_modal.update_status = SettingsUpdateStatus::Checking;
+                            self.updater.check_for_updates();
+                            ctx.request_repaint();
+                        }
+                        ConnectAction::OpenUpdateModal => {
+                            self.login_update_status_reset_at = None;
+                            self.login_update_modal_open = true;
+                        }
                         ConnectAction::StartHost {
                             username,
                             room_name,
@@ -1120,6 +1369,9 @@ impl eframe::App for EkipApp {
                                 trusted_peers: self.config.trusted_peers.clone(),
                                 banned_peers: self.config.banned_peers.clone(),
                             });
+                            if !self.connect_form.remember_password {
+                                self.connect_form.password.zeroize();
+                            }
                             ctx.request_repaint();
                         }
                         ConnectAction::JoinRoom {
@@ -1142,6 +1394,9 @@ impl eframe::App for EkipApp {
                                 Some(password)
                             };
                             self.start_join_transition(username, room_code, opt_pw, ctx);
+                            if !self.connect_form.remember_password {
+                                self.connect_form.password.zeroize();
+                            }
                         }
                         ConnectAction::JoinSavedRoom {
                             username,
@@ -1171,6 +1426,7 @@ impl eframe::App for EkipApp {
                             ctx.request_repaint();
                         }
                         ConnectAction::OpenSettings => {
+                            self.login_update_modal_open = false;
                             self.settings_modal.draft_config = self.config.clone();
                             self.last_preview_audio = self.config.audio.clone();
                             self.last_preview_hotkeys = self.config.hotkeys.clone();
@@ -1185,6 +1441,36 @@ impl eframe::App for EkipApp {
                         }
                     }
                 });
+
+            if !self.settings_modal.open && self.login_update_modal_open {
+                match render_login_update_modal(ctx, &self.settings_modal.update_status) {
+                    LoginUpdateModalAction::None => {}
+                    LoginUpdateModalAction::StartUpdateDownload(release) => {
+                        let total_bytes = release
+                            .exe_asset
+                            .as_ref()
+                            .and_then(|a| (a.size > 0).then_some(a.size));
+                        self.settings_modal.update_status = SettingsUpdateStatus::Downloading {
+                            release: release.clone(),
+                            downloaded_bytes: 0,
+                            total_bytes,
+                        };
+                        self.updater.start_download_and_apply(release);
+                    }
+                    LoginUpdateModalAction::CancelUpdateDownload => {
+                        self.updater.cancel_download();
+                    }
+                    LoginUpdateModalAction::Close => {
+                        self.login_update_modal_open = false;
+                        if matches!(
+                            self.settings_modal.update_status,
+                            SettingsUpdateStatus::Error { .. }
+                        ) {
+                            self.settings_modal.update_status = SettingsUpdateStatus::Idle;
+                        }
+                    }
+                }
+            }
         } else {
             // Top Full-Width Header Bar
             let t = active_theme();
@@ -1198,12 +1484,18 @@ impl eframe::App for EkipApp {
                         &self.session,
                         &self.metrics,
                         &self.active_room_code,
+                        self.safety_code.as_deref(),
+                        self.room_locked,
                         self.is_local_host,
+                        self.window_maximized,
                         self.config.audio.bitrate,
                         &mut self.copied_until,
                     ) {
                         HeaderAction::None => {}
                         HeaderAction::CopyRoomCode(code) => {
+                            ctx.copy_text(code);
+                        }
+                        HeaderAction::CopySafetyCode(code) => {
                             ctx.copy_text(code);
                         }
                         HeaderAction::LeaveRoom => {
@@ -1219,7 +1511,7 @@ impl eframe::App for EkipApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         HeaderAction::ToggleMaximizeWindow => {
-                            self.toggle_fullscreen(ctx);
+                            self.toggle_maximize(ctx);
                         }
                         HeaderAction::CloseWindow => {
                             self.request_window_close(ctx, false);
@@ -1244,6 +1536,7 @@ impl eframe::App for EkipApp {
                         self.audio_state.deafened,
                         self.local_speaking,
                         self.is_local_host,
+                        self.room_locked,
                         self.config.audio.bitrate,
                         &self.peers,
                         &self.config.peer_prefs,
@@ -1253,11 +1546,15 @@ impl eframe::App for EkipApp {
                         SidebarAction::ToggleMute => self.apply_toggle_mute(),
                         SidebarAction::ToggleDeafen => self.apply_toggle_deafen(),
                         SidebarAction::OpenSettings => {
+                            self.login_update_modal_open = false;
                             self.settings_modal.draft_config = self.config.clone();
                             self.last_preview_audio = self.config.audio.clone();
                             self.last_preview_hotkeys = self.config.hotkeys.clone();
                             self.settings_modal.open = true;
                             self.send_cmd(UiCommand::RefreshDevices);
+                        }
+                        SidebarAction::ToggleRoomLock(locked) => {
+                            self.send_cmd(UiCommand::SetRoomLocked { locked });
                         }
                         SidebarAction::KickPeer(peer_id) => {
                             let username = self
@@ -1469,6 +1766,26 @@ impl eframe::App for EkipApp {
                     banned_peers: self.config.banned_peers.clone(),
                 });
             }
+            SettingsAction::CheckForUpdates => {
+                self.login_update_status_reset_at = None;
+                self.settings_modal.update_status = SettingsUpdateStatus::Checking;
+                self.updater.check_for_updates();
+            }
+            SettingsAction::StartUpdateDownload(release) => {
+                let total_bytes = release
+                    .exe_asset
+                    .as_ref()
+                    .and_then(|a| (a.size > 0).then_some(a.size));
+                self.settings_modal.update_status = SettingsUpdateStatus::Downloading {
+                    release: release.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes,
+                };
+                self.updater.start_download_and_apply(release);
+            }
+            SettingsAction::CancelUpdateDownload => {
+                self.updater.cancel_download();
+            }
             SettingsAction::Close => {
                 if self.settings_modal.mic_test_enabled {
                     self.settings_modal.mic_test_enabled = false;
@@ -1665,10 +1982,9 @@ impl eframe::App for EkipApp {
             }
         }
 
-        let is_fs_or_max = ctx.input(|i| {
-            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
-        });
-        if self.in_room_view && !is_fs_or_max {
+        let is_maximized =
+            self.window_maximized || ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if self.in_room_view && !is_maximized {
             let t = active_theme();
             render_frameless_resize_handles(ctx);
             ctx.layer_painter(egui::LayerId::new(
@@ -1688,9 +2004,43 @@ impl eframe::App for EkipApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.force_quit.store(true, Ordering::SeqCst);
         self.shutdown_threads.store(true, Ordering::SeqCst);
+        self.reset_room_state();
+        self.connect_form.password.zeroize();
+        self.active_room_code.zeroize();
         let _ = self.config.save();
         self.tray.take();
         self.send_cmd(UiCommand::Disconnect);
+    }
+}
+
+fn zeroize_chat_entry(entry: &mut ChatEntry) {
+    match entry {
+        ChatEntry::System { text, .. } => text.zeroize(),
+        ChatEntry::User {
+            sender_node_id,
+            sender_name,
+            text,
+            ..
+        } => {
+            sender_node_id.zeroize();
+            sender_name.zeroize();
+            text.zeroize();
+        }
+        ChatEntry::Attachment {
+            sender_node_id,
+            sender_name,
+            caption,
+            attachment,
+            ..
+        } => {
+            sender_node_id.zeroize();
+            sender_name.zeroize();
+            attachment.file_name.zeroize();
+            attachment.mime_type.zeroize();
+            if let Some(c) = caption.as_mut() {
+                c.zeroize();
+            }
+        }
     }
 }
 
@@ -1974,24 +2324,40 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_toggle_covers_taskbar_and_restores_centered_window() {
-        let (enter_cmds, enter_recenter) = EkipApp::plan_fullscreen_toggle(false, false);
-        assert_eq!(enter_cmds, vec![egui::ViewportCommand::Fullscreen(true)]);
-        assert_eq!(enter_recenter, 0);
+    fn maximize_toggle_fits_work_area_and_restores_windowed_rect() {
+        let wa = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let orig = Some((egui::pos2(385.0, 150.0), egui::vec2(1150.0, 740.0)));
 
-        let (exit_cmds, exit_recenter) = EkipApp::plan_fullscreen_toggle(true, false);
+        // Maximize strictly fits work_area (never enters Fullscreen, keeping taskbar visible)
+        let (max_state, saved, enter_cmds) = EkipApp::plan_maximize_toggle(false, orig, None, wa);
+        assert!(max_state);
+        assert_eq!(saved, orig);
+        assert_eq!(
+            enter_cmds,
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::OuterPosition(wa.min),
+                egui::ViewportCommand::InnerSize(wa.size()),
+            ]
+        );
+
+        // Restore brings back previous windowed size & position cleanly
+        let (restored_state, cleared_saved, exit_cmds) =
+            EkipApp::plan_maximize_toggle(max_state, None, saved, wa);
+        assert!(!restored_state);
+        assert_eq!(cleared_saved, None);
         assert_eq!(
             exit_cmds,
             vec![
                 egui::ViewportCommand::Maximized(false),
-                egui::ViewportCommand::Fullscreen(false),
+                egui::ViewportCommand::InnerSize(egui::vec2(1150.0, 740.0)),
+                egui::ViewportCommand::OuterPosition(egui::pos2(385.0, 150.0)),
             ]
         );
-        assert_eq!(exit_recenter, 4);
     }
 
     #[test]
     fn version_string_matches_release_tag() {
-        assert_eq!(crate::ui::icons::APP_VERSION, "v1.2.0-beta");
+        assert_eq!(crate::ui::icons::APP_VERSION, "v1.3.0-beta");
     }
 }

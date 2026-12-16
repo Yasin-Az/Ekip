@@ -380,6 +380,11 @@ pub fn spawn_network_supervisor(
                         });
                     }
                 }
+                UiCommand::SetRoomLocked { locked } => {
+                    if let ActiveSession::Host { action_tx, .. } = &active {
+                        let _ = action_tx.try_send(HostAction::SetRoomLocked(locked));
+                    }
+                }
             }
         }
     });
@@ -887,14 +892,50 @@ mod tests {
             .expect("client roster join timeout");
         }
 
-        // Alice sends a 128 KB PNG payload via dedicated uni stream -> Host + Bob receive it
-        let payload = vec![0xABu8; 128 * 1024];
+        // Alice sends a valid PNG image + 128 KB file payload via dedicated uni stream -> Host + Bob receive them
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([16, 185, 129, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+        }
         c1_act_tx
             .send(ClientAction::SendAttachment {
                 transfer_id: 777,
                 file_name: "shot.png".into(),
                 mime_type: "image/png".into(),
                 kind: AttachmentKind::Image,
+                bytes: png_bytes.clone(),
+            })
+            .await
+            .unwrap();
+
+        let host_img = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::AttachmentCompleted { transfer_id, bytes, file_name, .. } = ev {
+                    if transfer_id == 777 {
+                        return (file_name, bytes);
+                    }
+                }
+            }
+            panic!("host missed image attachment");
+        })
+        .await
+        .unwrap();
+        assert_eq!(host_img.0, "shot.png");
+        assert_eq!(host_img.1, png_bytes);
+
+        let payload = vec![0xABu8; 128 * 1024];
+        c1_act_tx
+            .send(ClientAction::SendAttachment {
+                transfer_id: 778,
+                file_name: "blob.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                kind: AttachmentKind::File,
                 bytes: payload.clone(),
             })
             .await
@@ -903,7 +944,7 @@ mod tests {
         let host_got = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = host_ev_rx.recv().await {
                 if let AppEvent::AttachmentCompleted { transfer_id, bytes, file_name, .. } = ev {
-                    if transfer_id == 777 {
+                    if transfer_id == 778 {
                         return (file_name, bytes);
                     }
                 }
@@ -912,13 +953,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(host_got.0, "shot.png");
+        assert_eq!(host_got.0, "blob.bin");
         assert_eq!(host_got.1, payload);
 
         let bob_got = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = c2_ev_rx.recv().await {
                 if let AppEvent::AttachmentCompleted { transfer_id, bytes, sender_name, .. } = ev {
-                    if transfer_id == 777 {
+                    if transfer_id == 778 {
                         return (sender_name, bytes);
                     }
                 }
@@ -1131,13 +1172,23 @@ mod tests {
         }
 
         // Bob sends an attachment -> Host can delete it too
+        let mut bob_png = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bob_png),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+        }
         c2_act_tx
             .send(ClientAction::SendAttachment {
                 transfer_id: 9001,
                 file_name: "pic.png".into(),
                 mime_type: "image/png".into(),
                 kind: AttachmentKind::Image,
-                bytes: vec![1u8; 64],
+                bytes: bob_png,
             })
             .await
             .unwrap();
@@ -1611,6 +1662,234 @@ mod tests {
         .unwrap();
         assert!(peer_got);
 
+        c1_cancel.cancel();
+        host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn security_lock_room_safety_code_and_kick_rekey() {
+        use std::time::Duration;
+
+        let host_sk = SecretKey::generate();
+        let c1_sk = SecretKey::generate();
+        let c2_sk = SecretKey::generate();
+        let c3_sk = SecretKey::generate();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "SecRoom".into(),
+                password: "strong-password".into(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+            },
+            host_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = addr_rx.await.unwrap();
+        let host_safety_1 = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::SafetyCodeUpdated(Some(code)) = ev {
+                    return code;
+                }
+            }
+            panic!("host missing safety code");
+        })
+        .await
+        .unwrap();
+
+        // Connect Client 1 and verify matching safety code
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c1_act_tx, c1_act_rx) = mpsc::channel(16);
+        let (_c1_vout_tx, c1_vout_rx) = mpsc::channel(8);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel(8);
+        let c1_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                password: Some("strong-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            c1_cancel.clone(),
+        ));
+
+        let mut c1_safety_1 = None;
+        let mut c1_joined = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                match ev {
+                    AppEvent::SafetyCodeUpdated(Some(code)) => c1_safety_1 = Some(code),
+                    AppEvent::RosterReplaced { .. } => c1_joined = true,
+                    _ => {}
+                }
+                if c1_safety_1.is_some() && c1_joined {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("c1 join timeout");
+        assert_eq!(c1_safety_1.as_deref(), Some(host_safety_1.as_str()));
+
+        // Host locks the room -> Client 1 sees RoomLockChanged(true), Client 2 is rejected with "Room is locked"
+        host_act_tx
+            .send(HostAction::SetRoomLocked(true))
+            .await
+            .unwrap();
+        let lock_synced = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if let AppEvent::RoomLockChanged(true) = ev {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(lock_synced);
+
+        let (c2_ev_tx, mut c2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c2_act_tx, c2_act_rx) = mpsc::channel(8);
+        let (_c2_vout_tx, c2_vout_rx) = mpsc::channel(8);
+        let (c2_vin_tx, _c2_vin_rx) = mpsc::channel(8);
+        let c2_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                password: Some("strong-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c2_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c2_act_rx,
+            c2_vout_rx,
+            c2_vin_tx,
+            move |ev| {
+                let _ = c2_ev_tx.send(ev);
+            },
+            c2_cancel.clone(),
+        ));
+
+        let locked_reason = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = c2_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("c2 should be rejected while room locked");
+        })
+        .await
+        .unwrap();
+        assert_eq!(locked_reason, "Room is locked");
+        c2_cancel.cancel();
+
+        // Host unlocks room, Client 3 joins -> Host kicks Client 3 -> remaining Alice & Host rotate Safety Code!
+        host_act_tx
+            .send(HostAction::SetRoomLocked(false))
+            .await
+            .unwrap();
+
+        let (c3_ev_tx, mut c3_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c3_act_tx, c3_act_rx) = mpsc::channel(8);
+        let (_c3_vout_tx, c3_vout_rx) = mpsc::channel(8);
+        let (c3_vin_tx, _c3_vin_rx) = mpsc::channel(8);
+        let c3_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Eve".into(),
+                room_code: String::new(),
+                password: Some("strong-password".into()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c3_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c3_act_rx,
+            c3_vout_rx,
+            c3_vin_tx,
+            move |ev| {
+                let _ = c3_ev_tx.send(ev);
+            },
+            c3_cancel.clone(),
+        ));
+
+        let c3_id = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = c3_ev_rx.recv().await {
+                if let AppEvent::RosterReplaced { local_peer_id, .. } = ev {
+                    return local_peer_id;
+                }
+            }
+            panic!("c3 join failed after unlock");
+        })
+        .await
+        .unwrap();
+
+        host_act_tx.send(HostAction::KickPeer(c3_id)).await.unwrap();
+        let host_safety_2 = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::SafetyCodeUpdated(Some(code)) = ev {
+                    if code != host_safety_1 {
+                        return code;
+                    }
+                }
+            }
+            panic!("host did not rotate safety code on kick");
+        })
+        .await
+        .unwrap();
+
+        let c1_safety_2 = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if let AppEvent::SafetyCodeUpdated(Some(code)) = ev {
+                    if code != host_safety_1 {
+                        return code;
+                    }
+                }
+            }
+            panic!("c1 did not rotate safety code on kick");
+        })
+        .await
+        .unwrap();
+        assert_eq!(host_safety_2, c1_safety_2);
+
+        c3_cancel.cancel();
         c1_cancel.cancel();
         host_cancel.cancel();
     }

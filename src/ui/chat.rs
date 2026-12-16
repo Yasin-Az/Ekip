@@ -6,7 +6,9 @@ use image::ImageEncoder;
 
 use crate::diagnostics::{phase as hb_phase, UiHeartbeat};
 use crate::net::events::{AttachmentInfo, AttachmentKind, ChatEntry, PeerDisplay, SessionState};
-use crate::protocol::file_transfer::{format_bytes, AttachmentCache};
+use crate::protocol::file_transfer::{
+    format_bytes, validate_image_attachment, AttachmentCache, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
+};
 use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_editor_text};
 use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon};
 use crate::ui::sidebar::avatar_color;
@@ -796,7 +798,11 @@ fn ensure_image_texture(
     if state.failed_image_decode.contains(&transfer_id) {
         return None;
     }
-    match image::load_from_memory(bytes) {
+    let Ok((_w, _h, fmt)) = validate_image_attachment(bytes) else {
+        state.failed_image_decode.insert(transfer_id);
+        return None;
+    };
+    match image::load_from_memory_with_format(bytes, fmt) {
         Ok(dyn_img) => {
             let rgba = dyn_img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -819,7 +825,11 @@ fn ensure_image_texture(
 fn try_read_clipboard_image(ctx: &egui::Context) -> Option<StagedImage> {
     let mut cb = arboard::Clipboard::new().ok()?;
     let img = cb.get_image().ok()?;
-    if img.width == 0 || img.height == 0 {
+    if img.width == 0
+        || img.height == 0
+        || img.width > MAX_IMAGE_DIMENSION as usize
+        || img.height > MAX_IMAGE_DIMENSION as usize
+    {
         return None;
     }
     let mut png_bytes = Vec::new();
@@ -832,6 +842,9 @@ fn try_read_clipboard_image(ctx: &egui::Context) -> Option<StagedImage> {
             image::ExtendedColorType::Rgba8,
         )
         .ok()?;
+    if png_bytes.is_empty() || (png_bytes.len() as u64) > MAX_IMAGE_BYTES {
+        return None;
+    }
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

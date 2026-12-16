@@ -182,6 +182,9 @@ pub enum UiCommand {
         request_id: u64,
         decision: KnockDecision,
     },
+    SetRoomLocked {
+        locked: bool,
+    },
 }
 
 /// Events sent from Network / Audio engines to the UI.
@@ -234,6 +237,8 @@ pub enum AppEvent {
     JoinRequestCleared {
         request_id: u64,
     },
+    SafetyCodeUpdated(Option<String>),
+    RoomLockChanged(bool),
     MetricsUpdated(NetworkMetrics),
     AudioDevicesEnumerated {
         inputs: Vec<String>,

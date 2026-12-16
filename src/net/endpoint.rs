@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use iroh::endpoint::{presets, PortmapperConfig, QuicTransportConfig};
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
 
-pub const EKIP_ALPN: &[u8] = b"ekip/v1";
+/// Neutral opaque ALPN identifier containing no plaintext application or cipher names.
+pub const EKIP_ALPN: &[u8] = b"rt/2";
 
 #[derive(Debug, Clone)]
 pub enum EndpointProfile {

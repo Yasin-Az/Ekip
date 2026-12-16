@@ -4,9 +4,10 @@ use crate::config::SavedRoom;
 use crate::net::events::SessionState;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_gear_icon, draw_win_close_icon, draw_win_minimize_icon, render_brand_logo, APP_VERSION,
-    DEVELOPER_URL,
+    draw_gear_icon, draw_refresh_icon, draw_win_close_icon, draw_win_minimize_icon,
+    render_brand_logo, APP_VERSION, DEVELOPER_URL,
 };
+use crate::ui::settings::SettingsUpdateStatus;
 use crate::ui::theme::active_theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub enum ConnectAction {
     },
     RemoveSavedRoom(String),
     CancelConnect,
+    CheckForUpdates,
+    OpenUpdateModal,
     OpenSettings,
     MinimizeWindow,
     CloseWindow,
@@ -55,6 +58,7 @@ pub fn render_connect_screen(
     session: &SessionState,
     saved_rooms: &[SavedRoom],
     warning_banner: Option<&str>,
+    update_status: &SettingsUpdateStatus,
 ) -> ConnectAction {
     let t = active_theme();
     let mut action = ConnectAction::None;
@@ -427,43 +431,279 @@ pub fn render_connect_screen(
         },
     );
 
-    // Minimal understated bottom footer cleanly aligned at the bottom
+    // Minimal understated bottom footer cleanly aligned & centered at the bottom:
+    // v1.3.0-beta  •  [↻] Check for updates  •  Built by Yasin
     let footer_rect = Rect::from_min_max(
-        Pos2::new(available.left(), (available.bottom() - 28.0).max(available.top())),
+        Pos2::new(available.left(), (available.bottom() - 30.0).max(available.top())),
         available.right_bottom(),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
-        ui.vertical_centered(|ui| {
-            ui.horizontal(|ui| {
-                let row_w = 185.0;
-                let left_pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                ui.add_space(left_pad);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(
-                    RichText::new(format!("{APP_VERSION}  ·  Built by"))
-                        .size(11.5)
-                        .color(t.text_muted),
-                );
-                let link_id = ui.id().with("lobby_dev_credit");
-                let hov = ui.memory(|m| m.data.get_temp::<bool>(link_id).unwrap_or(false));
-                let col = if hov { t.accent } else { t.text_muted };
-                let mut rt = RichText::new("Yasin").size(11.5).color(col);
-                if hov {
-                    rt = rt.underline();
-                }
-                let resp = ui
-                    .add(egui::Label::new(rt).sense(egui::Sense::click()))
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let is_hovered = resp.hovered();
-                ui.memory_mut(|m| m.data.insert_temp(link_id, is_hovered));
-                if resp.clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(DEVELOPER_URL));
-                }
-            });
-        });
+        ui.set_clip_rect(footer_rect);
+        render_login_footer(ui, update_status, &mut action);
     });
 
     action
+}
+
+fn concise_login_update_error(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("offline") || lower.contains("timed out") || lower.contains("timeout") || lower.contains("dns") {
+        "Offline / timed out".to_string()
+    } else if lower.contains("rate limit") {
+        "Rate limited".to_string()
+    } else if lower.contains("not found") || lower.contains("404") {
+        "Releases unavailable".to_string()
+    } else {
+        "Update check failed".to_string()
+    }
+}
+
+fn render_login_footer(
+    ui: &mut egui::Ui,
+    update_status: &SettingsUpdateStatus,
+    action: &mut ConnectAction,
+) {
+    let t = active_theme();
+    let font = FontId::proportional(11.0);
+    let cy = ui.max_rect().center().y;
+
+    enum FooterUpdateVisual {
+        Idle,
+        Checking,
+        UpToDate,
+        Available(String),
+        Downloading,
+        Error(String, String),
+    }
+
+    let upd_vis = match update_status {
+        SettingsUpdateStatus::Idle => FooterUpdateVisual::Idle,
+        SettingsUpdateStatus::Checking => FooterUpdateVisual::Checking,
+        SettingsUpdateStatus::UpToDate { .. } => FooterUpdateVisual::UpToDate,
+        SettingsUpdateStatus::UpdateAvailable(rel) => {
+            FooterUpdateVisual::Available(format!("Update {}", rel.tag_name))
+        }
+        SettingsUpdateStatus::Downloading { .. }
+        | SettingsUpdateStatus::Verifying { .. }
+        | SettingsUpdateStatus::Applying { .. } => FooterUpdateVisual::Downloading,
+        SettingsUpdateStatus::Error { message, .. } => {
+            FooterUpdateVisual::Error(concise_login_update_error(message), message.clone())
+        }
+    };
+
+    let (upd_text, has_icon_or_spinner) = match &upd_vis {
+        FooterUpdateVisual::Idle => ("Check for updates".to_string(), true),
+        FooterUpdateVisual::Checking => ("Checking...".to_string(), true),
+        FooterUpdateVisual::UpToDate => ("✓ Up to date".to_string(), false),
+        FooterUpdateVisual::Available(lbl) => (lbl.clone(), true),
+        FooterUpdateVisual::Downloading => ("Updating...".to_string(), true),
+        FooterUpdateVisual::Error(short, _) => (short.clone(), true),
+    };
+
+    let ver_str = format!("{APP_VERSION}  •  ");
+    let mid_sep = "  •  ";
+    let built_str = "Built by ";
+    let dev_str = "Yasin";
+
+    let ver_w = ui
+        .painter()
+        .layout_no_wrap(ver_str.clone(), font.clone(), t.text_muted)
+        .size()
+        .x;
+    let upd_txt_w = ui
+        .painter()
+        .layout_no_wrap(upd_text.clone(), font.clone(), t.text_muted)
+        .size()
+        .x;
+    let icon_gap_w = if has_icon_or_spinner { 15.0 } else { 0.0 };
+    let upd_w = icon_gap_w + upd_txt_w;
+    let mid_sep_w = ui
+        .painter()
+        .layout_no_wrap(mid_sep.to_string(), font.clone(), t.text_muted)
+        .size()
+        .x;
+    let built_w = ui
+        .painter()
+        .layout_no_wrap(built_str.to_string(), font.clone(), t.text_muted)
+        .size()
+        .x;
+    let dev_w = ui
+        .painter()
+        .layout_no_wrap(dev_str.to_string(), font.clone(), t.text_muted)
+        .size()
+        .x;
+
+    let total_w = ver_w + upd_w + mid_sep_w + built_w + dev_w;
+    #[cfg(test)]
+    ui.memory_mut(|m| {
+        m.data.insert_temp(egui::Id::new("test_login_footer_total_w"), total_w);
+    });
+    let start_x = ui.max_rect().left() + ((ui.max_rect().width() - total_w) * 0.5).max(8.0);
+    let mut x = start_x;
+
+    // 1. Version label + bullet
+    ui.painter().text(
+        Pos2::new(x, cy),
+        Align2::LEFT_CENTER,
+        ver_str,
+        font.clone(),
+        t.text_muted,
+    );
+    x += ver_w;
+
+    // 2. Understated Update button / status
+    let upd_rect = Rect::from_center_size(
+        Pos2::new(x + upd_w * 0.5, cy),
+        Vec2::new(upd_w + 4.0, 20.0),
+    );
+    #[cfg(test)]
+    ui.memory_mut(|m| {
+        m.data.insert_temp(egui::Id::new("test_login_footer_upd_rect"), upd_rect);
+    });
+    let clickable = !matches!(upd_vis, FooterUpdateVisual::Checking);
+    let upd_resp = if clickable {
+        ui.interact(upd_rect, ui.id().with("login_footer_update_btn"), egui::Sense::click())
+    } else {
+        ui.interact(upd_rect, ui.id().with("login_footer_update_btn"), egui::Sense::hover())
+    };
+    let upd_hov = clickable && upd_resp.hovered();
+    let upd_col = match &upd_vis {
+        FooterUpdateVisual::Idle => {
+            if upd_hov {
+                t.accent
+            } else {
+                t.text_muted
+            }
+        }
+        FooterUpdateVisual::Checking => t.text_muted,
+        FooterUpdateVisual::UpToDate => {
+            if upd_hov {
+                t.accent
+            } else {
+                t.accent_voice
+            }
+        }
+        FooterUpdateVisual::Available(_) | FooterUpdateVisual::Downloading => {
+            if upd_hov {
+                t.accent_hover
+            } else {
+                t.accent_text
+            }
+        }
+        FooterUpdateVisual::Error(_, _) => {
+            if upd_hov {
+                t.danger_pill_text
+            } else {
+                t.danger_text
+            }
+        }
+    };
+
+    if matches!(
+        upd_vis,
+        FooterUpdateVisual::Checking | FooterUpdateVisual::Downloading
+    ) {
+        let spin_rect = Rect::from_center_size(Pos2::new(x + 5.5, cy), Vec2::splat(10.5));
+        let _ = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(spin_rect), |ui| {
+            ui.add(egui::Spinner::new().size(10.5).color(upd_col));
+        });
+    } else if has_icon_or_spinner {
+        let icon_rect = Rect::from_center_size(Pos2::new(x + 5.5, cy + 0.5), Vec2::splat(11.0));
+        draw_refresh_icon(ui.painter(), icon_rect, upd_col);
+    }
+
+    let upd_galley = ui
+        .painter()
+        .layout_no_wrap(upd_text, font.clone(), upd_col);
+    let upd_text_pos = Pos2::new(x + icon_gap_w, cy - upd_galley.size().y * 0.5);
+    let upd_galley_w = upd_galley.size().x;
+    ui.painter().galley(upd_text_pos, upd_galley, upd_col);
+    if upd_hov {
+        let ul_y = upd_text_pos.y + 13.0;
+        ui.painter().line_segment(
+            [
+                Pos2::new(upd_text_pos.x, ul_y),
+                Pos2::new(upd_text_pos.x + upd_galley_w, ul_y),
+            ],
+            Stroke::new(1.0_f32, upd_col),
+        );
+    }
+
+    let upd_resp = if clickable {
+        upd_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        upd_resp
+    };
+    let upd_resp = match &upd_vis {
+        FooterUpdateVisual::Error(_, full_msg) => {
+            upd_resp.on_hover_text(format!("{full_msg}\n\nClick to retry"))
+        }
+        FooterUpdateVisual::Idle => upd_resp.on_hover_text("Check GitHub Releases for updates"),
+        FooterUpdateVisual::UpToDate => upd_resp.on_hover_text("Click to check again"),
+        FooterUpdateVisual::Available(_) | FooterUpdateVisual::Downloading => {
+            upd_resp.on_hover_text("Open update details")
+        }
+        FooterUpdateVisual::Checking => upd_resp,
+    };
+    if upd_resp.clicked() {
+        match upd_vis {
+            FooterUpdateVisual::Available(_) | FooterUpdateVisual::Downloading => {
+                *action = ConnectAction::OpenUpdateModal;
+            }
+            FooterUpdateVisual::Idle
+            | FooterUpdateVisual::UpToDate
+            | FooterUpdateVisual::Error(_, _) => {
+                *action = ConnectAction::CheckForUpdates;
+            }
+            FooterUpdateVisual::Checking => {}
+        }
+    }
+    x += upd_w;
+
+    // 3. Bullet + "Built by "
+    ui.painter().text(
+        Pos2::new(x, cy),
+        Align2::LEFT_CENTER,
+        mid_sep,
+        font.clone(),
+        t.text_muted,
+    );
+    x += mid_sep_w;
+    ui.painter().text(
+        Pos2::new(x, cy),
+        Align2::LEFT_CENTER,
+        built_str,
+        font.clone(),
+        t.text_muted,
+    );
+    x += built_w;
+
+    // 4. Developer credit link "Yasin"
+    let link_rect = Rect::from_center_size(Pos2::new(x + dev_w * 0.5, cy), Vec2::new(dev_w + 4.0, 20.0));
+    let link_resp = ui
+        .interact(link_rect, ui.id().with("lobby_dev_credit"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let link_col = if link_resp.hovered() {
+        t.accent
+    } else {
+        t.text_muted
+    };
+    let dev_galley = ui
+        .painter()
+        .layout_no_wrap(dev_str.to_string(), font, link_col);
+    let dev_pos = Pos2::new(x, cy - dev_galley.size().y * 0.5);
+    let dev_galley_w = dev_galley.size().x;
+    ui.painter().galley(dev_pos, dev_galley, link_col);
+    if link_resp.hovered() {
+        let ul_y = dev_pos.y + 13.0;
+        ui.painter().line_segment(
+            [Pos2::new(dev_pos.x, ul_y), Pos2::new(dev_pos.x + dev_galley_w, ul_y)],
+            Stroke::new(1.0_f32, link_col),
+        );
+    }
+    if link_resp.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(DEVELOPER_URL));
+    }
 }
 
 fn field_label(ui: &mut egui::Ui, label: &str) {
@@ -846,26 +1086,120 @@ mod tests {
             },
         ];
 
-        for tab in [ConnectTab::Join, ConnectTab::Host] {
-            form.tab = tab;
+        for theme in crate::config::ThemeId::ALL {
+            crate::ui::theme::set_active_theme(theme);
+            crate::ui::theme::apply_theme(&ctx, active_theme());
+            for status in [
+                SettingsUpdateStatus::Idle,
+                SettingsUpdateStatus::Checking,
+                SettingsUpdateStatus::UpToDate {
+                    current_version: APP_VERSION.to_string(),
+                    latest_tag: Some(APP_VERSION.to_string()),
+                    releases_url: crate::updater::releases_page_url(),
+                },
+                SettingsUpdateStatus::Error {
+                    message: "Offline or network timeout while checking releases".into(),
+                    release_url: crate::updater::releases_page_url(),
+                },
+            ] {
+                for tab in [ConnectTab::Join, ConnectTab::Host] {
+                    form.tab = tab;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 540.0))),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::none().fill(active_theme().bg_main))
+                            .show(ctx, |ui| {
+                                let _ = render_connect_screen(
+                                    ui,
+                                    &mut username,
+                                    &mut form,
+                                    &SessionState::Disconnected,
+                                    &saved,
+                                    None,
+                                    &status,
+                                );
+                            });
+                    });
+                    let fw = ctx
+                        .memory(|m| m.data.get_temp::<f32>(egui::Id::new("test_login_footer_total_w")))
+                        .unwrap_or(0.0);
+                    assert!(
+                        fw > 100.0 && fw <= 390.0,
+                        "{theme:?} {tab:?} footer width should fit cleanly centered inside 420px window, got {fw}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_login_footer_check_for_updates_triggers_action() {
+        let ctx = egui::Context::default();
+        let mut username = "TestUser".to_string();
+        let mut form = ConnectFormState {
+            tab: ConnectTab::Join,
+            room_code: String::new(),
+            room_name: String::new(),
+            password: String::new(),
+            show_password: false,
+            remember_password: false,
+            status_error: None,
+        };
+        let mut clicked_check = false;
+
+        for step in 0..3 {
+            let mut events = Vec::new();
+            if step == 1 {
+                let r = ctx
+                    .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_login_footer_upd_rect")))
+                    .expect("footer update rect recorded");
+                let pos = r.center();
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if step == 2 {
+                let r = ctx
+                    .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_login_footer_upd_rect")))
+                    .unwrap();
+                let pos = r.center();
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 540.0))),
+                events,
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::none().fill(active_theme().bg_main))
                     .show(ctx, |ui| {
-                        let _ = render_connect_screen(
+                        let act = render_connect_screen(
                             ui,
                             &mut username,
                             &mut form,
                             &SessionState::Disconnected,
-                            &saved,
+                            &[],
                             None,
+                            &SettingsUpdateStatus::Idle,
                         );
+                        if matches!(act, ConnectAction::CheckForUpdates) {
+                            clicked_check = true;
+                        }
                     });
             });
         }
+        assert!(clicked_check);
     }
 }

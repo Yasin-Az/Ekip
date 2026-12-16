@@ -5,14 +5,15 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke
 use crate::config::BitratePreset;
 use crate::net::events::{NetworkMetrics, PathKind, SessionState};
 use crate::ui::icons::{
-    draw_copy_icon, draw_disconnect_icon, draw_win_close_icon, draw_win_maximize_icon,
-    draw_win_minimize_icon, render_brand_logo,
+    draw_copy_icon, draw_disconnect_icon, draw_lock_icon, draw_shield_icon, draw_win_close_icon,
+    draw_win_maximize_icon, draw_win_minimize_icon, render_brand_logo,
 };
 use crate::ui::theme::active_theme;
 
 pub enum HeaderAction {
     None,
     CopyRoomCode(String),
+    CopySafetyCode(String),
     LeaveRoom,
     MinimizeWindow,
     ToggleMaximizeWindow,
@@ -25,7 +26,10 @@ pub fn render_top_header(
     session: &SessionState,
     metrics: &NetworkMetrics,
     active_room_code: &str,
+    safety_code: Option<&str>,
+    room_locked: bool,
     is_local_host: bool,
+    is_maximized: bool,
     bitrate: BitratePreset,
     copied_until: &mut Option<Instant>,
 ) -> HeaderAction {
@@ -178,11 +182,69 @@ pub fn render_top_header(
             );
         }
 
-        // Right side: EkipID pill, Leave Room, divider, Minimize / Fullscreen / Close window controls
-        let is_fullscreen = ui.ctx().input(|i| {
-            i.viewport().fullscreen.unwrap_or(false)
-                || i.viewport().maximized.unwrap_or(false)
-        });
+        if room_locked {
+            ui.add_space(6.0);
+            let lock_resp = render_icon_pill(
+                ui,
+                "LOCKED",
+                t.danger_pill_text,
+                t.danger_pill_bg,
+                t.danger_text,
+                false,
+                |painter, rect, col| draw_lock_icon(painter, rect, true, col),
+            );
+            lock_resp.on_hover_text(
+                "Room is locked by the host. New peers cannot join until unlocked.",
+            );
+        }
+
+        if let Some(code) = safety_code {
+            ui.add_space(6.0);
+            let copied_id = egui::Id::new("ekip_safety_copied_until");
+            let sc_copied_until: Option<Instant> = ui.ctx().memory(|m| m.data.get_temp(copied_id));
+            let is_copied = sc_copied_until.is_some_and(|u| Instant::now() < u);
+            let pill_label = if is_copied {
+                "Verified ✓".to_string()
+            } else {
+                code.to_string()
+            };
+            let sc_resp = render_icon_pill(
+                ui,
+                &pill_label,
+                if is_copied {
+                    t.accent_voice
+                } else {
+                    t.text_secondary
+                },
+                if is_copied { t.live_pill_bg } else { t.bg_surface },
+                if is_copied {
+                    t.live_pill_border
+                } else {
+                    t.border_subtle
+                },
+                true,
+                |painter, rect, col| draw_shield_icon(painter, rect, col),
+            );
+            let clicked = sc_resp.clicked();
+            sc_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "Session Safety Code: {code}\n\nMatching this code with peers in the room confirms your voice, chat, and files are end-to-end encrypted without interception.\n\nClick to copy"
+                ));
+            if clicked {
+                ui.ctx().memory_mut(|m| {
+                    m.data.insert_temp(
+                        copied_id,
+                        Instant::now() + std::time::Duration::from_secs(2),
+                    );
+                });
+                action = HeaderAction::CopySafetyCode(code.to_string());
+            }
+        }
+
+        // Right side: EkipID pill, Leave Room, divider, Minimize / Maximize / Close window controls
+        let is_maximized_eff =
+            is_maximized || ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let mut drag_right_edge = rect.right();
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -225,7 +287,7 @@ pub fn render_top_header(
             draw_win_maximize_icon(
                 ui.painter(),
                 max_rect.shrink(7.0),
-                is_fullscreen,
+                is_maximized_eff,
                 if max_resp.hovered() {
                     t.text_primary
                 } else {
@@ -234,10 +296,10 @@ pub fn render_top_header(
             );
             if max_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if is_fullscreen {
-                    "Exit Fullscreen (F11)"
+                .on_hover_text(if is_maximized_eff {
+                    "Restore"
                 } else {
-                    "Fullscreen (F11)"
+                    "Maximize"
                 })
                 .clicked()
             {
@@ -422,7 +484,7 @@ pub fn render_top_header(
                 let _ = drag_rect;
                 if drag_resp.double_clicked() {
                     action = HeaderAction::ToggleMaximizeWindow;
-                } else if !is_fullscreen
+                } else if !is_maximized_eff
                     && drag_resp.drag_started_by(egui::PointerButton::Primary)
                 {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -468,6 +530,65 @@ fn render_compact_pill(
             Pos2::new(x, rect.center().y - galley.size().y * 0.5),
             galley,
             fg,
+        );
+    }
+    resp
+}
+
+fn render_icon_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+    clickable: bool,
+    draw_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let galley = egui::WidgetText::from(RichText::new(text).size(10.5).strong().color(fg))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+    let pad_x = 8.0;
+    let icon_w = 11.0;
+    let icon_gap = 5.0;
+    let pill_w = (pad_x * 2.0 + icon_w + icon_gap + galley.size().x).ceil();
+    let pill_h = 22.0;
+
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), sense);
+    if ui.is_rect_visible(rect) {
+        let t = active_theme();
+        let draw_bg = if clickable && resp.hovered() {
+            t.bg_surface_hover
+        } else {
+            bg
+        };
+        let draw_fg = if clickable && resp.hovered() {
+            t.text_primary
+        } else {
+            fg
+        };
+        ui.painter()
+            .rect(rect, Rounding::same(11.0), draw_bg, Stroke::new(1.0_f32, border));
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + pad_x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
+        );
+        draw_icon(ui.painter(), icon_rect, draw_fg);
+        ui.painter().galley(
+            Pos2::new(
+                rect.left() + pad_x + icon_w + icon_gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            draw_fg,
         );
     }
     resp

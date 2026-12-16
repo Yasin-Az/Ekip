@@ -2,9 +2,39 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2}
 
 use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, ThemeId, VoiceMode};
 use crate::net::events::AudioDeviceStatus;
+use crate::protocol::file_transfer::format_bytes;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{draw_github_icon, APP_VERSION, DEVELOPER_URL};
 use crate::ui::theme::{active_theme, theme_for_id};
+use crate::updater::{releases_page_url, ReleaseInfo};
+
+#[derive(Debug, Clone, Default)]
+pub enum SettingsUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        current_version: String,
+        latest_tag: Option<String>,
+        releases_url: String,
+    },
+    UpdateAvailable(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+    },
+    Applying {
+        release: ReleaseInfo,
+    },
+    Error {
+        message: String,
+        release_url: String,
+    },
+}
 
 pub struct SettingsModalState {
     pub open: bool,
@@ -18,6 +48,7 @@ pub struct SettingsModalState {
     pub recording_ptt_bind: bool,
     pub recording_mute_bind: bool,
     pub recording_deafen_bind: bool,
+    pub update_status: SettingsUpdateStatus,
 }
 
 impl SettingsModalState {
@@ -34,6 +65,7 @@ impl SettingsModalState {
             recording_ptt_bind: false,
             recording_mute_bind: false,
             recording_deafen_bind: false,
+            update_status: SettingsUpdateStatus::Idle,
         }
     }
 }
@@ -46,7 +78,24 @@ pub enum SettingsAction {
     ApplyAndSave(AppConfig),
     RevokeTrusted(String),
     UnbanPeer(String),
+    CheckForUpdates,
+    StartUpdateDownload(ReleaseInfo),
+    CancelUpdateDownload,
     Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginUpdateModalAction {
+    None,
+    StartUpdateDownload(ReleaseInfo),
+    CancelUpdateDownload,
+    Close,
+}
+
+enum UpdateCardAction {
+    None,
+    StartUpdateDownload(ReleaseInfo),
+    CancelUpdateDownload,
 }
 
 pub fn render_settings_modal(
@@ -846,6 +895,10 @@ pub fn render_settings_modal(
                             Some(trimmed.to_string())
                         };
                     }
+                    ui.add_space(14.0);
+                    section_heading(ui, "Updates");
+                    render_updates_section(ctx, ui, state, &mut action);
+
                     ui.add_space(6.0);
                 });
             });
@@ -957,6 +1010,635 @@ fn render_device_badge(ui: &mut egui::Ui, status: &AudioDeviceStatus) {
                     .size(11.0)
                     .color(t.danger_text),
             );
+        }
+    }
+}
+
+fn render_updates_section(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    state: &mut SettingsModalState,
+    action: &mut SettingsAction,
+) {
+    let t = active_theme();
+    let status = state.update_status.clone();
+    let is_busy = matches!(
+        status,
+        SettingsUpdateStatus::Checking
+            | SettingsUpdateStatus::Downloading { .. }
+            | SettingsUpdateStatus::Verifying { .. }
+            | SettingsUpdateStatus::Applying { .. }
+    );
+
+    egui::Frame::none()
+        .fill(t.bg_surface)
+        .stroke(Stroke::new(1.0_f32, t.border_subtle))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Current version")
+                            .size(11.5)
+                            .color(t.text_muted),
+                    );
+                    ui.label(
+                        RichText::new(APP_VERSION)
+                            .size(13.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let check_label = if matches!(status, SettingsUpdateStatus::Checking) {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    };
+                    let check_btn = egui::Button::new(
+                        RichText::new(check_label)
+                            .size(12.0)
+                            .strong()
+                            .color(if is_busy {
+                                t.text_muted
+                            } else {
+                                t.text_primary
+                            }),
+                    )
+                    .fill(t.bg_input)
+                    .stroke(Stroke::new(1.0_f32, t.border_hover))
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(132.0, 30.0));
+
+                    if ui
+                        .add_enabled(!is_busy, check_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *action = SettingsAction::CheckForUpdates;
+                    }
+
+                    if matches!(status, SettingsUpdateStatus::Checking) {
+                        ui.add_space(4.0);
+                        ui.spinner();
+                    }
+                });
+            });
+
+            match &status {
+                SettingsUpdateStatus::Idle => {}
+                SettingsUpdateStatus::Checking => {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Checking GitHub releases for Yasin-Az/Ekip...")
+                            .size(11.5)
+                            .color(t.text_secondary),
+                    );
+                }
+                SettingsUpdateStatus::UpToDate {
+                    current_version,
+                    latest_tag,
+                    releases_url,
+                } => {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let pill = egui::Frame::none()
+                            .fill(t.live_pill_bg)
+                            .stroke(Stroke::new(1.0_f32, t.live_pill_border))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0));
+                        pill.show(ui, |ui| {
+                            ui.label(
+                                RichText::new("You're up to date")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(t.accent_voice),
+                            );
+                        });
+                        let detail = if let Some(tag) = latest_tag {
+                            format!("{current_version} (latest on GitHub: {tag})")
+                        } else {
+                            format!("{current_version} (no published releases found)")
+                        };
+                        ui.label(RichText::new(detail).size(11.5).color(t.text_secondary));
+                        if ui
+                            .add(
+                                egui::Link::new(
+                                    RichText::new("Releases").size(11.5).color(t.accent_text),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(releases_url));
+                        }
+                    });
+                }
+                SettingsUpdateStatus::UpdateAvailable(_)
+                | SettingsUpdateStatus::Downloading { .. }
+                | SettingsUpdateStatus::Verifying { .. }
+                | SettingsUpdateStatus::Applying { .. }
+                | SettingsUpdateStatus::Error { .. } => {
+                    ui.add_space(8.0);
+                    let div_y = ui.cursor().top();
+                    let w = ui.available_width();
+                    ui.painter().line_segment(
+                        [Pos2::new(ui.cursor().left(), div_y), Pos2::new(ui.cursor().left() + w, div_y)],
+                        Stroke::new(1.0_f32, t.border_subtle),
+                    );
+                    ui.add_space(8.0);
+                    match render_update_status_body(ctx, ui, &status, "ekip_update_release_notes", 88.0) {
+                        UpdateCardAction::None => {}
+                        UpdateCardAction::StartUpdateDownload(rel) => {
+                            *action = SettingsAction::StartUpdateDownload(rel);
+                        }
+                        UpdateCardAction::CancelUpdateDownload => {
+                            *action = SettingsAction::CancelUpdateDownload;
+                        }
+                    }
+                }
+            }
+        });
+}
+
+/// Renders the shared interactive release card (notes, progress, verification, and error fallback)
+/// so Settings and the Login update modal stay 100% consistent.
+fn render_update_status_body(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    status: &SettingsUpdateStatus,
+    notes_scroll_salt: &str,
+    notes_max_h: f32,
+) -> UpdateCardAction {
+    let t = active_theme();
+    let mut action = UpdateCardAction::None;
+
+    match status {
+        SettingsUpdateStatus::Idle
+        | SettingsUpdateStatus::Checking
+        | SettingsUpdateStatus::UpToDate { .. } => {}
+        SettingsUpdateStatus::UpdateAvailable(rel) => {
+            ui.horizontal(|ui| {
+                egui::Frame::none()
+                    .fill(t.accent_bg)
+                    .stroke(Stroke::new(1.0_f32, t.live_pill_border))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{} available", rel.tag_name))
+                                .size(11.0)
+                                .strong()
+                                .color(t.accent_text),
+                        );
+                    });
+
+                if rel.prerelease {
+                    egui::Frame::none()
+                        .fill(t.warn_bg)
+                        .stroke(Stroke::new(1.0_f32, t.warn_border))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Beta")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(t.warn_text),
+                            );
+                        });
+                }
+
+                if let Some(asset) = &rel.exe_asset {
+                    if asset.size > 0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format_bytes(asset.size))
+                                    .size(11.5)
+                                    .color(t.text_muted),
+                            );
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(t.bg_input)
+                .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt(notes_scroll_salt)
+                        .max_height(notes_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let notes = if rel.body.trim().is_empty() {
+                                "No release notes provided for this version."
+                            } else {
+                                rel.body.as_str()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(notes)
+                                        .size(11.5)
+                                        .color(t.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if rel.exe_asset.is_some() {
+                    let dl_btn = egui::Button::new(
+                        RichText::new("Download & Update")
+                            .size(12.0)
+                            .strong()
+                            .color(t.on_accent_text),
+                    )
+                    .fill(t.accent)
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(138.0, 30.0));
+                    if ui
+                        .add(dl_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        action = UpdateCardAction::StartUpdateDownload(rel.clone());
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("No .exe asset attached to this release.")
+                            .size(11.5)
+                            .color(t.warn_text),
+                    );
+                }
+
+                ui.add_space(6.0);
+                let open_btn = egui::Button::new(
+                    RichText::new("Open in Browser")
+                        .size(12.0)
+                        .color(t.accent_text),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(118.0, 30.0));
+                if ui
+                    .add(open_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
+                }
+            });
+        }
+        SettingsUpdateStatus::Downloading {
+            release,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let dl_mb = (*downloaded_bytes as f64) / 1_048_576.0;
+            let frac_opt =
+                total_bytes.map(|tot| ((*downloaded_bytes as f32) / (tot.max(1) as f32)).clamp(0.0, 1.0));
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Downloading {}...", release.tag_name))
+                        .size(12.0)
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if let Some(tot) = total_bytes {
+                        let tot_mb = (*tot as f64) / 1_048_576.0;
+                        let pct = frac_opt.unwrap_or(0.0) * 100.0;
+                        format!("{pct:.0}%  ({dl_mb:.1} / {tot_mb:.1} MB)")
+                    } else {
+                        format!("{dl_mb:.1} MB downloaded")
+                    };
+                    ui.label(
+                        RichText::new(label)
+                            .size(11.5)
+                            .color(t.text_secondary),
+                    );
+                });
+            });
+
+            ui.add_space(5.0);
+            let bar_w = ui.available_width();
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(bar_w, 10.0), egui::Sense::hover());
+            if ui.is_rect_visible(bar_rect) {
+                ui.painter().rect(
+                    bar_rect,
+                    Rounding::same(5.0),
+                    t.bg_input,
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+                let inner_bar = bar_rect.shrink(1.0);
+                if let Some(frac) = frac_opt {
+                    let fill_w = (inner_bar.width() * frac).max(if frac > 0.0 { 4.0 } else { 0.0 });
+                    if fill_w > 0.0 {
+                        let fill_rect = Rect::from_min_size(
+                            inner_bar.min,
+                            Vec2::new(fill_w, inner_bar.height()),
+                        );
+                        ui.painter().rect_filled(fill_rect, Rounding::same(4.0), t.accent);
+                    }
+                } else {
+                    let pulse = (ui.ctx().input(|i| i.time as f32) * 0.9).fract();
+                    let seg_w = inner_bar.width() * 0.28;
+                    let x = inner_bar.left() + (inner_bar.width() - seg_w) * pulse;
+                    let fill_rect = Rect::from_min_size(
+                        Pos2::new(x, inner_bar.top()),
+                        Vec2::new(seg_w, inner_bar.height()),
+                    );
+                    ui.painter().rect_filled(fill_rect, Rounding::same(4.0), t.accent);
+                    ui.ctx().request_repaint();
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let cancel_btn = egui::Button::new(
+                    RichText::new("Cancel")
+                        .size(12.0)
+                        .strong()
+                        .color(t.danger_pill_text),
+                )
+                .fill(t.danger_pill_bg)
+                .stroke(Stroke::new(1.0_f32, t.danger_text))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(82.0, 28.0));
+                if ui
+                    .add(cancel_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    action = UpdateCardAction::CancelUpdateDownload;
+                }
+            });
+        }
+        SettingsUpdateStatus::Verifying { release } => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Verifying {} executable & SHA-256 checksum...",
+                        release.tag_name
+                    ))
+                    .size(12.0)
+                    .color(t.text_secondary),
+                );
+            });
+        }
+        SettingsUpdateStatus::Applying { release } => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Installing {} and restarting Ekip...",
+                        release.tag_name
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(t.accent_text),
+                );
+            });
+        }
+        SettingsUpdateStatus::Error {
+            message,
+            release_url,
+        } => {
+            egui::Frame::none()
+                .fill(t.danger_pill_bg)
+                .stroke(Stroke::new(1.0_f32, t.danger_text))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(message).size(11.5).color(t.danger_pill_text),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let open_url = if release_url.is_empty() {
+                    releases_page_url()
+                } else {
+                    release_url.clone()
+                };
+                let open_btn = egui::Button::new(
+                    RichText::new("Open Release Page")
+                        .size(12.0)
+                        .strong()
+                        .color(t.on_accent_text),
+                )
+                .fill(t.accent)
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(140.0, 28.0));
+                if ui
+                    .add(open_btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    ctx.open_url(egui::OpenUrl::new_tab(open_url));
+                }
+            });
+        }
+    }
+
+    action
+}
+
+/// Compact modal overlay displayed directly over the Login screen when an update is found
+/// or actively downloading/installing.
+pub fn render_login_update_modal(
+    ctx: &egui::Context,
+    status: &SettingsUpdateStatus,
+) -> LoginUpdateModalAction {
+    let t = active_theme();
+    let mut action = LoginUpdateModalAction::None;
+    let screen = ctx.screen_rect();
+    let card_w = (screen.width() - 36.0).clamp(280.0, 372.0);
+    let can_dismiss = !matches!(status, SettingsUpdateStatus::Applying { .. });
+
+    egui::Area::new(egui::Id::new("ekip_login_update_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (_, bg_resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(screen, Rounding::ZERO, t.backdrop_dim);
+            if can_dismiss && bg_resp.clicked() {
+                action = LoginUpdateModalAction::Close;
+            }
+        });
+
+    if can_dismiss && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = LoginUpdateModalAction::Close;
+    }
+
+    let title = match status {
+        SettingsUpdateStatus::UpdateAvailable(_) => "Update Available",
+        SettingsUpdateStatus::Downloading { .. } => "Downloading Update",
+        SettingsUpdateStatus::Verifying { .. } => "Verifying Update",
+        SettingsUpdateStatus::Applying { .. } => "Installing Update",
+        SettingsUpdateStatus::Error { .. } => "Update Failed",
+        _ => "Software Update",
+    };
+
+    let inner_w = (card_w - 32.0).max(248.0);
+    egui::Window::new("Login Update")
+        .id(egui::Id::new("ekip_login_update_modal"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(inner_w, 0.0))
+        .max_width(inner_w)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(t.bg_modal)
+                .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(16.0, 14.0)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new(title)
+                            .size(15.0)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Current: {APP_VERSION}"))
+                            .size(11.0)
+                            .color(t.text_muted),
+                    );
+                });
+                if can_dismiss {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            RichText::new("×").size(16.0).color(t.text_secondary),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::splat(26.0));
+                        if ui
+                            .add(close_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            action = LoginUpdateModalAction::Close;
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(6.0);
+            let (div_rect, _) =
+                ui.allocate_exact_size(Vec2::new(inner_w, 1.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [div_rect.left_center(), div_rect.right_center()],
+                Stroke::new(1.0_f32, t.border_subtle),
+            );
+            ui.add_space(10.0);
+
+            match render_update_status_body(ctx, ui, status, "ekip_login_update_notes", 118.0) {
+                UpdateCardAction::None => {}
+                UpdateCardAction::StartUpdateDownload(rel) => {
+                    action = LoginUpdateModalAction::StartUpdateDownload(rel);
+                }
+                UpdateCardAction::CancelUpdateDownload => {
+                    action = LoginUpdateModalAction::CancelUpdateDownload;
+                }
+            }
+        });
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::updater::{ReleaseAssetInfo, ReleaseInfo};
+    use semver::Version;
+
+    #[test]
+    fn updates_section_renders_cleanly_across_all_themes() {
+        let sample_rel = ReleaseInfo {
+            tag_name: "v1.3.0-beta".to_string(),
+            version: Version::parse("1.3.0-beta").unwrap(),
+            name: "Ekip v1.3.0-beta".to_string(),
+            body: "- Added feature\n- Improved stability across themes".to_string(),
+            html_url: "https://github.com/Yasin-Az/Ekip/releases/tag/v1.3.0-beta".to_string(),
+            prerelease: true,
+            exe_asset: Some(ReleaseAssetInfo {
+                name: "Ekip-v1.3.0-beta.exe".to_string(),
+                download_url: "https://github.com/Yasin-Az/Ekip/releases/download/v1.3.0-beta/Ekip-v1.3.0-beta.exe".to_string(),
+                size: 24_500_000,
+            }),
+            checksum_asset: None,
+        };
+
+        let statuses = vec![
+            SettingsUpdateStatus::Idle,
+            SettingsUpdateStatus::Checking,
+            SettingsUpdateStatus::UpToDate {
+                current_version: APP_VERSION.to_string(),
+                latest_tag: Some("v1.2.1-beta".to_string()),
+                releases_url: releases_page_url(),
+            },
+            SettingsUpdateStatus::UpdateAvailable(sample_rel.clone()),
+            SettingsUpdateStatus::Downloading {
+                release: sample_rel.clone(),
+                downloaded_bytes: 12_250_000,
+                total_bytes: Some(24_500_000),
+            },
+            SettingsUpdateStatus::Error {
+                message: "Cannot rename running executable: folder is write-protected."
+                    .to_string(),
+                release_url: sample_rel.html_url.clone(),
+            },
+        ];
+
+        for theme in ThemeId::ALL {
+            crate::ui::theme::set_active_theme(theme);
+            for status in &statuses {
+                let ctx = egui::Context::default();
+                crate::ui::theme::apply_theme(&ctx, theme_for_id(theme));
+                let mut state = SettingsModalState::new(AppConfig::default());
+                state.open = true;
+                state.update_status = status.clone();
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    let _ = render_settings_modal(ctx, &mut state, -45.0, false, None, None);
+                    if !matches!(status, SettingsUpdateStatus::Idle | SettingsUpdateStatus::Checking | SettingsUpdateStatus::UpToDate { .. }) {
+                        let _ = render_login_update_modal(ctx, status);
+                    }
+                });
+            }
         }
     }
 }

@@ -12,18 +12,25 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use zeroize::{Zeroize, Zeroizing};
+
 use crate::net::endpoint::{build_ekip_endpoint, EndpointProfile, EKIP_ALPN};
 use crate::net::events::{
     AppEvent, AttachmentKind, ChatEntry, NetworkMetrics, PathKind, PeerDisplay, SessionState,
 };
 use crate::net::ProcessCpuSampler;
 use crate::protocol::auth::{compute_auth_proof, derive_room_psk};
+use crate::protocol::crypto::{
+    perform_link_handshake, HandshakeError, LinkRx, LinkTx, RoomSessionCrypto,
+};
 use crate::protocol::file_transfer::{
-    read_file_header, read_file_payload_streaming, sanitize_file_name, send_attachment_on_conn,
-    FileStreamHeader, MAX_FILE_TRANSFER_BYTES,
+    read_encrypted_file_header, read_encrypted_file_payload_streaming, sanitize_file_name,
+    send_encrypted_attachment_on_conn, validate_image_attachment, FileStreamHeader,
+    MAX_FILE_TRANSFER_BYTES, MAX_IMAGE_BYTES,
 };
 use crate::protocol::messages::{
-    read_control_message, write_control_message, ControlMessage, MAX_VOICE_DATAGRAM_BYTES,
+    read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
+    VoiceDatagram, MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::parse_room_code;
 use crate::protocol::types::{sanitize_chat_text, sanitize_username, PeerId};
@@ -60,7 +67,7 @@ pub struct ClientLaunchParams {
 }
 
 pub async fn run_client_session(
-    params: ClientLaunchParams,
+    mut params: ClientLaunchParams,
     mut action_rx: mpsc::Receiver<ClientAction>,
     mut voice_out_rx: mpsc::Receiver<Bytes>,
     voice_in_tx: mpsc::Sender<Bytes>,
@@ -68,6 +75,7 @@ pub async fn run_client_session(
     cancel: CancellationToken,
 ) {
     let emit: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(emit);
+    let password_buf: Option<Zeroizing<String>> = params.password.take().map(Zeroizing::new);
 
     let target_addr = match params.explicit_addr {
         Some(addr) => addr,
@@ -163,7 +171,7 @@ pub async fn run_client_session(
             res = perform_auth(
                 &conn,
                 *ep.id().as_bytes(),
-                params.password.as_deref(),
+                password_buf.as_deref().map(|s| s.as_str()),
                 &clean_username,
                 local_muted.load(Ordering::Relaxed),
                 local_deafened.load(Ordering::Relaxed),
@@ -178,6 +186,10 @@ pub async fn run_client_session(
                 roster,
                 send_stream,
                 recv_stream,
+                link_tx,
+                link_rx,
+                room_crypto,
+                room_locked,
             }) => {
                 attempt = 1;
                 backoff = Duration::from_secs(2);
@@ -204,6 +216,10 @@ pub async fn run_client_session(
                     });
                 }
 
+                emit(AppEvent::SafetyCodeUpdated(Some(
+                    room_crypto.safety_code().to_string(),
+                )));
+                emit(AppEvent::RoomLockChanged(room_locked));
                 emit(AppEvent::SessionChanged(SessionState::Connected {
                     room_name,
                 }));
@@ -230,13 +246,16 @@ pub async fn run_client_session(
                     peers: displays,
                 });
 
-                match run_connected_loop(
+                let exit = run_connected_loop(
                     conn,
                     your_peer_id,
                     my_node_id.clone(),
                     clean_username.clone(),
                     send_stream,
                     recv_stream,
+                    link_tx,
+                    link_rx,
+                    room_crypto,
                     peer_names,
                     &mut action_rx,
                     &mut voice_out_rx,
@@ -246,12 +265,17 @@ pub async fn run_client_session(
                     &emit,
                     &cancel,
                 )
-                .await
-                {
+                .await;
+
+                emit(AppEvent::SafetyCodeUpdated(None));
+                emit(AppEvent::RoomLockChanged(false));
+
+                match exit {
                     ConnectedExit::UserCancelled => break,
                     ConnectedExit::Kicked(reason) => {
                         emit(AppEvent::AuthRejected { reason });
                         emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                        drop(password_buf);
                         ep.close().await;
                         return;
                     }
@@ -268,8 +292,11 @@ pub async fn run_client_session(
             }
             Ok(AuthOutcome::Rejected(reason)) => {
                 conn.close(1u32.into(), b"rejected");
+                emit(AppEvent::SafetyCodeUpdated(None));
+                emit(AppEvent::RoomLockChanged(false));
                 emit(AppEvent::AuthRejected { reason });
                 emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                drop(password_buf);
                 ep.close().await;
                 return;
             }
@@ -288,6 +315,9 @@ pub async fn run_client_session(
         }
     }
 
+    drop(password_buf);
+    emit(AppEvent::SafetyCodeUpdated(None));
+    emit(AppEvent::RoomLockChanged(false));
     ep.close().await;
     emit(AppEvent::SessionChanged(SessionState::Disconnected));
 }
@@ -299,6 +329,10 @@ enum AuthOutcome {
         roster: Vec<crate::protocol::types::PeerInfo>,
         send_stream: SendStream,
         recv_stream: RecvStream,
+        link_tx: LinkTx,
+        link_rx: LinkRx,
+        room_crypto: RoomSessionCrypto,
+        room_locked: bool,
     },
     Rejected(String),
 }
@@ -319,17 +353,21 @@ async fn perform_auth(
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) -> Result<AuthOutcome> {
     let host_endpoint_bytes = *conn.remote_id().as_bytes();
-    let password = password.map(ToOwned::to_owned);
+    let mut password_owned = password.map(|s| Zeroizing::new(s.to_owned()));
     let username = username.to_string();
 
     enum PromptReplyWait {
         Standard {
             send_stream: SendStream,
             recv_stream: RecvStream,
+            link_tx: LinkTx,
+            link_rx: LinkRx,
         },
         WaitingApproval {
             send_stream: SendStream,
             recv_stream: RecvStream,
+            link_tx: LinkTx,
+            link_rx: LinkRx,
         },
         EarlyReject(String),
     }
@@ -338,7 +376,28 @@ async fn perform_auth(
         let (mut send_stream, mut recv_stream) =
             conn.accept_bi().await.context("accept control stream")?;
 
-        let challenge_msg = read_control_message(&mut recv_stream)
+        let link_cipher = match perform_link_handshake(
+            false,
+            &client_endpoint_bytes,
+            &host_endpoint_bytes,
+            &mut send_stream,
+            &mut recv_stream,
+        )
+        .await
+        {
+            Ok(cipher) => cipher,
+            Err(err) => {
+                if let Some(HandshakeError::VersionMismatch { .. }) = err.downcast_ref::<HandshakeError>() {
+                    return Ok(PromptReplyWait::EarlyReject(
+                        "Version mismatch — please update Ekip".to_string(),
+                    ));
+                }
+                return Err(err);
+            }
+        };
+        let (mut link_tx, mut link_rx) = link_cipher.split();
+
+        let challenge_msg = read_encrypted_control_message(&mut recv_stream, &mut link_rx)
             .await?
             .context("EOF waiting for auth prompt")?;
 
@@ -347,8 +406,9 @@ async fn perform_auth(
                 return Ok(PromptReplyWait::EarlyReject(reason));
             }
             ControlMessage::TrustedPrompt => {
-                write_control_message(
+                write_encrypted_control_message(
                     &mut send_stream,
+                    &mut link_tx,
                     &ControlMessage::TrustedJoin {
                         username,
                         muted,
@@ -359,15 +419,21 @@ async fn perform_auth(
                 Ok(PromptReplyWait::Standard {
                     send_stream,
                     recv_stream,
+                    link_tx,
+                    link_rx,
                 })
             }
             ControlMessage::AuthChallenge {
                 room_salt,
                 challenge,
             } => {
-                let Some(pw) = password.filter(|p| !p.is_empty()) else {
-                    let _ = write_control_message(&mut send_stream, &ControlMessage::Disconnect)
-                        .await;
+                let Some(pw) = password_owned.take().filter(|p| !p.is_empty()) else {
+                    let _ = write_encrypted_control_message(
+                        &mut send_stream,
+                        &mut link_tx,
+                        &ControlMessage::Disconnect,
+                    )
+                    .await;
                     let _ = send_stream.finish();
                     return Ok(PromptReplyWait::EarlyReject("Password required".to_string()));
                 };
@@ -378,14 +444,15 @@ async fn perform_auth(
                         .context("Argon2id task join")??;
 
                 let proof = compute_auth_proof(
-                    &room_psk,
+                    &*room_psk,
                     &challenge,
                     &host_endpoint_bytes,
                     &client_endpoint_bytes,
                 );
 
-                write_control_message(
+                write_encrypted_control_message(
                     &mut send_stream,
+                    &mut link_tx,
                     &ControlMessage::AuthResponse {
                         proof,
                         username,
@@ -397,11 +464,14 @@ async fn perform_auth(
                 Ok(PromptReplyWait::Standard {
                     send_stream,
                     recv_stream,
+                    link_tx,
+                    link_rx,
                 })
             }
             ControlMessage::KnockPrompt => {
-                write_control_message(
+                write_encrypted_control_message(
                     &mut send_stream,
+                    &mut link_tx,
                     &ControlMessage::KnockRequest {
                         username,
                         muted,
@@ -413,6 +483,8 @@ async fn perform_auth(
                 Ok(PromptReplyWait::WaitingApproval {
                     send_stream,
                     recv_stream,
+                    link_tx,
+                    link_rx,
                 })
             }
             _ => bail!("expected AuthChallenge, TrustedPrompt, or KnockPrompt"),
@@ -421,26 +493,33 @@ async fn perform_auth(
     .await
     .context("auth timeout")??;
 
-    let (send_stream, recv_stream, reply) = match wait_mode {
+    let (send_stream, recv_stream, link_tx, link_rx, reply) = match wait_mode {
         PromptReplyWait::EarlyReject(reason) => return Ok(AuthOutcome::Rejected(reason)),
         PromptReplyWait::Standard {
             send_stream,
             mut recv_stream,
+            link_tx,
+            mut link_rx,
         } => {
-            let reply = timeout(AUTH_TIMEOUT, read_control_message(&mut recv_stream))
-                .await
-                .context("auth reply timeout")??
-                .context("EOF waiting for JoinAccept/JoinReject")?;
-            (send_stream, recv_stream, reply)
+            let reply = timeout(
+                AUTH_TIMEOUT,
+                read_encrypted_control_message(&mut recv_stream, &mut link_rx),
+            )
+            .await
+            .context("auth reply timeout")??
+            .context("EOF waiting for JoinAccept/JoinReject")?;
+            (send_stream, recv_stream, link_tx, link_rx, reply)
         }
         PromptReplyWait::WaitingApproval {
             send_stream,
             mut recv_stream,
+            link_tx,
+            mut link_rx,
         } => {
-            let reply = read_control_message(&mut recv_stream)
+            let reply = read_encrypted_control_message(&mut recv_stream, &mut link_rx)
                 .await?
                 .context("EOF waiting for host approval")?;
-            (send_stream, recv_stream, reply)
+            (send_stream, recv_stream, link_tx, link_rx, reply)
         }
     };
 
@@ -449,13 +528,30 @@ async fn perform_auth(
             your_peer_id,
             room_name,
             roster,
-        } => Ok(AuthOutcome::Accepted {
-            your_peer_id,
-            room_name,
-            roster,
-            send_stream,
-            recv_stream,
-        }),
+            key_epoch,
+            room_master_key,
+            session_salt,
+            room_locked,
+        } => {
+            let room_crypto = RoomSessionCrypto::from_material(
+                key_epoch,
+                Zeroizing::new(room_master_key),
+                session_salt,
+                host_endpoint_bytes,
+                None,
+            )?;
+            Ok(AuthOutcome::Accepted {
+                your_peer_id,
+                room_name,
+                roster,
+                send_stream,
+                recv_stream,
+                link_tx,
+                link_rx,
+                room_crypto,
+                room_locked,
+            })
+        }
         ControlMessage::JoinReject { reason } => Ok(AuthOutcome::Rejected(reason)),
         _ => bail!("unexpected auth reply message"),
     }
@@ -469,6 +565,9 @@ async fn run_connected_loop(
     my_username: String,
     mut send_stream: SendStream,
     mut recv_stream: RecvStream,
+    mut link_tx: LinkTx,
+    mut link_rx: LinkRx,
+    room_crypto: RoomSessionCrypto,
     mut peer_names: HashMap<PeerId, String>,
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
@@ -478,10 +577,13 @@ async fn run_connected_loop(
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
     cancel: &CancellationToken,
 ) -> ConnectedExit {
+    let shared_crypto = Arc::new(std::sync::RwLock::new(Arc::new(room_crypto)));
+
     let uni_cancel = cancel.child_token();
     let uni_handle = tokio::spawn({
         let conn = conn.clone();
         let emit = emit.clone();
+        let crypto = shared_crypto.clone();
         let uni_cancel = uni_cancel.clone();
         async move {
             loop {
@@ -491,8 +593,9 @@ async fn run_connected_loop(
                         match res {
                             Ok(recv) => {
                                 let emit = emit.clone();
+                                let crypto = crypto.clone();
                                 tokio::spawn(async move {
-                                    handle_client_incoming_file(recv, emit).await;
+                                    handle_client_incoming_file(recv, crypto, emit).await;
                                 });
                             }
                             Err(_) => break,
@@ -510,6 +613,9 @@ async fn run_connected_loop(
         &my_username,
         &mut send_stream,
         &mut recv_stream,
+        &mut link_tx,
+        &mut link_rx,
+        &shared_crypto,
         &mut peer_names,
         action_rx,
         voice_out_rx,
@@ -523,6 +629,12 @@ async fn run_connected_loop(
 
     uni_cancel.cancel();
     let _ = uni_handle.await;
+    // Drop/zeroize any remaining unique RoomSessionCrypto owned inside shared_crypto
+    if let Ok(mut guard) = shared_crypto.write() {
+        if let Some(rc) = Arc::get_mut(&mut *guard) {
+            rc.zeroize();
+        }
+    }
     exit
 }
 
@@ -534,6 +646,9 @@ async fn run_connected_loop_inner(
     my_username: &str,
     send_stream: &mut SendStream,
     recv_stream: &mut RecvStream,
+    link_tx: &mut LinkTx,
+    link_rx: &mut LinkRx,
+    shared_crypto: &Arc<std::sync::RwLock<Arc<RoomSessionCrypto>>>,
     peer_names: &mut HashMap<PeerId, String>,
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
@@ -555,22 +670,48 @@ async fn run_connected_loop_inner(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = write_control_message(send_stream, &ControlMessage::Disconnect).await;
+                let _ = write_encrypted_control_message(send_stream, link_tx, &ControlMessage::Disconnect).await;
                 let _ = send_stream.finish();
                 conn.close(0u32.into(), b"user disconnect");
                 return ConnectedExit::UserCancelled;
             }
             maybe_act = action_rx.recv() => {
                 match maybe_act {
-                    Some(ClientAction::SendChat(raw_text)) => {
-                        if let Some(text) = sanitize_chat_text(&raw_text) {
-                            if write_control_message(send_stream, &ControlMessage::ChatSend { text }).await.is_err() {
-                                return ConnectedExit::HostLost;
+                    Some(ClientAction::SendChat(mut raw_text)) => {
+                        if let Some(mut text) = sanitize_chat_text(&raw_text) {
+                            let sealed_res = {
+                                shared_crypto
+                                    .read()
+                                    .map_err(|_| anyhow::anyhow!("crypto lock poisoned"))
+                                    .and_then(|c| c.seal_chat_tx(my_peer_id, &text))
+                            };
+                            text.zeroize();
+                            raw_text.zeroize();
+                            if let Ok(sealed) = sealed_res {
+                                if write_encrypted_control_message(
+                                    send_stream,
+                                    link_tx,
+                                    &ControlMessage::ChatSend { sealed },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return ConnectedExit::HostLost;
+                                }
                             }
+                        } else {
+                            raw_text.zeroize();
                         }
                     }
                     Some(ClientAction::DeleteMessage { msg_id }) => {
-                        if write_control_message(send_stream, &ControlMessage::DeleteMessage { msg_id }).await.is_err() {
+                        if write_encrypted_control_message(
+                            send_stream,
+                            link_tx,
+                            &ControlMessage::DeleteMessage { msg_id },
+                        )
+                        .await
+                        .is_err()
+                        {
                             return ConnectedExit::HostLost;
                         }
                     }
@@ -579,10 +720,11 @@ async fn run_connected_loop_inner(
                         file_name,
                         mime_type,
                         kind,
-                        bytes,
+                        mut bytes,
                     }) => {
                         let size_bytes = bytes.len() as u64;
                         if size_bytes == 0 || size_bytes > MAX_FILE_TRANSFER_BYTES {
+                            bytes.zeroize();
                             emit(AppEvent::AttachmentFailed {
                                 transfer_id,
                                 file_name,
@@ -590,8 +732,35 @@ async fn run_connected_loop_inner(
                             });
                             continue;
                         }
+                        if matches!(kind, AttachmentKind::Image) {
+                            if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                                bytes.zeroize();
+                                emit(AppEvent::AttachmentFailed {
+                                    transfer_id,
+                                    file_name,
+                                    reason: "Image exceeds 8 MB size limit.".into(),
+                                });
+                                continue;
+                            }
+                            if let Err(err) = validate_image_attachment(&bytes) {
+                                bytes.zeroize();
+                                emit(AppEvent::AttachmentFailed {
+                                    transfer_id,
+                                    file_name,
+                                    reason: format!("Invalid image: {err}"),
+                                });
+                                continue;
+                            }
+                        }
                         let clean_file = sanitize_file_name(&file_name);
                         let ts = unix_ms();
+                        let crypto_arc = match shared_crypto.read() {
+                            Ok(c) => Arc::clone(&*c),
+                            Err(_) => {
+                                bytes.zeroize();
+                                continue;
+                            }
+                        };
                         let header = FileStreamHeader {
                             transfer_id,
                             sender_id: my_peer_id,
@@ -602,26 +771,33 @@ async fn run_connected_loop_inner(
                             size_bytes,
                             kind: kind.into(),
                             sent_at_unix_ms: ts,
+                            key_epoch: crypto_arc.epoch(),
                         };
                         let conn_tx = conn.clone();
                         let emit_tx = emit.clone();
                         tokio::spawn(async move {
                             let hdr_prog = header.clone();
                             let emit_prog = emit_tx.clone();
-                            match send_attachment_on_conn(&conn_tx, &header, &bytes, |done| {
-                                emit_prog(AppEvent::AttachmentProgress {
-                                    transfer_id: hdr_prog.transfer_id,
-                                    sender_id: hdr_prog.sender_id,
-                                    sender_node_id: hdr_prog.sender_node_id.clone(),
-                                    sender_name: hdr_prog.sender_name.clone(),
-                                    file_name: hdr_prog.file_name.clone(),
-                                    mime_type: hdr_prog.mime_type.clone(),
-                                    kind,
-                                    total_bytes: hdr_prog.size_bytes,
-                                    bytes_transferred: done,
-                                    sent_at_unix_ms: hdr_prog.sent_at_unix_ms,
-                                });
-                            })
+                            match send_encrypted_attachment_on_conn(
+                                &conn_tx,
+                                &crypto_arc,
+                                &header,
+                                &bytes,
+                                |done| {
+                                    emit_prog(AppEvent::AttachmentProgress {
+                                        transfer_id: hdr_prog.transfer_id,
+                                        sender_id: hdr_prog.sender_id,
+                                        sender_node_id: hdr_prog.sender_node_id.clone(),
+                                        sender_name: hdr_prog.sender_name.clone(),
+                                        file_name: hdr_prog.file_name.clone(),
+                                        mime_type: hdr_prog.mime_type.clone(),
+                                        kind,
+                                        total_bytes: hdr_prog.size_bytes,
+                                        bytes_transferred: done,
+                                        sent_at_unix_ms: hdr_prog.sent_at_unix_ms,
+                                    });
+                                },
+                            )
                             .await
                             {
                                 Ok(()) => {
@@ -638,6 +814,7 @@ async fn run_connected_loop_inner(
                                     });
                                 }
                                 Err(err) => {
+                                    bytes.zeroize();
                                     emit_tx(AppEvent::AttachmentFailed {
                                         transfer_id,
                                         file_name: clean_file,
@@ -650,11 +827,18 @@ async fn run_connected_loop_inner(
                     Some(ClientAction::UpdateLocalMuteState { muted, deafened }) => {
                         local_muted.store(muted, Ordering::Relaxed);
                         local_deafened.store(deafened, Ordering::Relaxed);
-                        if write_control_message(send_stream, &ControlMessage::StateUpdate {
-                            peer_id: 0,
-                            muted,
-                            deafened,
-                        }).await.is_err() {
+                        if write_encrypted_control_message(
+                            send_stream,
+                            link_tx,
+                            &ControlMessage::StateUpdate {
+                                peer_id: 0,
+                                muted,
+                                deafened,
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
                             return ConnectedExit::HostLost;
                         }
                     }
@@ -666,9 +850,17 @@ async fn run_connected_loop_inner(
             }
             maybe_voice_out = voice_out_rx.recv() => {
                 if let Some(dgram) = maybe_voice_out {
-                    if dgram.len() <= MAX_VOICE_DATAGRAM_BYTES {
-                        let _ = conn.send_datagram(dgram);
-                        voice_pkt_count = voice_pkt_count.saturating_add(1);
+                    if let Ok(dg) = VoiceDatagram::decode(&dgram) {
+                        let sealed_opt = shared_crypto
+                            .read()
+                            .ok()
+                            .and_then(|c| c.seal_voice(my_peer_id, dg.audio_seq, dg.flags, &dg.opus_data).ok());
+                        if let Some(sealed) = sealed_opt {
+                            if sealed.len() <= MAX_VOICE_DATAGRAM_BYTES {
+                                let _ = conn.send_datagram(Bytes::from(sealed));
+                                voice_pkt_count = voice_pkt_count.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
@@ -676,14 +868,31 @@ async fn run_connected_loop_inner(
                 match dgram_res {
                     Ok(raw) => {
                         if raw.len() <= MAX_VOICE_DATAGRAM_BYTES && !local_deafened.load(Ordering::Relaxed) {
-                            voice_pkt_count = voice_pkt_count.saturating_add(1);
-                            let _ = voice_in_tx.try_send(raw);
+                            let opened = shared_crypto
+                                .read()
+                                .ok()
+                                .and_then(|c| c.open_voice(&raw).ok());
+                            if let Some((sender_id, audio_seq, flags, opus_data)) = opened {
+                                if sender_id != my_peer_id {
+                                    if let Ok(plain_dg) = (VoiceDatagram {
+                                        sender_id,
+                                        audio_seq,
+                                        flags,
+                                        opus_data: Bytes::from(opus_data),
+                                    })
+                                    .encode()
+                                    {
+                                        voice_pkt_count = voice_pkt_count.saturating_add(1);
+                                        let _ = voice_in_tx.try_send(plain_dg);
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(_) => return ConnectedExit::HostLost,
                 }
             }
-            ctrl_res = read_control_message(recv_stream) => {
+            ctrl_res = read_encrypted_control_message(recv_stream, link_rx) => {
                 match ctrl_res {
                     Ok(Some(msg)) => match msg {
                         ControlMessage::PeerJoined(info) => {
@@ -724,17 +933,57 @@ async fn run_connected_loop_inner(
                             sender_id,
                             sender_node_id,
                             sender_name,
-                            text,
                             sent_at_unix_ms,
+                            sealed,
                         } => {
-                            emit(AppEvent::ChatReceived(ChatEntry::User {
-                                msg_id,
-                                sender_id,
-                                sender_node_id,
-                                sender_name,
-                                text,
-                                sent_at_unix_ms,
-                            }));
+                            let opened = shared_crypto.read().ok().and_then(|c| {
+                                c.open_chat_broadcast(
+                                    msg_id,
+                                    sender_id,
+                                    sent_at_unix_ms,
+                                    &sender_node_id,
+                                    &sealed,
+                                )
+                                .ok()
+                            });
+                            if let Some(raw_text) = opened {
+                                if let Some(text) = sanitize_chat_text(&raw_text) {
+                                    emit(AppEvent::ChatReceived(ChatEntry::User {
+                                        msg_id,
+                                        sender_id,
+                                        sender_node_id,
+                                        sender_name,
+                                        text,
+                                        sent_at_unix_ms,
+                                    }));
+                                }
+                            }
+                        }
+                        ControlMessage::SessionRekey {
+                            key_epoch,
+                            master_key,
+                            session_salt,
+                        } => {
+                            if let Ok(mut guard) = shared_crypto.write() {
+                                match guard.rotate_to(
+                                    key_epoch,
+                                    Zeroizing::new(master_key),
+                                    session_salt,
+                                ) {
+                                    Ok(rotated) => {
+                                        let code = rotated.safety_code().to_string();
+                                        *guard = Arc::new(rotated);
+                                        emit(AppEvent::SafetyCodeUpdated(Some(code)));
+                                    }
+                                    Err(err) => {
+                                        warn!("Session rekey failed: {err:#}");
+                                        return ConnectedExit::HostLost;
+                                    }
+                                }
+                            }
+                        }
+                        ControlMessage::RoomLockUpdated { locked } => {
+                            emit(AppEvent::RoomLockChanged(locked));
                         }
                         ControlMessage::DeleteMessage { msg_id } => {
                             emit(AppEvent::MessageDeleted { msg_id });
@@ -807,9 +1056,15 @@ async fn run_connected_loop_inner(
 
 async fn handle_client_incoming_file(
     mut recv: RecvStream,
+    shared_crypto: Arc<std::sync::RwLock<Arc<RoomSessionCrypto>>>,
     emit: Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) {
-    let header = match read_file_header(&mut recv).await {
+    let crypto_arc = match shared_crypto.read() {
+        Ok(c) => Arc::clone(&*c),
+        Err(_) => return,
+    };
+
+    let header = match read_encrypted_file_header(&mut recv, &crypto_arc).await {
         Ok(h) => h,
         Err(err) => {
             warn!("Rejected incoming attachment stream: {err:#}");
@@ -817,6 +1072,18 @@ async fn handle_client_incoming_file(
         }
     };
     let kind: AttachmentKind = header.kind.into();
+    if matches!(kind, AttachmentKind::Image) && header.size_bytes > MAX_IMAGE_BYTES {
+        warn!(
+            "Rejected incoming oversized image '{}' ({} bytes)",
+            header.file_name, header.size_bytes
+        );
+        emit(AppEvent::AttachmentFailed {
+            transfer_id: header.transfer_id,
+            file_name: header.file_name,
+            reason: "Image exceeds 8 MB size limit.".into(),
+        });
+        return;
+    }
     emit(AppEvent::AttachmentProgress {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
@@ -831,7 +1098,7 @@ async fn handle_client_incoming_file(
     });
 
     let header_ref = header.clone();
-    let bytes = match read_file_payload_streaming(&mut recv, header.size_bytes, |done| {
+    let mut bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_arc, &header, |done| {
         emit(AppEvent::AttachmentProgress {
             transfer_id: header_ref.transfer_id,
             sender_id: header_ref.sender_id,
@@ -857,6 +1124,18 @@ async fn handle_client_incoming_file(
             return;
         }
     };
+
+    if matches!(kind, AttachmentKind::Image) {
+        if let Err(err) = validate_image_attachment(&bytes) {
+            bytes.zeroize();
+            emit(AppEvent::AttachmentFailed {
+                transfer_id: header.transfer_id,
+                file_name: header.file_name,
+                reason: format!("Rejected invalid image: {err}"),
+            });
+            return;
+        }
+    }
 
     emit(AppEvent::AttachmentCompleted {
         transfer_id: header.transfer_id,

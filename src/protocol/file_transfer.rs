@@ -1,19 +1,28 @@
 use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+use zeroize::Zeroize;
 
 use crate::net::events::{AttachmentInfo, AttachmentKind};
-use crate::protocol::types::PeerId;
+use crate::protocol::crypto::{random_bytes_16, RoomSessionCrypto, AEAD_TAG_LEN};
+use crate::protocol::types::{is_dangerous_control_or_bidi, PeerId};
 
-/// Hard maximum size per P2P attachment (50 MiB) enforced before allocation on both sender and receiver.
+/// Hard maximum size per non-image file attachment (50 MiB) enforced before full allocation.
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 50 * 1024 * 1024;
+/// Strict maximum size for image attachments (8 MiB) to bound memory/decoding cost.
+pub const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Strict maximum image pixel dimensions (width or height <= 4096) checked from header before full decode.
+pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 /// Maximum in-memory session cache for received/sent attachments (150 MiB), evicting oldest first.
 pub const MAX_SESSION_CACHE_BYTES: usize = 150 * 1024 * 1024;
 pub const MAX_FILE_HEADER_BYTES: usize = 4096;
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireAttachmentKind {
@@ -42,6 +51,7 @@ impl From<WireAttachmentKind> for AttachmentKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileStreamHeader {
     pub transfer_id: u64,
+    pub key_epoch: u16,
     pub sender_id: PeerId,
     pub sender_node_id: String,
     pub sender_name: String,
@@ -52,6 +62,48 @@ pub struct FileStreamHeader {
     pub sent_at_unix_ms: u64,
 }
 
+/// Validates image size (<= 8 MiB), real magic bytes (PNG/JPEG/WebP), and image header
+/// dimensions (<= 4096x4096) BEFORE performing full pixel decoding (anti-decompression-bomb / anti-OOM).
+pub fn validate_image_attachment(bytes: &[u8]) -> Result<(u32, u32, image::ImageFormat)> {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_IMAGE_BYTES {
+        bail!(
+            "Image size {} exceeds 8 MB limit ({} bytes)",
+            bytes.len(),
+            MAX_IMAGE_BYTES
+        );
+    }
+
+    let fmt = detect_image_magic(bytes)
+        .context("Invalid or unsupported image magic header (allowed: PNG, JPEG, WebP)")?;
+
+    let reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
+    let (w, h) = reader
+        .into_dimensions()
+        .context("Failed reading image header dimensions")?;
+
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        bail!(
+            "Image dimensions {}x{} exceed 4096x4096 safety limit",
+            w,
+            h
+        );
+    }
+
+    Ok((w, h, fmt))
+}
+
+fn detect_image_magic(bytes: &[u8]) -> Option<image::ImageFormat> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some(image::ImageFormat::Png)
+    } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(image::ImageFormat::Jpeg)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(image::ImageFormat::WebP)
+    } else {
+        None
+    }
+}
+
 pub fn sanitize_file_name(raw: &str) -> String {
     let base = raw
         .rsplit(['/', '\\'])
@@ -60,7 +112,10 @@ pub fn sanitize_file_name(raw: &str) -> String {
         .trim();
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| {
+            !is_dangerous_control_or_bidi(*c, false)
+                && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
         .take(128)
         .collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
@@ -73,7 +128,10 @@ pub fn sanitize_file_name(raw: &str) -> String {
 pub fn infer_attachment_kind(file_name: &str, explicit_mime: Option<&str>) -> (AttachmentKind, String) {
     if let Some(m) = explicit_mime {
         let lower = m.to_ascii_lowercase();
-        if lower.starts_with("image/") {
+        if matches!(
+            lower.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+        ) {
             return (AttachmentKind::Image, lower);
         }
     }
@@ -86,7 +144,6 @@ pub fn infer_attachment_kind(file_name: &str, explicit_mime: Option<&str>) -> (A
         "png" => (AttachmentKind::Image, "image/png".into()),
         "jpg" | "jpeg" => (AttachmentKind::Image, "image/jpeg".into()),
         "webp" => (AttachmentKind::Image, "image/webp".into()),
-        "gif" => (AttachmentKind::Image, "image/gif".into()),
         _ => (
             AttachmentKind::File,
             explicit_mime
@@ -109,8 +166,10 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub async fn write_file_stream_chunked<F>(
+/// Writes an E2EE-encrypted attachment header + AEAD-encrypted chunks over an isolated QUIC uni stream.
+pub async fn write_encrypted_file_stream_chunked<F>(
     send: &mut SendStream,
+    crypto: &RoomSessionCrypto,
     header: &FileStreamHeader,
     payload: &[u8],
     mut on_progress: F,
@@ -125,45 +184,74 @@ where
             header.size_bytes
         );
     }
-    if header.size_bytes == 0 || header.size_bytes > MAX_FILE_TRANSFER_BYTES {
+    let max_allowed = match header.kind {
+        WireAttachmentKind::Image => MAX_IMAGE_BYTES,
+        WireAttachmentKind::File => MAX_FILE_TRANSFER_BYTES,
+    };
+    if header.size_bytes == 0 || header.size_bytes > max_allowed {
         bail!(
-            "file size {} exceeds 50 MB limit ({} bytes)",
+            "attachment size {} exceeds limit ({} bytes)",
             header.size_bytes,
-            MAX_FILE_TRANSFER_BYTES
+            max_allowed
         );
     }
+    if header.kind == WireAttachmentKind::Image {
+        validate_image_attachment(payload)?;
+    }
 
-    let hdr_bytes = postcard::to_allocvec(header).context("serialize FileStreamHeader")?;
+    let mut hdr_to_send = header.clone();
+    hdr_to_send.key_epoch = crypto.epoch();
+
+    let hdr_bytes = postcard::to_allocvec(&hdr_to_send).context("serialize FileStreamHeader")?;
     if hdr_bytes.len() > MAX_FILE_HEADER_BYTES {
         bail!("FileStreamHeader too large: {} bytes", hdr_bytes.len());
     }
 
-    send.write_all(&(hdr_bytes.len() as u32).to_be_bytes())
+    let rnd = random_bytes_16();
+    let hdr_stream_id = u64::from_be_bytes(rnd[..8].try_into().unwrap());
+    let sealed_hdr = crypto.seal_file_chunk(hdr_stream_id, u64::MAX, &hdr_bytes)?;
+    let max_wire_hdr = MAX_FILE_HEADER_BYTES + AEAD_TAG_LEN;
+    if sealed_hdr.len() > max_wire_hdr {
+        bail!("sealed file header exceeds max bound");
+    }
+
+    // Prefix: [epoch(2 BE) | hdr_stream_id(8 BE) | sealed_len(4 BE)]
+    let mut prefix = [0u8; 14];
+    prefix[0..2].copy_from_slice(&crypto.epoch().to_be_bytes());
+    prefix[2..10].copy_from_slice(&hdr_stream_id.to_be_bytes());
+    prefix[10..14].copy_from_slice(&(sealed_hdr.len() as u32).to_be_bytes());
+    send.write_all(&prefix)
         .await
-        .context("write file header length")?;
-    send.write_all(&hdr_bytes)
+        .context("write encrypted file header prefix")?;
+    send.write_all(&sealed_hdr)
         .await
-        .context("write file header")?;
+        .context("write encrypted file header")?;
 
     let mut sent: u64 = 0;
     let mut last_reported: u64 = 0;
     on_progress(0);
-    for chunk in payload.chunks(FILE_CHUNK_SIZE) {
-        send.write_all(chunk)
+    for (chunk_idx, plain_chunk) in payload.chunks(FILE_CHUNK_SIZE).enumerate() {
+        let sealed_chunk = crypto.seal_file_chunk(header.transfer_id, chunk_idx as u64, plain_chunk)?;
+        let len_bytes = (sealed_chunk.len() as u32).to_be_bytes();
+        send.write_all(&len_bytes)
             .await
-            .context("write file payload chunk")?;
-        sent += chunk.len() as u64;
+            .context("write encrypted chunk length")?;
+        send.write_all(&sealed_chunk)
+            .await
+            .context("write encrypted file chunk")?;
+        sent += plain_chunk.len() as u64;
         if sent - last_reported >= 256 * 1024 || sent == header.size_bytes {
             last_reported = sent;
             on_progress(sent);
         }
     }
-    send.finish().context("finish file SendStream")?;
+    send.finish().context("finish encrypted file SendStream")?;
     Ok(())
 }
 
-pub async fn send_attachment_on_conn<F>(
+pub async fn send_encrypted_attachment_on_conn<F>(
     conn: &Connection,
+    crypto: &RoomSessionCrypto,
     header: &FileStreamHeader,
     payload: &[u8],
     on_progress: F,
@@ -172,92 +260,134 @@ where
     F: FnMut(u64),
 {
     let mut send = conn.open_uni().await.context("open uni file stream")?;
-    write_file_stream_chunked(&mut send, header, payload, on_progress).await
+    write_encrypted_file_stream_chunked(&mut send, crypto, header, payload, on_progress).await
 }
 
-pub async fn send_attachment_bytes_on_conn(
+pub async fn send_encrypted_attachment_bytes_on_conn(
     conn: &Connection,
+    crypto: &RoomSessionCrypto,
     header: &FileStreamHeader,
-    payload: Bytes,
+    payload: &[u8],
 ) -> Result<()> {
     let mut send = conn.open_uni().await.context("open uni file stream")?;
-    write_file_stream_chunked(&mut send, header, &payload, |_| {}).await
+    write_encrypted_file_stream_chunked(&mut send, crypto, header, payload, |_| {}).await
 }
 
-pub async fn read_file_header(recv: &mut RecvStream) -> Result<FileStreamHeader> {
-    let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
+pub async fn read_encrypted_file_header(
+    recv: &mut RecvStream,
+    crypto: &RoomSessionCrypto,
+) -> Result<FileStreamHeader> {
+    let mut prefix = [0u8; 14];
+    timeout(STREAM_CHUNK_TIMEOUT, recv.read_exact(&mut prefix))
         .await
-        .context("read file header length")?;
-    let hdr_len = u32::from_be_bytes(len_buf) as usize;
-    if hdr_len == 0 || hdr_len > MAX_FILE_HEADER_BYTES {
-        bail!("invalid file header length: {hdr_len} bytes");
+        .context("timed out reading encrypted file header prefix")?
+        .context("read encrypted file header prefix")?;
+
+    let epoch = u16::from_be_bytes([prefix[0], prefix[1]]);
+    let hdr_stream_id = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
+    let hdr_len = u32::from_be_bytes(prefix[10..14].try_into().unwrap()) as usize;
+    let max_wire = MAX_FILE_HEADER_BYTES + AEAD_TAG_LEN;
+    if hdr_len <= AEAD_TAG_LEN || hdr_len > max_wire {
+        bail!("invalid encrypted file header length: {hdr_len} bytes");
     }
-    let mut hdr_buf = vec![0u8; hdr_len];
-    recv.read_exact(&mut hdr_buf)
+
+    let mut sealed_hdr = vec![0u8; hdr_len];
+    timeout(STREAM_CHUNK_TIMEOUT, recv.read_exact(&mut sealed_hdr))
         .await
-        .context("read file header bytes")?;
+        .context("timed out reading encrypted file header")?
+        .context("read encrypted file header bytes")?;
+
+    let plain_hdr = crypto.open_file_chunk(epoch, hdr_stream_id, u64::MAX, &mut sealed_hdr)?;
     let mut header: FileStreamHeader =
-        postcard::from_bytes(&hdr_buf).context("deserialize FileStreamHeader")?;
-    if header.size_bytes == 0 || header.size_bytes > MAX_FILE_TRANSFER_BYTES {
+        postcard::from_bytes(&plain_hdr).context("deserialize encrypted FileStreamHeader")?;
+
+    let max_allowed = match header.kind {
+        WireAttachmentKind::Image => MAX_IMAGE_BYTES,
+        WireAttachmentKind::File => MAX_FILE_TRANSFER_BYTES,
+    };
+    if header.size_bytes == 0 || header.size_bytes > max_allowed {
         bail!(
-            "rejected attachment '{}': {} bytes exceeds 50 MB limit",
+            "rejected attachment '{}': {} bytes exceeds limit ({} bytes)",
             header.file_name,
-            header.size_bytes
+            header.size_bytes,
+            max_allowed
         );
     }
+    header.key_epoch = epoch;
     header.file_name = sanitize_file_name(&header.file_name);
     Ok(header)
 }
 
-pub async fn read_file_payload_streaming<F>(
+pub async fn read_encrypted_file_payload_streaming<F>(
     recv: &mut RecvStream,
-    size_bytes: u64,
+    crypto: &RoomSessionCrypto,
+    header: &FileStreamHeader,
     mut on_progress: F,
 ) -> Result<Vec<u8>>
 where
     F: FnMut(u64),
 {
-    if size_bytes == 0 || size_bytes > MAX_FILE_TRANSFER_BYTES {
+    let max_allowed = match header.kind {
+        WireAttachmentKind::Image => MAX_IMAGE_BYTES,
+        WireAttachmentKind::File => MAX_FILE_TRANSFER_BYTES,
+    };
+    if header.size_bytes == 0 || header.size_bytes > max_allowed {
         bail!(
-            "attachment payload size {} exceeds 50 MB limit",
-            size_bytes
+            "attachment payload size {} exceeds safety limit ({})",
+            header.size_bytes,
+            max_allowed
         );
     }
-    let target = size_bytes as usize;
-    let mut out = Vec::with_capacity(target);
-    let mut chunk = vec![0u8; FILE_CHUNK_SIZE];
+    let target = header.size_bytes as usize;
+    // Bound initial allocation to 256 KiB so a fake declared header size cannot OOM before data arrives.
+    let mut out = Vec::with_capacity(target.min(256 * 1024));
+    let mut chunk_idx: u64 = 0;
     let mut last_reported: u64 = 0;
+    let max_chunk_wire = FILE_CHUNK_SIZE + AEAD_TAG_LEN;
 
     while out.len() < target {
-        let remaining = target - out.len();
-        let max_read = remaining.min(chunk.len());
-        match recv.read(&mut chunk[..max_read]).await? {
-            Some(0) => continue,
-            Some(n) => {
-                out.extend_from_slice(&chunk[..n]);
-                let now = out.len() as u64;
-                if now - last_reported >= 256 * 1024 || now == size_bytes {
-                    last_reported = now;
-                    on_progress(now);
-                }
-            }
-            None => {
-                bail!(
-                    "attachment stream truncated: got {} of {} bytes",
-                    out.len(),
-                    target
-                );
-            }
+        let mut len_buf = [0u8; 4];
+        timeout(STREAM_CHUNK_TIMEOUT, recv.read_exact(&mut len_buf))
+            .await
+            .context("timed out waiting for file chunk")?
+            .context("attachment stream truncated reading chunk length")?;
+
+        let chunk_wire_len = u32::from_be_bytes(len_buf) as usize;
+        if chunk_wire_len <= AEAD_TAG_LEN || chunk_wire_len > max_chunk_wire {
+            bail!("invalid encrypted chunk length: {chunk_wire_len}");
+        }
+
+        let mut sealed_chunk = vec![0u8; chunk_wire_len];
+        timeout(STREAM_CHUNK_TIMEOUT, recv.read_exact(&mut sealed_chunk))
+            .await
+            .context("timed out reading encrypted file chunk")?
+            .context("attachment stream truncated reading chunk")?;
+
+        let plain_chunk =
+            crypto.open_file_chunk(header.key_epoch, header.transfer_id, chunk_idx, &mut sealed_chunk)?;
+        if out.len() + plain_chunk.len() > target {
+            bail!("decrypted attachment exceeded declared size {}", header.size_bytes);
+        }
+        out.extend_from_slice(&plain_chunk);
+        chunk_idx = chunk_idx.saturating_add(1);
+
+        let now = out.len() as u64;
+        if now - last_reported >= 256 * 1024 || now == header.size_bytes {
+            last_reported = now;
+            on_progress(now);
         }
     }
 
-    // Ensure sender did not append bytes past declared size_bytes.
+    // Ensure sender did not append trailing data past declared size_bytes.
     let mut extra = [0u8; 1];
-    if let Ok(Some(n)) = recv.read(&mut extra).await {
+    if let Ok(Ok(Some(n))) = timeout(Duration::from_secs(2), recv.read(&mut extra)).await {
         if n > 0 {
-            bail!("attachment stream exceeded declared size {size_bytes}");
+            bail!("attachment stream exceeded declared size {}", header.size_bytes);
         }
+    }
+
+    if header.kind == WireAttachmentKind::Image {
+        validate_image_attachment(&out)?;
     }
 
     Ok(out)
@@ -269,7 +399,8 @@ pub struct CachedAttachment {
     pub bytes: Vec<u8>,
 }
 
-/// Session-scoped FIFO/LRU cache capped at `150 MB`, evicting the oldest attachments first.
+/// Session-scoped FIFO/LRU cache capped at `150 MB`, evicting the oldest attachments first
+/// and actively wiping evicted/cleared attachment payloads with `zeroize`.
 pub struct AttachmentCache {
     entries: HashMap<u64, CachedAttachment>,
     order: VecDeque<u64>,
@@ -280,6 +411,12 @@ pub struct AttachmentCache {
 impl Default for AttachmentCache {
     fn default() -> Self {
         Self::new(MAX_SESSION_CACHE_BYTES)
+    }
+}
+
+impl Drop for AttachmentCache {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -298,8 +435,9 @@ impl AttachmentCache {
             return false;
         }
         let id = info.transfer_id;
-        if let Some(prev) = self.entries.remove(&id) {
+        if let Some(mut prev) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            prev.bytes.zeroize();
             self.order.retain(|&x| x != id);
         }
 
@@ -307,8 +445,9 @@ impl AttachmentCache {
             let Some(oldest_id) = self.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest_id) {
+            if let Some(mut removed) = self.entries.remove(&oldest_id) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                removed.bytes.zeroize();
             }
         }
 
@@ -323,14 +462,17 @@ impl AttachmentCache {
     }
 
     pub fn remove(&mut self, transfer_id: u64) {
-        if let Some(prev) = self.entries.remove(&transfer_id) {
+        if let Some(mut prev) = self.entries.remove(&transfer_id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            prev.bytes.zeroize();
             self.order.retain(|&x| x != transfer_id);
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        for (_, mut entry) in self.entries.drain() {
+            entry.bytes.zeroize();
+        }
         self.order.clear();
         self.total_bytes = 0;
     }
@@ -349,14 +491,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_strips_paths_and_bad_chars() {
+    fn sanitize_strips_paths_bad_chars_and_bidi_spoofing() {
         assert_eq!(sanitize_file_name(r"C:\Users\alice\photo.png"), "photo.png");
         assert_eq!(sanitize_file_name("../../evil:?.exe"), "evil.exe");
         assert_eq!(sanitize_file_name(".."), "attachment.bin");
+        assert_eq!(sanitize_file_name("invoice_\u{202E}gpj.exe"), "invoice_gpj.exe");
     }
 
     #[test]
-    fn cache_evicts_oldest_when_cap_exceeded() {
+    fn validates_magic_bytes_8mb_limit_and_4096_decompression_bomb_before_decoding() {
+        // Reject fake extension / invalid magic bytes
+        assert!(validate_image_attachment(b"not a real png file at all").is_err());
+
+        // Valid 1x1 PNG works
+        let tiny_img = image::DynamicImage::new_rgba8(1, 1);
+        let mut tiny_png = Vec::new();
+        tiny_img
+            .write_to(&mut Cursor::new(&mut tiny_png), image::ImageFormat::Png)
+            .unwrap();
+        let (w, h, fmt) = validate_image_attachment(&tiny_png).unwrap();
+        assert_eq!((w, h, fmt), (1, 1, image::ImageFormat::Png));
+
+        // Synthesize a minimal PNG IHDR claiming 8192x8192 pixels (decompression bomb) in tiny payload
+        let mut bomb_png = tiny_png.clone();
+        // PNG IHDR starts at byte 8 (4 len + 4 "IHDR" + 4 width BE + 4 height BE -> width at 16..20, height at 20..24)
+        bomb_png[16..20].copy_from_slice(&8192u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&8192u32.to_be_bytes());
+        // Update PNG IHDR CRC32 over bytes 12..29 so header parsing succeeds and dimension guard triggers
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in &bomb_png[12..29] {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        bomb_png[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        let err = validate_image_attachment(&bomb_png).unwrap_err();
+        assert!(
+            err.to_string().contains("4096x4096"),
+            "unexpected image error: {err}"
+        );
+
+        // > 8 MB size cap rejected immediately
+        let mut huge = tiny_png;
+        huge.resize((MAX_IMAGE_BYTES as usize) + 1, 0);
+        assert!(validate_image_attachment(&huge).unwrap_err().to_string().contains("8 MB"));
+    }
+
+    #[test]
+    fn cache_evicts_oldest_and_wipes_on_clear() {
         let mut cache = AttachmentCache::new(100);
         let mk = |id: u64, sz: usize| {
             (
@@ -377,5 +564,8 @@ mod tests {
         assert!(cache.get(1).is_none());
         assert!(cache.get(2).is_some());
         assert_eq!(cache.total_bytes(), 60);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
     }
 }

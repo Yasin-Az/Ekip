@@ -49,6 +49,6 @@ The compiled executable will be at `target/release/ekip.exe`.
 
 ## Status
 
-Currently in beta (`v1.2.0-beta`). Still actively refining features and fixing bugs from real sessions with friends—feedback and bug reports are welcome.
+Currently in beta (`v1.3.0-beta`). Still actively refining features and fixing bugs from real sessions with friends—feedback and bug reports are welcome.
 
 Built by [Yasin](https://github.com/Yasin-Az).

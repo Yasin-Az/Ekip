@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use iroh::SecretKey;
 use keyring::{Entry, Error as KeyringError};
 use tracing::warn;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::AppConfig;
 
@@ -16,9 +17,11 @@ fn identity_file_path() -> PathBuf {
 }
 
 fn load_key_file(path: &PathBuf) -> Option<SecretKey> {
-    let raw = fs::read_to_string(path).ok()?;
-    let bytes = decode_hex_32(&raw)?;
-    Some(SecretKey::from_bytes(&bytes))
+    let raw = Zeroizing::new(fs::read_to_string(path).ok()?);
+    let mut bytes = Zeroizing::new(decode_hex_32(&raw)?);
+    let sk = SecretKey::from_bytes(&bytes);
+    bytes.zeroize();
+    Some(sk)
 }
 
 fn save_key_file(path: &PathBuf, key: &SecretKey) -> std::io::Result<()> {
@@ -27,7 +30,8 @@ fn save_key_file(path: &PathBuf, key: &SecretKey) -> std::io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(path, encode_hex(&key.to_bytes()))
+    let hex_key = Zeroizing::new(encode_hex(&key.to_bytes()));
+    fs::write(path, &*hex_key)
 }
 
 /// Loads persistent Ed25519 SecretKey from OS Credential Manager, falling back to
@@ -38,19 +42,23 @@ pub fn load_or_create_identity() -> (SecretKey, Option<String>) {
     if let Ok(entry) = Entry::new(SERVICE_NAME, IDENTITY_ACCOUNT) {
         match entry.get_password() {
             Ok(hex_str) => {
-                if let Some(bytes) = decode_hex_32(&hex_str) {
-                    return (SecretKey::from_bytes(&bytes), None);
+                let hex_zero = Zeroizing::new(hex_str);
+                if let Some(bytes) = decode_hex_32(&hex_zero) {
+                    let bytes_zero = Zeroizing::new(bytes);
+                    return (SecretKey::from_bytes(&bytes_zero), None);
                 }
                 warn!("Corrupt identity key in Credential Manager; checking local key file");
             }
             Err(KeyringError::NoEntry) => {
                 // If an identity.key already exists (e.g. from prior keyring fallback), adopt it.
                 if let Some(existing) = load_key_file(&key_file) {
-                    let _ = entry.set_password(&encode_hex(&existing.to_bytes()));
+                    let hex_key = Zeroizing::new(encode_hex(&existing.to_bytes()));
+                    let _ = entry.set_password(&hex_key);
                     return (existing, None);
                 }
                 let fresh = SecretKey::generate();
-                if entry.set_password(&encode_hex(&fresh.to_bytes())).is_ok() {
+                let fresh_hex = Zeroizing::new(encode_hex(&fresh.to_bytes()));
+                if entry.set_password(&fresh_hex).is_ok() {
                     return (fresh, None);
                 }
                 if let Err(err) = save_key_file(&key_file, &fresh) {

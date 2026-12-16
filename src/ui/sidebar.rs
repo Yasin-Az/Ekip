@@ -7,8 +7,8 @@ use crate::net::events::PeerDisplay;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
     draw_audio_waves_icon, draw_chevron_icon, draw_crown_icon, draw_headphone_icon,
-    draw_mic_icon, draw_sliders_icon, draw_users_icon, draw_volume_icon, headphone_toggle_button,
-    mic_toggle_button, CROWN_GOLD,
+    draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_users_icon, draw_volume_icon,
+    headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
 };
 use crate::ui::theme::active_theme;
 
@@ -22,6 +22,7 @@ pub enum SidebarAction {
     ToggleMute,
     ToggleDeafen,
     OpenSettings,
+    ToggleRoomLock(bool),
     KickPeer(u16),
     UpdatePeerPref {
         endpoint_id: String,
@@ -49,6 +50,7 @@ pub fn render_sidebar(
     local_deafened: bool,
     local_speaking: bool,
     is_local_host: bool,
+    room_locked: bool,
     _bitrate: BitratePreset,
     peers: &[PeerDisplay],
     peer_prefs: &HashMap<String, PeerAudioPref>,
@@ -132,6 +134,69 @@ pub fn render_sidebar(
                     badge_galley,
                     t.accent_text,
                 );
+
+                // Host-only Lock / Unlock Room toggle button neatly left of the count pill
+                if is_local_host {
+                    let lock_w = 24.0;
+                    let lock_rect = Rect::from_min_size(
+                        Pos2::new(
+                            pill_rect.left() - 6.0 - lock_w,
+                            hdr_rect.center().y - pill_h * 0.5,
+                        ),
+                        Vec2::new(lock_w, pill_h),
+                    );
+                    let lock_resp = ui.interact(
+                        lock_rect,
+                        ui.id().with("sidebar_lock_room_btn"),
+                        Sense::click(),
+                    );
+                    let lock_bg = if room_locked {
+                        if lock_resp.hovered() {
+                            t.danger_pill_hover
+                        } else {
+                            t.danger_pill_bg
+                        }
+                    } else if lock_resp.hovered() {
+                        t.bg_surface_hover
+                    } else {
+                        t.bg_surface
+                    };
+                    let lock_border = if room_locked {
+                        t.danger_text
+                    } else {
+                        t.border_subtle
+                    };
+                    let lock_fg = if room_locked {
+                        t.danger_pill_text
+                    } else if lock_resp.hovered() {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    };
+                    ui.painter().rect(
+                        lock_rect,
+                        Rounding::same(10.0),
+                        lock_bg,
+                        Stroke::new(1.0_f32, lock_border),
+                    );
+                    draw_lock_icon(
+                        ui.painter(),
+                        lock_rect.shrink(4.5),
+                        room_locked,
+                        lock_fg,
+                    );
+                    let lock_clicked = lock_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if room_locked {
+                            "Room is locked — click to unlock joins"
+                        } else {
+                            "Lock room — block new join requests"
+                        })
+                        .clicked();
+                    if lock_clicked {
+                        action = SidebarAction::ToggleRoomLock(!room_locked);
+                    }
+                }
 
                 ui.painter().line_segment(
                     [
@@ -857,6 +922,39 @@ fn render_member_card(
                             updated_pref.local_muted = !updated_pref.local_muted;
                             pref_changed = true;
                         }
+
+                        if show_kick {
+                            ui.add_space(6.0);
+                            let (dk_rect, dk_resp) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+                            if ui.is_rect_visible(dk_rect) {
+                                let dk_fill = if dk_resp.hovered() {
+                                    t.danger_pill_hover
+                                } else {
+                                    t.danger_pill_bg
+                                };
+                                ui.painter().rect(
+                                    dk_rect,
+                                    Rounding::same(6.0),
+                                    dk_fill,
+                                    Stroke::new(1.0_f32, t.danger_text),
+                                );
+                                ui.painter().text(
+                                    dk_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Kick from Room",
+                                    egui::FontId::proportional(11.5),
+                                    t.danger_pill_text,
+                                );
+                            }
+                            if dk_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Disconnect this member and block rejoin for this session")
+                                .clicked()
+                            {
+                                kick_clicked = true;
+                            }
+                        }
                     });
             }
         });
@@ -1055,6 +1153,7 @@ mod tests {
                                 false,
                                 false,
                                 is_host,
+                                false,
                                 BitratePreset::High,
                                 &peers,
                                 &prefs,
@@ -1161,6 +1260,7 @@ mod tests {
                             false,
                             false,
                             true,
+                            false,
                             BitratePreset::High,
                             &peers,
                             &prefs,
@@ -1173,5 +1273,77 @@ mod tests {
         }
         assert_eq!(saw_kick, Some(2));
         assert_eq!(sidebar.selected_peer_endpoint_id, None);
+    }
+
+    #[test]
+    fn host_lock_toggle_and_expanded_drawer_kick_button_fit_sidebar() {
+        let ctx = egui::Context::default();
+        set_active_theme(ThemeId::Daylight);
+        apply_theme(&ctx, active_theme());
+        let peers = make_peers(2);
+        let prefs = HashMap::new();
+        let mut sidebar = SidebarState {
+            selected_peer_endpoint_id: Some(peers[1].endpoint_id.clone()),
+        };
+        let mut saw_lock = false;
+
+        // 1. Click Host's Lock Room icon button in the Members header (right of title, left of "2 online" pill)
+        // Members header right edge = 239, pill width ~60 -> pill left ~167, lock_rect ~ [137..161, 11..31] centered y=21+60=81
+        let lock_pos = Pos2::new(150.0, 81.0);
+        for step in 0..3 {
+            let mut events = Vec::new();
+            if step == 1 {
+                events.push(egui::Event::PointerMoved(lock_pos));
+                events.push(egui::Event::PointerButton {
+                    pos: lock_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if step == 2 {
+                events.push(egui::Event::PointerButton {
+                    pos: lock_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("hdr")
+                    .exact_height(60.0)
+                    .show(ctx, |_| {});
+                let sp = egui::SidePanel::left("ekip_sidebar")
+                    .exact_width(240.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        if let SidebarAction::ToggleRoomLock(true) = render_sidebar(
+                            ui,
+                            &mut sidebar,
+                            1,
+                            "Yasin",
+                            false,
+                            false,
+                            false,
+                            true,
+                            false,
+                            BitratePreset::High,
+                            &peers,
+                            &prefs,
+                        ) {
+                            saw_lock = true;
+                        }
+                        assert!(ui.min_rect().right() <= 240.5);
+                    });
+                assert!((sp.response.rect.width() - 240.0).abs() <= 0.5);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+        }
+        assert!(saw_lock, "Host Lock button in Members header must emit ToggleRoomLock(true)");
     }
 }

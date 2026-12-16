@@ -645,3 +645,90 @@ pub fn draw_volume_icon(painter: &egui::Painter, rect: Rect, muted: bool, color:
         painter.add(egui::Shape::line(wave, stroke));
     }
 }
+
+/// Minimal padlock icon for room lock toggle and security status pills.
+pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, locked: bool, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+
+    // Shackle
+    let shackle_w = w * 0.40;
+    let body_top = c.y - w * 0.04;
+    let shackle_top = if locked {
+        c.y - w * 0.36
+    } else {
+        c.y - w * 0.42
+    };
+    let left_x = c.x - shackle_w * 0.5;
+    let right_x = c.x + shackle_w * 0.5;
+
+    let mut shackle = vec![
+        Pos2::new(left_x, body_top),
+        Pos2::new(left_x, shackle_top + w * 0.10),
+        Pos2::new(c.x - w * 0.10, shackle_top),
+        Pos2::new(c.x + w * 0.10, shackle_top),
+        Pos2::new(right_x, shackle_top + w * 0.10),
+    ];
+    if locked {
+        shackle.push(Pos2::new(right_x, body_top));
+    }
+    painter.add(egui::Shape::line(shackle, stroke));
+
+    // Lock body
+    let body = Rect::from_min_max(
+        Pos2::new(c.x - w * 0.32, body_top),
+        Pos2::new(c.x + w * 0.32, c.y + w * 0.36),
+    );
+    painter.rect_stroke(body, Rounding::same((w * 0.10).max(1.5)), stroke);
+    painter.circle_filled(Pos2::new(c.x, body.center().y), (w * 0.08).max(1.2), color);
+}
+
+/// Compact verification shield icon for the E2EE Safety Code pill.
+pub fn draw_shield_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+
+    let pts = vec![
+        Pos2::new(c.x, c.y - w * 0.38),
+        Pos2::new(c.x + w * 0.32, c.y - w * 0.25),
+        Pos2::new(c.x + w * 0.29, c.y + w * 0.08),
+        Pos2::new(c.x, c.y + w * 0.38),
+        Pos2::new(c.x - w * 0.29, c.y + w * 0.08),
+        Pos2::new(c.x - w * 0.32, c.y - w * 0.25),
+    ];
+    painter.add(egui::Shape::closed_line(pts, stroke));
+
+    // Inner verification checkmark
+    let check = vec![
+        Pos2::new(c.x - w * 0.14, c.y + w * 0.01),
+        Pos2::new(c.x - w * 0.03, c.y + w * 0.12),
+        Pos2::new(c.x + w * 0.15, c.y - w * 0.10),
+    ];
+    painter.add(egui::Shape::line(check, stroke));
+}
+
+/// Minimal circular refresh/update arrow icon for the understated Login footer action.
+pub fn draw_refresh_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let r = (w * 0.36).max(2.8);
+    let stroke = Stroke::new((w * 0.11).max(1.15), color);
+
+    let start_ang = -0.55_f32;
+    let end_ang = 4.25_f32;
+    let steps = 14usize;
+    let mut arc = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let a = start_ang + (i as f32 / steps as f32) * (end_ang - start_ang);
+        arc.push(Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r));
+    }
+    painter.add(egui::Shape::line(arc, stroke));
+
+    // Arrowhead at the top-right arc tip (`start_ang`)
+    let tip = Pos2::new(c.x + start_ang.cos() * r, c.y + start_ang.sin() * r);
+    let head = (w * 0.22).max(2.0);
+    painter.line_segment([tip, Pos2::new(tip.x - head * 1.05, tip.y + head * 0.10)], stroke);
+    painter.line_segment([tip, Pos2::new(tip.x + head * 0.10, tip.y - head * 1.05)], stroke);
+}
