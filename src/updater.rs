@@ -6,12 +6,22 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use reqwest::{redirect, Client, StatusCode, Url};
+use ring::digest::{digest, Context, SHA256};
 use semver::Version;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
 
 pub const GITHUB_OWNER: &str = "Yasin-Az";
 pub const GITHUB_REPO: &str = "Ekip";
@@ -606,7 +616,7 @@ async fn stream_release_binary(
     });
     ctx.request_repaint();
 
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut downloaded_bytes: u64 = 0;
     let mut last_emit = Instant::now();
     let mut last_emit_bytes: u64 = 0;
@@ -654,7 +664,7 @@ async fn stream_release_binary(
         downloaded_bytes,
         total_bytes,
     });
-    Ok((downloaded_bytes, hex::encode(hasher.finalize())))
+    Ok((downloaded_bytes, hex_encode_lower(hasher.finish().as_ref())))
 }
 
 async fn download_verify_and_apply(
@@ -847,6 +857,8 @@ mod tests {
         let v_1_2_1_beta = parse_semver_tag("1.2.1-beta").expect("1.2.1-beta");
         let v_1_2_0 = parse_semver_tag("v1.2.0").expect("1.2.0");
         let v_1_3_0_beta = parse_semver_tag("V1.3.0-beta").expect("1.3.0-beta");
+        let v_1_4_0_beta = parse_semver_tag("v1.4.0-beta").expect("1.4.0-beta");
+        let v_1_5_0 = parse_semver_tag("v1.5.0").expect("1.5.0");
 
         // Standard SemVer 2.0 ordering: pre-release precedes its own final release,
         // while higher patch/minor takes precedence over lower patch/minor.
@@ -854,6 +866,8 @@ mod tests {
         assert!(v_1_2_0 < v_1_2_1_beta);
         assert!(v_1_2_1_beta < v_1_3_0_beta);
         assert!(v_1_2_0_beta < v_1_2_1_beta);
+        assert!(v_1_4_0_beta < v_1_5_0);
+        assert!(v_1_3_0_beta < v_1_5_0);
     }
 
     #[test]
@@ -993,7 +1007,7 @@ mod tests {
         let mut pe_bytes = vec![0x90u8; 128];
         pe_bytes[0] = b'M';
         pe_bytes[1] = b'Z';
-        let actual_hex = hex::encode(Sha256::digest(&pe_bytes));
+        let actual_hex = hex_encode_lower(digest(&SHA256, &pe_bytes).as_ref());
         let tmp_exe = dir.join("ekip_update.tmp");
         fs::write(&tmp_exe, &pe_bytes).unwrap();
 

@@ -1,3 +1,8 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
 
 pub type PeerId = u16;
@@ -36,6 +41,73 @@ pub struct PeerInfo {
     pub muted: bool,
     pub deafened: bool,
     pub is_host: bool,
+    pub join_order: u64, // Monotonic Host-assigned order (Host = 0, peers = 1, 2, ...)
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+}
+
+/// Deterministically ranks remaining non-host room members for Host Migration (lowest `join_order` first).
+pub fn select_migration_candidates(
+    roster: &[PeerInfo],
+    exclude_endpoint_ids: &[String],
+) -> Vec<PeerInfo> {
+    let mut candidates: Vec<PeerInfo> = roster
+        .iter()
+        .filter(|p| !p.is_host && !exclude_endpoint_ids.iter().any(|ex| ex == &p.endpoint_id))
+        .cloned()
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.join_order
+            .cmp(&b.join_order)
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+    candidates
+}
+
+/// Reconstructs a dialable `iroh::EndpointAddr` from synced `PeerInfo` routing hints.
+pub fn peer_info_to_endpoint_addr(peer: &PeerInfo) -> Result<EndpointAddr> {
+    let id = EndpointId::from_str(&peer.endpoint_id).context("parse peer EndpointId")?;
+    let mut addr = EndpointAddr::new(id);
+    if let Some(relay) = peer.relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(url) = RelayUrl::from_str(relay) {
+            addr = addr.with_relay_url(url);
+        }
+    }
+    for raw_sock in peer.direct_addrs.iter().take(12) {
+        if let Ok(sock) = SocketAddr::from_str(raw_sock.trim()) {
+            addr = addr.with_ip_addr(sock);
+        }
+    }
+    Ok(addr)
+}
+
+/// Collects reachable relay URL and concrete socket hints for the local `iroh::Endpoint`.
+pub fn collect_local_endpoint_hints(ep: &Endpoint) -> (Option<String>, Vec<String>) {
+    let ep_addr = ep.addr();
+    let relay_url = ep_addr.relay_urls().next().map(ToString::to_string);
+    let mut addrs: Vec<String> = Vec::new();
+    let mut push_sock = |sock: SocketAddr| {
+        let resolved = match sock.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), sock.port())
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), sock.port())
+            }
+            _ => sock,
+        };
+        let s = resolved.to_string();
+        if !addrs.contains(&s) && addrs.len() < 12 {
+            addrs.push(s);
+        }
+    };
+    for sock in ep_addr.ip_addrs() {
+        push_sock(*sock);
+    }
+    for sock in ep.bound_sockets() {
+        push_sock(sock);
+    }
+    (relay_url, addrs)
 }
 
 /// Returns `true` for control characters, Unicode bidirectional override/isolate
@@ -118,5 +190,31 @@ mod tests {
         let bidi_chat = "\u{2067}test\u{2069}\u{E0001} سلام\u{202E}!";
         let clean_chat = sanitize_chat_text(bidi_chat).unwrap();
         assert_eq!(clean_chat, "test سلام!");
+    }
+
+    #[test]
+    fn migration_candidates_sorted_deterministically_by_join_order() {
+        let mk = |id: &str, order: u64, is_host: bool| PeerInfo {
+            peer_id: (order + 1) as u16,
+            endpoint_id: id.to_string(),
+            username: format!("User{order}"),
+            muted: false,
+            deafened: false,
+            is_host,
+            join_order: order,
+            relay_url: None,
+            direct_addrs: vec![],
+        };
+        let roster = vec![
+            mk("host", 0, true),
+            mk("peer_c", 3, false),
+            mk("peer_a", 1, false),
+            mk("peer_b", 2, false),
+        ];
+        let cands = select_migration_candidates(&roster, &["host".into()]);
+        assert_eq!(cands.iter().map(|p| p.endpoint_id.as_str()).collect::<Vec<_>>(), vec!["peer_a", "peer_b", "peer_c"]);
+
+        let failover = select_migration_candidates(&roster, &["host".into(), "peer_a".into()]);
+        assert_eq!(failover.iter().map(|p| p.endpoint_id.as_str()).collect::<Vec<_>>(), vec!["peer_b", "peer_c"]);
     }
 }

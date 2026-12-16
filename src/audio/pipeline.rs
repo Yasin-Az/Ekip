@@ -259,9 +259,27 @@ impl CapturePipeline {
         cfg: &AudioConfig,
         ptt_active: bool,
     ) -> CaptureOutput {
-        self.set_noise_suppression(cfg.noise_suppression);
-
         let mut packets = Vec::new();
+        let (speaking, mic_level_db) =
+            self.process_20ms_into(frame, muted, deafened, cfg, ptt_active, &mut packets);
+        CaptureOutput {
+            packets,
+            speaking,
+            mic_level_db,
+        }
+    }
+
+    pub fn process_20ms_into(
+        &mut self,
+        frame: &[f32; FRAME_SAMPLES],
+        muted: bool,
+        deafened: bool,
+        cfg: &AudioConfig,
+        ptt_active: bool,
+        packets: &mut Vec<CaptureTxPacket>,
+    ) -> (bool, f32) {
+        self.set_noise_suppression(cfg.noise_suppression);
+        packets.clear();
 
         if muted || deafened {
             self.pre_roll.clear();
@@ -274,11 +292,7 @@ impl CapturePipeline {
                 self.pending_eot_packets -= 1;
                 packets.push(CaptureTxPacket::EndOfTalkspurt);
             }
-            return CaptureOutput {
-                packets,
-                speaking: false,
-                mic_level_db: -65.0,
-            };
+            return (false, -65.0);
         }
 
         let mut buf = *frame;
@@ -286,13 +300,12 @@ impl CapturePipeline {
         // 1. 80 Hz High-Pass Filter removes sub-bass thumps & DC offset
         self.hpf.process_in_place(&mut buf);
 
-        // 2. Persistent Noise Suppression (two 10 ms 480-sample chunks) BEFORE heavy gain boost
-        let mut c0: [f32; RNNOISE_CHUNK] = buf[..RNNOISE_CHUNK].try_into().unwrap();
-        let mut c1: [f32; RNNOISE_CHUNK] = buf[RNNOISE_CHUNK..].try_into().unwrap();
-        let vad0 = self.suppressor.process_480(&mut c0);
-        let vad1 = self.suppressor.process_480(&mut c1);
-        buf[..RNNOISE_CHUNK].copy_from_slice(&c0);
-        buf[RNNOISE_CHUNK..].copy_from_slice(&c1);
+        // 2. Persistent Noise Suppression in-place (two 10 ms 480-sample chunks) BEFORE gain boost
+        let (left, right) = buf.split_at_mut(RNNOISE_CHUNK);
+        let c0: &mut [f32; RNNOISE_CHUNK] = left.try_into().unwrap();
+        let c1: &mut [f32; RNNOISE_CHUNK] = right.try_into().unwrap();
+        let vad0 = self.suppressor.process_480(c0);
+        let vad1 = self.suppressor.process_480(c1);
         let vad_prob = vad0.max(vad1);
 
         // 3. Apply Mic Input Gain (-6..+24 dB) + Per-Sample AGC (+12 dB max, -18 dBFS target) + Soft Limiter (-1 dBFS)
@@ -356,11 +369,7 @@ impl CapturePipeline {
                 }
             }
             packets.push(CaptureTxPacket::Audio(buf));
-            CaptureOutput {
-                packets,
-                speaking: true,
-                mic_level_db: rms_db,
-            }
+            (true, rms_db)
         } else {
             if self.pre_roll.len() >= PREROLL_FRAMES {
                 self.pre_roll.pop_front();
@@ -371,11 +380,7 @@ impl CapturePipeline {
                 self.pending_eot_packets -= 1;
                 packets.push(CaptureTxPacket::EndOfTalkspurt);
             }
-            CaptureOutput {
-                packets,
-                speaking: false,
-                mic_level_db: rms_db,
-            }
+            (false, rms_db)
         }
     }
 }

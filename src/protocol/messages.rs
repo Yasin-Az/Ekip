@@ -2,15 +2,30 @@ use anyhow::{bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::protocol::crypto::{LinkRx, LinkTx, SealedPayload, AEAD_TAG_LEN};
 use crate::protocol::types::{LeaveReason, PeerId, PeerInfo, MAX_ROOM_PEERS};
 
-pub const MAX_CONTROL_FRAME_BYTES: usize = 8 * 1024; // 8 KiB hard cap checked before allocation
+pub const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024; // 32 KiB hard cap checked before allocation
 pub const MAX_VOICE_DATAGRAM_BYTES: usize = 1200; // Fits single QUIC datagram MTU including 96kbps Studio VBR peaks + AEAD tag
 pub const VOICE_HEADER_LEN: usize = 7;
 pub const FLAG_END_OF_TALKSPURT: u8 = 0x01;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct MigrationSnapshot {
+    pub room_name: String,
+    pub room_salt: [u8; 16],
+    pub room_psk: [u8; 32],
+    pub password_required: bool,
+    pub require_approval: bool,
+    pub room_locked: bool,
+    pub next_peer_id: PeerId,
+    pub next_join_order: u64,
+    pub session_admitted: Vec<String>,
+    pub trusted_peers: Vec<(String, String)>,
+    pub banned_peers: Vec<(String, String)>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
@@ -19,12 +34,14 @@ pub enum ControlMessage {
         room_salt: [u8; 16],
         challenge: [u8; 32],
     },
-    /// Step 2 (Client -> Host): proves knowledge of password + sends initial profile
+    /// Step 2 (Client -> Host): proves knowledge of password + sends initial profile & reachability hints
     AuthResponse {
         proof: [u8; 32],  // Keyed BLAKE3 MAC using Argon2id room_psk
         username: String, // Sanitized, no control/bidi spoofing chars, max 24 chars
         muted: bool,
         deafened: bool,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
     },
     /// Step 3 (Host -> Client): delivers active session roster & ephemeral E2EE room session key
     JoinAccept {
@@ -35,6 +52,8 @@ pub enum ControlMessage {
         room_master_key: [u8; 32],
         session_salt: [u8; 16],
         room_locked: bool,
+        require_approval: bool,
+        migration_snapshot: MigrationSnapshot,
     },
     JoinReject {
         reason: String,
@@ -72,6 +91,17 @@ pub enum ControlMessage {
         username: String,
         muted: bool,
         deafened: bool,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
+    },
+    /// Open passwordless room when Host explicitly disabled "Require approval"
+    DirectPrompt,
+    DirectJoin {
+        username: String,
+        muted: bool,
+        deafened: bool,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
     },
     Kicked {
         reason: String,
@@ -82,13 +112,17 @@ pub enum ControlMessage {
         msg_id: u64,
     },
 
-    /// Passwordless Room Knock / Host Approval Flow
+    /// Room Knock / Host Approval Flow (mandatory when Require Approval is enabled)
     KnockPrompt,
     KnockRequest {
         username: String,
         muted: bool,
         deafened: bool,
+        relay_url: Option<String>,
+        direct_addrs: Vec<String>,
     },
+    /// Sent by Host once an already password/trust-verified peer enters the pending approval queue
+    WaitingForApprovalNotice,
 
     /// Host Session Key Rotation (e.g., immediately after kicking a peer for post-compromise forward secrecy)
     SessionRekey {
@@ -101,6 +135,25 @@ pub enum ControlMessage {
     RoomLockUpdated {
         locked: bool,
     },
+
+    /// Host Approval Requirement toggle notification
+    RequireApprovalUpdated {
+        enabled: bool,
+    },
+
+    /// Encrypted control-stream heartbeat for fast dead-host detection (5-8s)
+    Ping {
+        seq: u64,
+    },
+    Pong {
+        seq: u64,
+    },
+
+    /// Synced room state so the next oldest member can seamlessly assume Host duties
+    MigrationStateUpdated(MigrationSnapshot),
+
+    /// Sent by Host immediately before a clean leave so peers migrate with zero timeout delay
+    HostMigrating,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +170,24 @@ impl VoiceDatagram {
     }
 
     pub fn encode(&self) -> Result<Bytes> {
-        let total = VOICE_HEADER_LEN + self.opus_data.len();
+        let mut scratch = BytesMut::with_capacity(VOICE_HEADER_LEN + self.opus_data.len());
+        Self::encode_parts_into(
+            self.sender_id,
+            self.audio_seq,
+            self.flags,
+            &self.opus_data,
+            &mut scratch,
+        )
+    }
+
+    pub fn encode_parts_into(
+        sender_id: u16,
+        audio_seq: u32,
+        flags: u8,
+        opus_data: &[u8],
+        scratch: &mut BytesMut,
+    ) -> Result<Bytes> {
+        let total = VOICE_HEADER_LEN + opus_data.len();
         if total > MAX_VOICE_DATAGRAM_BYTES {
             bail!(
                 "voice datagram size {} exceeds max {}",
@@ -125,12 +195,13 @@ impl VoiceDatagram {
                 MAX_VOICE_DATAGRAM_BYTES
             );
         }
-        let mut buf = BytesMut::with_capacity(total);
-        buf.put_u16(self.sender_id);
-        buf.put_u32(self.audio_seq);
-        buf.put_u8(self.flags);
-        buf.extend_from_slice(&self.opus_data);
-        Ok(buf.freeze())
+        scratch.clear();
+        scratch.reserve(total);
+        scratch.put_u16(sender_id);
+        scratch.put_u32(audio_seq);
+        scratch.put_u8(flags);
+        scratch.extend_from_slice(opus_data);
+        Ok(scratch.split().freeze())
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
@@ -205,9 +276,9 @@ pub async fn read_encrypted_control_message(
         .context("read encrypted control payload")?;
 
     let plain = rx_cipher.open(&mut ciphertext)?;
-    let msg: ControlMessage =
-        postcard::from_bytes(plain).context("deserialize encrypted ControlMessage")?;
+    let msg_res = postcard::from_bytes(plain);
     ciphertext.zeroize();
+    let msg: ControlMessage = msg_res.context("deserialize encrypted ControlMessage")?;
 
     if let ControlMessage::JoinAccept { roster, .. } = &msg {
         if roster.len() > MAX_ROOM_PEERS {
@@ -266,11 +337,28 @@ mod tests {
                 muted: false,
                 deafened: false,
                 is_host: true,
+                join_order: 0,
+                relay_url: None,
+                direct_addrs: vec![],
             }],
             key_epoch: 1,
             room_master_key: [0x55u8; 32],
             session_salt: [0x22u8; 16],
             room_locked: false,
+            require_approval: true,
+            migration_snapshot: MigrationSnapshot {
+                room_name: "Squad".into(),
+                room_salt: [0x11u8; 16],
+                room_psk: [0x33u8; 32],
+                password_required: false,
+                require_approval: true,
+                room_locked: false,
+                next_peer_id: 4,
+                next_join_order: 1,
+                session_admitted: vec![],
+                trusted_peers: vec![],
+                banned_peers: vec![],
+            },
         };
         let bytes = postcard::to_allocvec(&msg).unwrap();
         let decoded: ControlMessage = postcard::from_bytes(&bytes).unwrap();

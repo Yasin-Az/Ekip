@@ -23,6 +23,8 @@ pub struct ConnectFormState {
     pub password: String,
     pub show_password: bool,
     pub remember_password: bool,
+    pub require_approval: bool,
+    pub require_approval_overridden: bool,
     pub status_error: Option<String>,
 }
 
@@ -32,6 +34,7 @@ pub enum ConnectAction {
         username: String,
         room_name: String,
         password: String,
+        require_approval: bool,
     },
     JoinRoom {
         username: String,
@@ -77,6 +80,8 @@ pub fn render_connect_screen(
             | SessionState::Connecting
             | SessionState::Authenticating
             | SessionState::WaitingForApproval
+            | SessionState::Migrating { .. }
+            | SessionState::ReconnectPaused { .. }
     );
 
     let pad_x = 24.0_f32;
@@ -318,9 +323,24 @@ pub fn render_connect_screen(
                         if render_password_field(ui, form) {
                             action = trigger_submit(username, form);
                         }
+                        if form.tab == ConnectTab::Host && !form.require_approval_overridden {
+                            form.require_approval = form.password.is_empty();
+                        }
 
                         ui.add_space(10.0);
                         ui.checkbox(&mut form.remember_password, "Remember password");
+                        if form.tab == ConnectTab::Host {
+                            ui.add_space(4.0);
+                            if ui
+                                .checkbox(&mut form.require_approval, "Require approval to join")
+                                .on_hover_text(
+                                    "When enabled, new peers stay in a waiting state until you Accept them.",
+                                )
+                                .changed()
+                            {
+                                form.require_approval_overridden = true;
+                            }
+                        }
                     });
 
                     if let Some(err) = &form.status_error {
@@ -345,6 +365,12 @@ pub fn render_connect_screen(
                             SessionState::Authenticating => format!("Authenticating{dots}"),
                             SessionState::WaitingForApproval => {
                                 format!("Waiting for Host approval{dots}")
+                            }
+                            SessionState::Migrating { target_name } => {
+                                format!("Migrating host to {target_name}{dots}")
+                            }
+                            SessionState::ReconnectPaused { reason, .. } => {
+                                format!("Connection lost: {reason}")
                             }
                             _ => String::new(),
                         };
@@ -432,7 +458,7 @@ pub fn render_connect_screen(
     );
 
     // Minimal understated bottom footer cleanly aligned & centered at the bottom:
-    // v1.3.0-beta  •  [↻] Check for updates  •  Built by Yasin
+    // v1.5.0  •  [↻] Check for updates  •  Built by Yasin
     let footer_rect = Rect::from_min_max(
         Pos2::new(available.left(), (available.bottom() - 30.0).max(available.top())),
         available.right_bottom(),
@@ -1032,6 +1058,7 @@ fn trigger_submit(username: &str, form: &mut ConnectFormState) -> ConnectAction 
                 form.room_name.trim().to_string()
             },
             password: form.password.clone(),
+            require_approval: form.require_approval,
         },
     }
 }
@@ -1049,6 +1076,8 @@ mod tests {
             password: String::new(),
             show_password: false,
             remember_password: false,
+            require_approval: true,
+            require_approval_overridden: false,
             status_error: None,
         };
         assert!(matches!(trigger_submit("   ", &mut form), ConnectAction::None));
@@ -1058,6 +1087,64 @@ mod tests {
         form.status_error = None;
         assert!(matches!(trigger_submit("", &mut form), ConnectAction::None));
         assert!(form.status_error.is_some());
+    }
+
+    #[test]
+    fn require_approval_defaults_on_without_password_and_carries_to_start_host() {
+        let ctx = egui::Context::default();
+        let mut username = "HostUser".to_string();
+        let mut form = ConnectFormState {
+            tab: ConnectTab::Host,
+            room_code: String::new(),
+            room_name: "Squad".into(),
+            password: String::new(),
+            show_password: false,
+            remember_password: false,
+            require_approval: true,
+            require_approval_overridden: false,
+            status_error: None,
+        };
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 540.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_connect_screen(
+                    ui,
+                    &mut username,
+                    &mut form,
+                    &SessionState::Disconnected,
+                    &[],
+                    None,
+                    &SettingsUpdateStatus::Idle,
+                );
+            });
+        });
+        assert!(form.require_approval);
+        match trigger_submit(&username, &mut form) {
+            ConnectAction::StartHost {
+                require_approval, ..
+            } => assert!(require_approval),
+            _ => panic!("expected StartHost"),
+        }
+
+        // Entering a password automatically clears default require_approval unless manually overridden
+        form.password = "secret123".into();
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_connect_screen(
+                    ui,
+                    &mut username,
+                    &mut form,
+                    &SessionState::Disconnected,
+                    &[],
+                    None,
+                    &SettingsUpdateStatus::Idle,
+                );
+            });
+        });
+        assert!(!form.require_approval);
     }
 
     #[test]
@@ -1071,6 +1158,8 @@ mod tests {
             password: String::new(),
             show_password: false,
             remember_password: false,
+            require_approval: true,
+            require_approval_overridden: false,
             status_error: None,
         };
         let saved = vec![
@@ -1146,6 +1235,8 @@ mod tests {
             password: String::new(),
             show_password: false,
             remember_password: false,
+            require_approval: true,
+            require_approval_overridden: false,
             status_error: None,
         };
         let mut clicked_check = false;

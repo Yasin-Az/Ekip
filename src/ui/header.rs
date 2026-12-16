@@ -5,8 +5,9 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke
 use crate::config::BitratePreset;
 use crate::net::events::{NetworkMetrics, PathKind, SessionState};
 use crate::ui::icons::{
-    draw_copy_icon, draw_disconnect_icon, draw_lock_icon, draw_shield_icon, draw_win_close_icon,
-    draw_win_maximize_icon, draw_win_minimize_icon, render_brand_logo,
+    draw_approval_icon, draw_copy_icon, draw_disconnect_icon, draw_lock_icon, draw_qr_icon,
+    draw_shield_icon, draw_win_close_icon, draw_win_maximize_icon, draw_win_minimize_icon,
+    render_brand_logo,
 };
 use crate::ui::theme::active_theme;
 
@@ -14,6 +15,8 @@ pub enum HeaderAction {
     None,
     CopyRoomCode(String),
     CopySafetyCode(String),
+    ShowQrCode,
+    ToggleRequireApproval(bool),
     LeaveRoom,
     MinimizeWindow,
     ToggleMaximizeWindow,
@@ -28,6 +31,7 @@ pub fn render_top_header(
     active_room_code: &str,
     safety_code: Option<&str>,
     room_locked: bool,
+    require_approval: bool,
     is_local_host: bool,
     is_maximized: bool,
     bitrate: BitratePreset,
@@ -74,11 +78,23 @@ pub fn render_top_header(
                 t.warn_bg,
                 t.warn_border,
             ),
-            SessionState::WaitingForHost { .. } => (
-                "WAITING FOR HOST...",
+            SessionState::Migrating { .. } => (
+                "MIGRATING HOST...",
                 t.warn_text,
                 t.warn_bg,
                 t.warn_border,
+            ),
+            SessionState::WaitingForHost { .. } => (
+                "RECONNECTING...",
+                t.warn_text,
+                t.warn_bg,
+                t.warn_border,
+            ),
+            SessionState::ReconnectPaused { .. } => (
+                "DISCONNECTED",
+                t.danger_pill_text,
+                t.danger_pill_bg,
+                t.danger_text,
             ),
             SessionState::Connecting
             | SessionState::Authenticating
@@ -180,6 +196,45 @@ pub fn render_top_header(
                 t.host_badge_border,
                 None,
             );
+
+            ui.add_space(6.0);
+            let app_lbl = if require_approval {
+                "Approval: On"
+            } else {
+                "Approval: Off"
+            };
+            let app_resp = render_icon_pill(
+                ui,
+                app_lbl,
+                if require_approval {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
+                if require_approval {
+                    t.accent_bg
+                } else {
+                    t.bg_surface
+                },
+                if require_approval {
+                    t.live_pill_border
+                } else {
+                    t.border_subtle
+                },
+                true,
+                |painter, rect, col| draw_approval_icon(painter, rect, require_approval, col),
+            );
+            let app_clicked = app_resp.clicked();
+            app_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if require_approval {
+                    "Require approval is ON — new peers must be accepted by the host before seeing keys, chat, or voice.\nClick to disable."
+                } else {
+                    "Require approval is OFF — peers with access join directly.\nClick to require host approval."
+                });
+            if app_clicked {
+                action = HeaderAction::ToggleRequireApproval(!require_approval);
+            }
         }
 
         if room_locked {
@@ -369,7 +424,7 @@ pub fn render_top_header(
 
             ui.add_space(10.0);
 
-            // Unified clickable EkipID pill: EkipID: ekip1:88cad... [Copy] -> Copied ✓
+            // Unified clickable EkipID pill: EkipID: ekip1:88cad... [Copy] | [QR] -> Copied ✓
             let display_code = match session {
                 SessionState::Hosting { room_code, .. } => room_code.as_str(),
                 _ => {
@@ -380,7 +435,7 @@ pub fn render_top_header(
                     }
                 }
             };
-            let short_code = truncate_middle(display_code, 18);
+            let short_code = truncate_middle(display_code, 17);
             let copied = copied_until.is_some_and(|until| Instant::now() < until);
             if copied {
                 ui.ctx()
@@ -388,19 +443,36 @@ pub fn render_top_header(
             }
             let can_copy = !display_code.is_empty() && display_code != "Initializing...";
 
-            let pill_w = if copied { 184.0 } else { 238.0 };
-            let (id_rect, id_resp) = ui.allocate_exact_size(
-                Vec2::new(pill_w, 32.0),
-                if can_copy {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
+            let pill_w = if copied { 184.0 } else if can_copy { 264.0 } else { 234.0 };
+            let (id_rect, _) = ui.allocate_exact_size(Vec2::new(pill_w, 32.0), Sense::hover());
+
+            let qr_btn_w = 30.0_f32;
+            let (copy_zone_rect, qr_zone_rect) = if can_copy && !copied {
+                (
+                    Rect::from_min_max(id_rect.min, Pos2::new(id_rect.right() - qr_btn_w, id_rect.bottom())),
+                    Some(Rect::from_min_max(
+                        Pos2::new(id_rect.right() - qr_btn_w, id_rect.top()),
+                        id_rect.max,
+                    )),
+                )
+            } else {
+                (id_rect, None)
+            };
+
+            let copy_resp = ui.interact(
+                copy_zone_rect,
+                ui.id().with("ekipid_copy_zone"),
+                if can_copy { Sense::click() } else { Sense::hover() },
             );
+            let qr_resp = qr_zone_rect.map(|r| {
+                ui.interact(r, ui.id().with("ekipid_qr_zone"), Sense::click())
+            });
+
+            let copy_hov = can_copy && copy_resp.hovered();
+            let qr_hov = qr_resp.as_ref().is_some_and(|r| r.hovered());
+
             let id_fill = if copied {
                 t.live_pill_bg
-            } else if can_copy && id_resp.hovered() {
-                t.bg_surface_hover
             } else {
                 t.bg_surface
             };
@@ -415,6 +487,30 @@ pub fn render_top_header(
                 id_fill,
                 Stroke::new(1.0_f32, id_border),
             );
+            if !copied && copy_hov {
+                ui.painter().rect_filled(
+                    copy_zone_rect.shrink(1.0),
+                    Rounding {
+                        nw: 7.0,
+                        sw: 7.0,
+                        ne: 0.0,
+                        se: 0.0,
+                    },
+                    t.bg_surface_hover,
+                );
+            }
+            if let (Some(qr_r), true) = (qr_zone_rect, qr_hov) {
+                ui.painter().rect_filled(
+                    qr_r.shrink(1.0),
+                    Rounding {
+                        nw: 0.0,
+                        sw: 0.0,
+                        ne: 7.0,
+                        se: 7.0,
+                    },
+                    t.bg_surface_hover,
+                );
+            }
 
             if copied {
                 ui.painter().text(
@@ -425,7 +521,7 @@ pub fn render_top_header(
                     t.accent_voice,
                 );
             } else {
-                let mut x = id_rect.left() + 12.0;
+                let mut x = id_rect.left() + 11.0;
                 let lbl_galley = ui.painter().layout_no_wrap(
                     "EkipID:".to_string(),
                     egui::FontId::proportional(11.5),
@@ -437,11 +533,11 @@ pub fn render_top_header(
                     lbl_galley,
                     t.text_secondary,
                 );
-                x += lbl_w + 6.0;
+                x += lbl_w + 5.0;
 
                 let code_galley = ui.painter().layout_no_wrap(
                     short_code,
-                    egui::FontId::monospace(12.0),
+                    egui::FontId::monospace(11.8),
                     t.text_primary,
                 );
                 ui.painter().galley(
@@ -451,24 +547,51 @@ pub fn render_top_header(
                 );
 
                 let copy_rect = Rect::from_center_size(
-                    Pos2::new(id_rect.right() - 16.0, id_rect.center().y),
-                    Vec2::splat(14.0),
+                    Pos2::new(copy_zone_rect.right() - 14.0, id_rect.center().y),
+                    Vec2::splat(13.5),
                 );
-                let copy_col = if can_copy && id_resp.hovered() {
+                let copy_col = if copy_hov {
                     t.accent_text
                 } else {
                     t.text_secondary
                 };
                 draw_copy_icon(ui.painter(), copy_rect, copy_col);
+
+                if let Some(qr_r) = qr_zone_rect {
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(qr_r.left(), id_rect.top() + 7.0),
+                            Pos2::new(qr_r.left(), id_rect.bottom() - 7.0),
+                        ],
+                        Stroke::new(1.0_f32, t.border_subtle),
+                    );
+                    let qr_icon_rect = Rect::from_center_size(qr_r.center(), Vec2::splat(13.5));
+                    let qr_col = if qr_hov {
+                        t.accent_text
+                    } else {
+                        t.text_secondary
+                    };
+                    draw_qr_icon(ui.painter(), qr_icon_rect, qr_col);
+                }
             }
 
             if can_copy {
-                let resp = id_resp
+                if copy_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("Click to copy EkipID\n{display_code}"));
-                if resp.clicked() {
+                    .on_hover_text(format!("Click to copy EkipID\n{display_code}"))
+                    .clicked()
+                {
                     *copied_until = Some(Instant::now() + std::time::Duration::from_secs(2));
                     action = HeaderAction::CopyRoomCode(display_code.to_string());
+                }
+                if let Some(qr_r) = qr_resp {
+                    if qr_r
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Show EkipID QR code")
+                        .clicked()
+                    {
+                        action = HeaderAction::ShowQrCode;
+                    }
                 }
             }
             drag_right_edge = id_rect.left() - 8.0;
@@ -600,4 +723,292 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
     }
     let prefix: String = s.chars().take(max_chars).collect();
     format!("{prefix}...")
+}
+
+/// Renders an on-demand centered EkipID QR code modal with high-contrast black modules
+/// on a pure-white quiet zone across all light and dark themes. Returns `false` when closed.
+pub fn render_ekip_qr_modal(
+    ctx: &egui::Context,
+    room_code: &str,
+    allow_outside_close: bool,
+) -> bool {
+    let t = active_theme();
+    let mut keep_open = true;
+    let screen = ctx.screen_rect();
+
+    egui::Area::new(egui::Id::new("ekip_qr_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(screen, Rounding::ZERO, t.backdrop_dim);
+            if allow_outside_close && bg_resp.clicked() {
+                keep_open = false;
+            }
+        });
+
+    if allow_outside_close && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        keep_open = false;
+    }
+
+    let qr_res = crate::ui::qr::QrMatrix::encode_m(room_code.as_bytes());
+    let inner_w = 290.0_f32;
+
+    egui::Window::new("EkipID QR Code")
+        .id(egui::Id::new("ekip_qr_modal"))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(inner_w, 0.0))
+        .max_width(inner_w)
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(t.bg_modal)
+                .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                .rounding(Rounding::same(12.0))
+                .inner_margin(egui::Margin::symmetric(18.0, 16.0)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Scan EkipID")
+                            .size(15.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("Scan with another device to share this room code")
+                            .size(11.0)
+                            .color(t.text_muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close_btn = egui::Button::new(
+                        RichText::new("×").size(16.0).color(t.text_secondary),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0))
+                    .min_size(Vec2::splat(26.0));
+                    if ui
+                        .add(close_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        keep_open = false;
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                match qr_res {
+                    Ok(code) => {
+                        let modules = code.width();
+                        let quiet = 4usize;
+                        let total_mods = modules + quiet * 2;
+                        let box_size = 228.0_f32;
+                        let mod_px = (box_size / total_mods as f32).floor().max(2.0);
+                        let exact_box = mod_px * total_mods as f32;
+
+                        // Pure white square + generous quiet zone so cameras scan cleanly even in Pure Black theme
+                        let (qr_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(exact_box), Sense::hover());
+                        ui.painter()
+                            .rect_filled(qr_rect, Rounding::same(8.0), Color32::WHITE);
+
+                        for y in 0..modules {
+                            for x in 0..modules {
+                                if code.is_dark(x, y) {
+                                    let mx = qr_rect.left() + (x + quiet) as f32 * mod_px;
+                                    let my = qr_rect.top() + (y + quiet) as f32 * mod_px;
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_size(Pos2::new(mx, my), Vec2::splat(mod_px)),
+                                        Rounding::ZERO,
+                                        Color32::BLACK,
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        ui.memory_mut(|m| {
+                            m.data.insert_temp(egui::Id::new("test_qr_modal_rect"), qr_rect);
+                        });
+                    }
+                    Err(err) => {
+                        ui.label(
+                            RichText::new(format!("Unable to generate QR code: {err}"))
+                                .size(12.0)
+                                .color(t.danger_text),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let short_disp = truncate_middle(room_code, 34);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(short_disp)
+                        .size(11.0)
+                        .monospace()
+                        .color(t.text_secondary),
+                );
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let copy_id = egui::Id::new("ekip_qr_copied_until");
+                let is_copied = ui
+                    .ctx()
+                    .memory(|m| m.data.get_temp::<Instant>(copy_id))
+                    .is_some_and(|u| Instant::now() < u);
+                let btn = egui::Button::new(
+                    RichText::new(if is_copied {
+                        "Copied ✓"
+                    } else {
+                        "Copy EkipID"
+                    })
+                    .size(12.5)
+                    .strong()
+                    .color(t.on_accent_text),
+                )
+                .fill(t.accent)
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(inner_w, 32.0));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    ui.ctx().copy_text(room_code.to_string());
+                    ui.ctx().memory_mut(|m| {
+                        m.data.insert_temp(
+                            copy_id,
+                            Instant::now() + std::time::Duration::from_secs(2),
+                        );
+                    });
+                }
+            });
+        });
+
+    keep_open
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThemeId;
+    use crate::ui::theme::{apply_theme, set_active_theme, theme_for_id};
+
+    #[test]
+    fn qr_modal_renders_across_all_themes_for_ekipid() {
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme_for_id(theme));
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let open = render_ekip_qr_modal(
+                    ctx,
+                    "ekip1:abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+                    true,
+                );
+                assert!(open);
+            });
+            let r = ctx
+                .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_qr_modal_rect")))
+                .expect("QR code box rendered");
+            assert!(r.width() >= 180.0 && (r.width() - r.height()).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn qr_modal_stays_open_across_frames_and_closes_on_backdrop_or_escape() {
+        let ctx = egui::Context::default();
+        set_active_theme(ThemeId::NordicFrost);
+        apply_theme(&ctx, theme_for_id(ThemeId::NordicFrost));
+
+        // 1. Same-frame click guard: even if backdrop click happens while opening, stays open
+        let raw_open = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_open.clone(), |ctx| {
+            let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", false);
+            assert!(open, "QR modal must remain open on opening frame");
+        });
+
+        // 2. Subsequent idle frames keep modal open
+        for _ in 0..3 {
+            let _ = ctx.run(raw_open.clone(), |ctx| {
+                let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", true);
+                assert!(open, "QR modal must stay open while user views or scans it");
+            });
+        }
+
+        // 3. Subsequent frame with backdrop click closes modal
+        let click_pos = Pos2::new(20.0, 20.0);
+        let raw_press = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_press, |ctx| {
+            assert!(render_ekip_qr_modal(ctx, "ekip1:1234567890", true));
+        });
+        let raw_release = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+            events: vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut closed_by_backdrop = false;
+        let _ = ctx.run(raw_release, |ctx| {
+            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", true) {
+                closed_by_backdrop = true;
+            }
+        });
+        assert!(closed_by_backdrop, "Backdrop click should close QR modal");
+
+        // 4. Subsequent Escape key closes modal
+        let raw_esc = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut closed_by_esc = false;
+        let _ = ctx.run(raw_esc, |ctx| {
+            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", true) {
+                closed_by_esc = true;
+            }
+        });
+        assert!(closed_by_esc, "Escape key should close QR modal");
+    }
 }

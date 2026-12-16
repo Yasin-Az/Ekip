@@ -48,6 +48,8 @@ pub struct SettingsModalState {
     pub recording_ptt_bind: bool,
     pub recording_mute_bind: bool,
     pub recording_deafen_bind: bool,
+    pub is_local_host: bool,
+    pub require_approval: bool,
     pub update_status: SettingsUpdateStatus,
 }
 
@@ -65,6 +67,8 @@ impl SettingsModalState {
             recording_ptt_bind: false,
             recording_mute_bind: false,
             recording_deafen_bind: false,
+            is_local_host: false,
+            require_approval: true,
             update_status: SettingsUpdateStatus::Idle,
         }
     }
@@ -75,6 +79,7 @@ pub enum SettingsAction {
     SelectTheme(ThemeId),
     RefreshDevices,
     SetMicTest(bool),
+    SetRequireApproval(bool),
     ApplyAndSave(AppConfig),
     RevokeTrusted(String),
     UnbanPeer(String),
@@ -671,6 +676,23 @@ pub fn render_settings_modal(
 
                     ui.add_space(14.0);
                     section_heading(ui, "Peer Access Management (Host)");
+                    if state.is_local_host {
+                        let mut req_app = state.require_approval;
+                        if ui
+                            .checkbox(
+                                &mut req_app,
+                                "Require host approval for new members",
+                            )
+                            .on_hover_text(
+                                "When enabled, new peers stay in a waiting state until you Accept them.",
+                            )
+                            .changed()
+                        {
+                            state.require_approval = req_app;
+                            action = SettingsAction::SetRequireApproval(req_app);
+                        }
+                        ui.add_space(4.0);
+                    }
                     ui.label(
                         RichText::new("Trusted Peers (1-click passwordless rejoin)")
                             .size(11.5)

@@ -83,6 +83,8 @@ pub enum ChatEntry {
 pub enum SessionState {
     Disconnected,
     WaitingForHost { attempt: u32 },
+    ReconnectPaused { last_attempt: u32, reason: String },
+    Migrating { target_name: String },
     Connecting,
     Authenticating,
     WaitingForApproval,
@@ -127,6 +129,7 @@ pub enum UiCommand {
         custom_relay_url: Option<String>,
         muted: bool,
         deafened: bool,
+        require_approval: bool,
         trusted_peers: Vec<TrustedPeer>,
         banned_peers: Vec<BannedPeer>,
     },
@@ -159,6 +162,7 @@ pub enum UiCommand {
     SetMicTest {
         enabled: bool,
     },
+    SetMicMeterActive(bool),
     SendAttachment {
         transfer_id: u64,
         file_name: String,
@@ -185,6 +189,10 @@ pub enum UiCommand {
     SetRoomLocked {
         locked: bool,
     },
+    SetRequireApproval {
+        enabled: bool,
+    },
+    RetryReconnect,
 }
 
 /// Events sent from Network / Audio engines to the UI.
@@ -239,6 +247,12 @@ pub enum AppEvent {
     },
     SafetyCodeUpdated(Option<String>),
     RoomLockChanged(bool),
+    RequireApprovalChanged(bool),
+    HostMigrated {
+        new_host_name: String,
+        new_room_code: String,
+        local_promoted: bool,
+    },
     MetricsUpdated(NetworkMetrics),
     AudioDevicesEnumerated {
         inputs: Vec<String>,

@@ -3,6 +3,7 @@ pub mod chat;
 pub mod connect;
 pub mod header;
 pub mod icons;
+pub mod qr;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -186,7 +187,11 @@ pub struct EkipApp {
     window_maximized: bool,
     saved_restore_rect: Option<(egui::Pos2, egui::Vec2)>,
     is_local_host: bool,
+    has_joined_room: bool,
     room_locked: bool,
+    require_approval: bool,
+    qr_modal_open: bool,
+    qr_modal_opened_frame: Option<u64>,
     safety_code: Option<String>,
     active_room_code: String,
     session: SessionState,
@@ -268,6 +273,7 @@ impl EkipApp {
             .unwrap_or(1)
             .max(1);
 
+        let initial_require_approval = initial_password.is_empty();
         let connect_form = ConnectFormState {
             tab: ConnectTab::Join,
             room_code: config.last_room_code.clone(),
@@ -275,10 +281,13 @@ impl EkipApp {
             password: initial_password,
             show_password: false,
             remember_password: config.remember_password,
+            require_approval: initial_require_approval,
+            require_approval_overridden: false,
             status_error: None,
         };
 
-        let settings_modal = SettingsModalState::new(config.clone());
+        let mut settings_modal = SettingsModalState::new(config.clone());
+        settings_modal.require_approval = initial_require_approval;
         let last_preview_audio = config.audio.clone();
         let last_preview_hotkeys = config.hotkeys.clone();
         let (updater, updater_rx) =
@@ -302,7 +311,11 @@ impl EkipApp {
             window_maximized: false,
             saved_restore_rect: None,
             is_local_host: false,
+            has_joined_room: false,
             room_locked: false,
+            require_approval: initial_require_approval,
+            qr_modal_open: false,
+            qr_modal_opened_frame: None,
             safety_code: None,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
@@ -556,9 +569,12 @@ impl EkipApp {
         self.chat_messages.clear();
         self.attachment_cache.clear();
         self.chat_state.textures.clear();
+        self.chat_state.texture_order.clear();
         self.chat_state.failed_image_decode.clear();
         self.chat_state.transfer_progress.clear();
+        self.chat_state.shaped_cache.clear();
         self.chat_state.modal_preview_transfer_id = None;
+        self.send_cmd(UiCommand::SetMicMeterActive(false));
         self.chat_state.draft.zeroize();
         if let Some(mut staged) = self.chat_state.staged_image.take() {
             staged.png_bytes.zeroize();
@@ -568,6 +584,10 @@ impl EkipApp {
             code.zeroize();
         }
         self.room_locked = false;
+        self.has_joined_room = false;
+        self.qr_modal_open = false;
+        self.qr_modal_opened_frame = None;
+        self.settings_modal.is_local_host = false;
         self.login_update_modal_open = false;
         self.peers.clear();
         self.metrics = NetworkMetrics::default();
@@ -678,16 +698,9 @@ impl EkipApp {
         while let Ok(ev) = self.app_rx.try_recv() {
             match ev {
                 AppEvent::SessionChanged(new_state) => {
-                    let was_in_room = matches!(
-                        self.session,
-                        SessionState::Hosting { .. } | SessionState::Connected { .. }
-                    );
-                    let now_waiting = matches!(new_state, SessionState::WaitingForHost { .. });
                     let now_disconnected = matches!(new_state, SessionState::Disconnected);
 
-                    if was_in_room && now_waiting {
-                        self.reset_room_state();
-                    } else if now_disconnected {
+                    if now_disconnected {
                         self.reset_room_state();
                         self.in_room_view = false;
                         self.is_local_host = false;
@@ -696,15 +709,27 @@ impl EkipApp {
                     match &new_state {
                         SessionState::Hosting { room_code, .. } => {
                             self.in_room_view = true;
+                            self.has_joined_room = true;
                             self.active_room_code = room_code.clone();
                             self.is_local_host = true;
+                            self.settings_modal.is_local_host = true;
                             self.connect_form.status_error = None;
                             ctx.request_repaint();
                         }
                         SessionState::Connected { .. } => {
                             self.in_room_view = true;
+                            self.has_joined_room = true;
                             self.is_local_host = false;
+                            self.settings_modal.is_local_host = false;
                             self.connect_form.status_error = None;
+                            ctx.request_repaint();
+                        }
+                        SessionState::WaitingForHost { .. }
+                        | SessionState::Migrating { .. }
+                        | SessionState::ReconnectPaused { .. } => {
+                            if self.has_joined_room {
+                                self.in_room_view = true;
+                            }
                             ctx.request_repaint();
                         }
                         _ => {}
@@ -877,6 +902,7 @@ impl EkipApp {
                     if let Some(tid) = deleted_tid {
                         self.attachment_cache.remove(tid);
                         self.chat_state.textures.remove(&tid);
+                        self.chat_state.texture_order.retain(|&x| x != tid);
                         self.chat_state.failed_image_decode.remove(&tid);
                         self.chat_state.transfer_progress.remove(&tid);
                         if self.chat_state.modal_preview_transfer_id == Some(tid) {
@@ -987,6 +1013,48 @@ impl EkipApp {
                 }
                 AppEvent::RoomLockChanged(locked) => {
                     self.room_locked = locked;
+                    ctx.request_repaint();
+                }
+                AppEvent::RequireApprovalChanged(enabled) => {
+                    self.require_approval = enabled;
+                    self.settings_modal.require_approval = enabled;
+                    ctx.request_repaint();
+                }
+                AppEvent::HostMigrated {
+                    new_host_name,
+                    new_room_code,
+                    local_promoted,
+                } => {
+                    self.is_local_host = local_promoted;
+                    self.settings_modal.is_local_host = local_promoted;
+                    self.active_room_code = new_room_code.clone();
+                    if !local_promoted
+                        && !new_room_code.is_empty()
+                        && !new_host_name.trim().is_empty()
+                    {
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        self.config.upsert_saved_room(
+                            new_host_name.trim().to_string(),
+                            new_room_code,
+                            ts,
+                        );
+                        if let Err(e) = self.config.save() {
+                            warn!("Failed saving migrated room host: {}", e);
+                        }
+                    }
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    self.chat_messages.push(ChatEntry::System {
+                        text: format!(
+                            "{new_host_name} is now the Host — EkipID updated for new invites"
+                        ),
+                        sent_at_unix_ms: ts,
+                    });
                     ctx.request_repaint();
                 }
                 AppEvent::AttachmentFailed {
@@ -1332,6 +1400,7 @@ impl eframe::App for EkipApp {
                             username,
                             room_name,
                             password,
+                            require_approval,
                         } => {
                             self.config.username = username.clone();
                             self.config.last_room_name = room_name.clone();
@@ -1346,6 +1415,9 @@ impl eframe::App for EkipApp {
                             self.reset_room_state();
                             self.in_room_view = true;
                             self.is_local_host = true;
+                            self.require_approval = require_approval;
+                            self.settings_modal.is_local_host = true;
+                            self.settings_modal.require_approval = require_approval;
                             self.active_room_code = "Initializing...".to_string();
                             self.session = SessionState::Connecting;
                             self.local_peer_id = 1;
@@ -1363,6 +1435,7 @@ impl eframe::App for EkipApp {
                                 username,
                                 room_name,
                                 password,
+                                require_approval,
                                 custom_relay_url: self.config.network.custom_relay_url.clone(),
                                 muted: self.audio_state.muted,
                                 deafened: self.audio_state.deafened,
@@ -1428,9 +1501,11 @@ impl eframe::App for EkipApp {
                         ConnectAction::OpenSettings => {
                             self.login_update_modal_open = false;
                             self.settings_modal.draft_config = self.config.clone();
+                            self.settings_modal.is_local_host = false;
                             self.last_preview_audio = self.config.audio.clone();
                             self.last_preview_hotkeys = self.config.hotkeys.clone();
                             self.settings_modal.open = true;
+                            self.send_cmd(UiCommand::SetMicMeterActive(true));
                             self.send_cmd(UiCommand::RefreshDevices);
                         }
                         ConnectAction::MinimizeWindow => {
@@ -1486,6 +1561,7 @@ impl eframe::App for EkipApp {
                         &self.active_room_code,
                         self.safety_code.as_deref(),
                         self.room_locked,
+                        self.require_approval,
                         self.is_local_host,
                         self.window_maximized,
                         self.config.audio.bitrate,
@@ -1497,6 +1573,16 @@ impl eframe::App for EkipApp {
                         }
                         HeaderAction::CopySafetyCode(code) => {
                             ctx.copy_text(code);
+                        }
+                        HeaderAction::ShowQrCode => {
+                            self.qr_modal_open = true;
+                            self.qr_modal_opened_frame = Some(ctx.cumulative_pass_nr());
+                            ctx.request_repaint();
+                        }
+                        HeaderAction::ToggleRequireApproval(enabled) => {
+                            self.require_approval = enabled;
+                            self.settings_modal.require_approval = enabled;
+                            self.send_cmd(UiCommand::SetRequireApproval { enabled });
                         }
                         HeaderAction::LeaveRoom => {
                             self.in_room_view = false;
@@ -1548,9 +1634,12 @@ impl eframe::App for EkipApp {
                         SidebarAction::OpenSettings => {
                             self.login_update_modal_open = false;
                             self.settings_modal.draft_config = self.config.clone();
+                            self.settings_modal.is_local_host = self.is_local_host;
+                            self.settings_modal.require_approval = self.require_approval;
                             self.last_preview_audio = self.config.audio.clone();
                             self.last_preview_hotkeys = self.config.hotkeys.clone();
                             self.settings_modal.open = true;
+                            self.send_cmd(UiCommand::SetMicMeterActive(true));
                             self.send_cmd(UiCommand::RefreshDevices);
                         }
                         SidebarAction::ToggleRoomLock(locked) => {
@@ -1585,6 +1674,7 @@ impl eframe::App for EkipApp {
                         &mut self.chat_state,
                         &self.session,
                         self.is_local_host,
+                        self.has_joined_room,
                         &self.local_node_id,
                         &self.peers,
                         &self.chat_messages,
@@ -1621,7 +1711,7 @@ impl eframe::App for EkipApp {
                         ChatAction::DeleteMessage(msg_id) => {
                             self.send_cmd(UiCommand::DeleteMessage { msg_id });
                         }
-                        ChatAction::CancelPendingJoin => {
+                        ChatAction::CancelPendingJoin | ChatAction::LeaveRoom => {
                             self.in_room_view = false;
                             self.is_local_host = false;
                             self.active_room_code.clear();
@@ -1629,6 +1719,9 @@ impl eframe::App for EkipApp {
                             self.session = SessionState::Disconnected;
                             self.send_cmd(UiCommand::Disconnect);
                             ctx.request_repaint();
+                        }
+                        ChatAction::RetryReconnect => {
+                            self.send_cmd(UiCommand::RetryReconnect);
                         }
                     }
                 });
@@ -1697,6 +1790,10 @@ impl eframe::App for EkipApp {
             SettingsAction::SetMicTest(enabled) => {
                 self.send_cmd(UiCommand::SetMicTest { enabled });
             }
+            SettingsAction::SetRequireApproval(enabled) => {
+                self.require_approval = enabled;
+                self.send_cmd(UiCommand::SetRequireApproval { enabled });
+            }
             SettingsAction::ApplyAndSave(mut new_cfg) => {
                 if let Ok((canon, _)) =
                     crate::hotkeys::parse_hotkey_variants(&new_cfg.hotkeys.toggle_mute)
@@ -1736,6 +1833,7 @@ impl eframe::App for EkipApp {
                     trusted_peers: self.config.trusted_peers.clone(),
                     banned_peers: self.config.banned_peers.clone(),
                 });
+                self.send_cmd(UiCommand::SetMicMeterActive(false));
                 self.settings_modal.open = false;
             }
             SettingsAction::RevokeTrusted(node_id) => {
@@ -1802,6 +1900,7 @@ impl eframe::App for EkipApp {
                 self.send_cmd(UiCommand::UpdateAudioConfig {
                     audio: self.config.audio.clone(),
                 });
+                self.send_cmd(UiCommand::SetMicMeterActive(false));
                 self.settings_modal.open = false;
             }
         }
@@ -1979,6 +2078,19 @@ impl eframe::App for EkipApp {
                 } else if !open {
                     self.pending_kick = None;
                 }
+            }
+        }
+
+        if self.in_room_view && self.qr_modal_open {
+            let allow_outside_close =
+                self.qr_modal_opened_frame != Some(ctx.cumulative_pass_nr());
+            if !crate::ui::header::render_ekip_qr_modal(
+                ctx,
+                &self.active_room_code,
+                allow_outside_close,
+            ) {
+                self.qr_modal_open = false;
+                self.qr_modal_opened_frame = None;
             }
         }
 
@@ -2358,6 +2470,6 @@ mod tests {
 
     #[test]
     fn version_string_matches_release_tag() {
-        assert_eq!(crate::ui::icons::APP_VERSION, "v1.3.0-beta");
+        assert_eq!(crate::ui::icons::APP_VERSION, "v1.5.0");
     }
 }

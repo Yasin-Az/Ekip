@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use ring::rand::{SecureRandom, SystemRandom};
 use zeroize::Zeroizing;
 
 const AUTH_DOMAIN_TAG: &[u8] = b"ekip-v2-auth-proof";
@@ -20,13 +19,17 @@ const CHAT_SEVERE_FLOOD_STRIKES: u32 = 15;
 
 pub fn generate_salt() -> [u8; 16] {
     let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
+    SystemRandom::new()
+        .fill(&mut salt)
+        .expect("OS CSPRNG unavailable");
     salt
 }
 
 pub fn generate_challenge() -> [u8; 32] {
     let mut challenge = [0u8; 32];
-    OsRng.fill_bytes(&mut challenge);
+    SystemRandom::new()
+        .fill(&mut challenge)
+        .expect("OS CSPRNG unavailable");
     challenge
 }
 

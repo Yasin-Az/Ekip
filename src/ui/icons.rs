@@ -732,3 +732,72 @@ pub fn draw_refresh_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([tip, Pos2::new(tip.x - head * 1.05, tip.y + head * 0.10)], stroke);
     painter.line_segment([tip, Pos2::new(tip.x + head * 0.10, tip.y - head * 1.05)], stroke);
 }
+
+/// Minimal crisp QR code icon for the top-right EkipID pill.
+pub fn draw_qr_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let s = rect.width().min(rect.height());
+    let orig = Pos2::new(rect.center().x - s * 0.5, rect.center().y - s * 0.5);
+    let stroke = Stroke::new((s * 0.09).max(1.1), color);
+    let box_sz = s * 0.36;
+
+    // 3 corner finder squares (TL, TR, BL)
+    for (ox, oy) in [(0.04, 0.04), (0.60, 0.04), (0.04, 0.60)] {
+        let r = Rect::from_min_size(
+            Pos2::new(orig.x + s * ox, orig.y + s * oy),
+            Vec2::splat(box_sz),
+        );
+        painter.rect_stroke(r, Rounding::same(1.0), stroke);
+        painter.rect_filled(r.shrink(box_sz * 0.30), Rounding::ZERO, color);
+    }
+
+    // Bottom-right data modules
+    let mod_sz = (s * 0.14).max(1.6);
+    for (ox, oy) in [(0.58, 0.58), (0.80, 0.58), (0.58, 0.80), (0.80, 0.80)] {
+        let r = Rect::from_min_size(
+            Pos2::new(orig.x + s * ox, orig.y + s * oy),
+            Vec2::splat(mod_sz),
+        );
+        painter.rect_filled(r, Rounding::ZERO, color);
+    }
+}
+
+/// Minimal user + check/clock approval icon for Host Require Approval pill.
+pub fn draw_approval_icon(painter: &egui::Painter, rect: Rect, enabled: bool, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.15), color);
+
+    // Mini shield/circle outline
+    let head = Pos2::new(c.x - w * 0.12, c.y - w * 0.14);
+    painter.circle_stroke(head, w * 0.16, stroke);
+    let shoulder = vec![
+        Pos2::new(c.x - w * 0.34, c.y + w * 0.32),
+        Pos2::new(c.x - w * 0.24, c.y + w * 0.10),
+        Pos2::new(c.x + w * 0.02, c.y + w * 0.10),
+    ];
+    painter.add(egui::Shape::line(shoulder, stroke));
+
+    if enabled {
+        let chk = vec![
+            Pos2::new(c.x + w * 0.06, c.y + w * 0.16),
+            Pos2::new(c.x + w * 0.18, c.y + w * 0.28),
+            Pos2::new(c.x + w * 0.38, c.y + w * 0.02),
+        ];
+        painter.add(egui::Shape::line(chk, stroke));
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.10, c.y + w * 0.06),
+                Pos2::new(c.x + w * 0.36, c.y + w * 0.32),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.36, c.y + w * 0.06),
+                Pos2::new(c.x + w * 0.10, c.y + w * 0.32),
+            ],
+            stroke,
+        );
+    }
+}

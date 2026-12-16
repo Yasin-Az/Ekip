@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use egui::{Align, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
@@ -13,6 +13,42 @@ use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_ed
 use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon};
 use crate::ui::sidebar::avatar_color;
 use crate::ui::theme::active_theme;
+
+const MAX_CACHED_TEXTURES: usize = 32;
+const MAX_SHAPED_TEXT_CACHE: usize = 256;
+const MAX_PREVIEW_TEXTURE_DIM: u32 = 1600;
+
+#[derive(Default)]
+pub struct ShapedTextCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ShapedTextCache {
+    pub fn format_cached<'a>(&'a mut self, raw: &'a str) -> String {
+        if raw.is_ascii() {
+            return raw.to_string();
+        }
+        if let Some(hit) = self.map.get(raw) {
+            return hit.clone();
+        }
+        let shaped = format_display_text(raw);
+        if self.map.len() >= MAX_SHAPED_TEXT_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        let key = raw.to_string();
+        self.order.push_back(key.clone());
+        self.map.insert(key, shaped.clone());
+        shaped
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 pub struct StagedImage {
     pub file_name: String,
@@ -30,9 +66,11 @@ pub struct ChatUiState {
     pub scroll_to_bottom_requested: bool,
     pub staged_image: Option<StagedImage>,
     pub textures: HashMap<u64, egui::TextureHandle>,
+    pub texture_order: VecDeque<u64>,
     pub failed_image_decode: HashSet<u64>,
     pub transfer_progress: HashMap<u64, (u64, u64)>,
     pub modal_preview_transfer_id: Option<u64>,
+    pub shaped_cache: ShapedTextCache,
 }
 
 impl Default for ChatUiState {
@@ -44,9 +82,11 @@ impl Default for ChatUiState {
             scroll_to_bottom_requested: false,
             staged_image: None,
             textures: HashMap::new(),
+            texture_order: VecDeque::new(),
             failed_image_decode: HashSet::new(),
             transfer_progress: HashMap::new(),
             modal_preview_transfer_id: None,
+            shaped_cache: ShapedTextCache::default(),
         }
     }
 }
@@ -64,6 +104,8 @@ pub enum ChatAction {
     SaveAttachmentAs(u64),
     DeleteMessage(u64),
     CancelPendingJoin,
+    RetryReconnect,
+    LeaveRoom,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +114,7 @@ pub fn render_chat_area(
     state: &mut ChatUiState,
     session: &SessionState,
     is_local_host: bool,
+    has_joined_room: bool,
     local_node_id: &str,
     peers: &[PeerDisplay],
     messages: &[ChatEntry],
@@ -106,10 +149,17 @@ pub fn render_chat_area(
     }
 
     let show_staged = state.staged_image.is_some();
+    let show_reconnect_bar = matches!(
+        session,
+        SessionState::WaitingForHost { .. }
+            | SessionState::ReconnectPaused { .. }
+            | SessionState::Migrating { .. }
+    );
     let header_h = 34.0;
+    let status_bar_h = if show_reconnect_bar { 40.0 } else { 0.0 };
     let staged_h = if show_staged { 66.0 } else { 0.0 };
     let input_bar_h = 62.0 + staged_h;
-    let feed_h = (ui.available_height() - header_h - input_bar_h).max(80.0);
+    let feed_h = (ui.available_height() - header_h - status_bar_h - input_bar_h).max(80.0);
 
     // Top section header: GROUP TEXT CHAT
     let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
@@ -126,6 +176,86 @@ pub fn render_chat_area(
         });
     });
 
+    if show_reconnect_bar {
+        let status_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.top() + header_h),
+            Vec2::new(rect.width(), status_bar_h),
+        );
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(status_rect.shrink2(Vec2::new(16.0, 4.0))),
+            |ui| {
+                let (bg_col, border_col, fg_col) = match session {
+                    SessionState::ReconnectPaused { .. } => {
+                        (t.danger_pill_bg, t.danger_text, t.danger_pill_text)
+                    }
+                    _ => (t.warn_bg, t.warn_border, t.warn_text),
+                };
+                egui::Frame::none()
+                    .fill(bg_col)
+                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if !matches!(session, SessionState::ReconnectPaused { .. }) {
+                                ui.spinner();
+                                ui.add_space(4.0);
+                            }
+                            let status_msg = match session {
+                                SessionState::WaitingForHost { attempt } => {
+                                    if has_joined_room {
+                                        format!("Reconnecting... (attempt {attempt})")
+                                    } else {
+                                        format!("Waiting for host to come online... (attempt {attempt})")
+                                    }
+                                }
+                                SessionState::Migrating { target_name } => {
+                                    format!("Migrating host to {target_name}...")
+                                }
+                                SessionState::ReconnectPaused { reason, .. } => {
+                                    format!("Connection lost — {reason}")
+                                }
+                                _ => String::new(),
+                            };
+                            ui.label(RichText::new(status_msg).size(12.0).strong().color(fg_col));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let leave_btn = egui::Button::new(
+                                    RichText::new("Leave")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(t.danger_pill_text),
+                                )
+                                .fill(t.danger_pill_bg)
+                                .stroke(Stroke::new(1.0_f32, t.danger_text))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(62.0, 22.0));
+                                if ui.add(leave_btn).clicked() {
+                                    action = ChatAction::LeaveRoom;
+                                }
+
+                                if matches!(session, SessionState::ReconnectPaused { .. }) {
+                                    let retry_btn = egui::Button::new(
+                                        RichText::new("Retry")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(t.on_accent_text),
+                                    )
+                                    .fill(t.accent)
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(62.0, 22.0));
+                                    if ui.add(retry_btn).clicked() {
+                                        action = ChatAction::RetryReconnect;
+                                    }
+                                }
+                            });
+                        });
+                    });
+            },
+        );
+    }
+
     let new_messages_arrived = messages.len() > state.last_seen_count;
     if new_messages_arrived {
         state.last_seen_count = messages.len();
@@ -139,7 +269,7 @@ pub fn render_chat_area(
         hb.set_phase(hb_phase::UI_CHAT_FEED);
     }
     let feed_rect = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.top() + header_h),
+        Pos2::new(rect.left(), rect.top() + header_h + status_bar_h),
         Vec2::new(rect.width(), feed_h),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(feed_rect), |ui| {
@@ -208,7 +338,18 @@ pub fn render_chat_area(
                     }
                     SessionState::WaitingForHost { attempt } => {
                         let _ = attempt;
-                        "Waiting for host to come online..."
+                        if has_joined_room {
+                            "Connection interrupted — attempting to restore your session..."
+                        } else {
+                            "Waiting for host to come online..."
+                        }
+                    }
+                    SessionState::Migrating { target_name } => {
+                        let _ = target_name;
+                        "Host left — seamlessly promoting the oldest member..."
+                    }
+                    SessionState::ReconnectPaused { .. } => {
+                        "Disconnected from host. Chat history preserved — click Retry or Leave."
                     }
                     _ => "Connecting to Ekip room...",
                 };
@@ -275,6 +416,7 @@ pub fn render_chat_area(
                                 text,
                                 *sent_at_unix_ms,
                                 feed_rect.width(),
+                                Some(&mut state.shaped_cache),
                             ) {
                                 action = ChatAction::DeleteMessage(*msg_id);
                             }
@@ -407,7 +549,10 @@ pub fn render_chat_area(
         Stroke::new(1.0_f32, t.border_subtle),
     );
 
-    let input_enabled = !matches!(session, SessionState::WaitingForApproval);
+    let input_enabled = matches!(
+        session,
+        SessionState::Hosting { .. } | SessionState::Connected { .. }
+    );
     ui.allocate_new_ui(
         egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(16.0, 10.0))),
         |ui| {
@@ -804,7 +949,18 @@ fn ensure_image_texture(
     };
     match image::load_from_memory_with_format(bytes, fmt) {
         Ok(dyn_img) => {
-            let rgba = dyn_img.to_rgba8();
+            let scaled = if dyn_img.width() > MAX_PREVIEW_TEXTURE_DIM
+                || dyn_img.height() > MAX_PREVIEW_TEXTURE_DIM
+            {
+                dyn_img.resize(
+                    MAX_PREVIEW_TEXTURE_DIM,
+                    MAX_PREVIEW_TEXTURE_DIM,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                dyn_img
+            };
+            let rgba = scaled.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             let tex = ctx.load_texture(
@@ -812,6 +968,14 @@ fn ensure_image_texture(
                 color_img,
                 egui::TextureOptions::LINEAR,
             );
+            while state.textures.len() >= MAX_CACHED_TEXTURES {
+                if let Some(evicted_id) = state.texture_order.pop_front() {
+                    state.textures.remove(&evicted_id);
+                } else {
+                    break;
+                }
+            }
+            state.texture_order.push_back(transfer_id);
             state.textures.insert(transfer_id, tex.clone());
             Some(tex)
         }
@@ -1150,10 +1314,11 @@ fn render_attachment_card(
     };
 
     if !is_self && !grouped {
+        let shaped_sender = state.shaped_cache.format_cached(sender_name);
         let name_w = ui
             .painter()
             .layout_no_wrap(
-                format_display_text(sender_name),
+                shaped_sender,
                 egui::FontId::proportional(12.5),
                 t.text_primary,
             )
@@ -1326,6 +1491,7 @@ fn render_chat_message_card(
     text: &str,
     sent_at_unix_ms: u64,
     feed_w: f32,
+    shaped_cache: Option<&mut ShapedTextCache>,
 ) -> bool {
     render_chat_message_card_with_rect(
         ui,
@@ -1338,6 +1504,7 @@ fn render_chat_message_card(
         text,
         sent_at_unix_ms,
         feed_w,
+        shaped_cache,
     )
     .0
 }
@@ -1354,10 +1521,28 @@ fn render_chat_message_card_with_rect(
     text: &str,
     sent_at_unix_ms: u64,
     feed_w: f32,
+    shaped_cache: Option<&mut ShapedTextCache>,
 ) -> (bool, Rect) {
     let t = active_theme();
     let is_rtl = contains_arabic_or_persian(text);
-    let shaped_body = format_display_text(text);
+    let (shaped_body, shaped_sender) = match shaped_cache {
+        Some(cache) => (
+            cache.format_cached(text),
+            if !is_self && !grouped {
+                cache.format_cached(sender_name)
+            } else {
+                String::new()
+            },
+        ),
+        None => (
+            format_display_text(text),
+            if !is_self && !grouped {
+                format_display_text(sender_name)
+            } else {
+                String::new()
+            },
+        ),
+    };
     let ts = format_local_hhmm(sent_at_unix_ms);
     let card_hov_id = ui.id().with(("msg_card_hov", msg_id));
 
@@ -1388,7 +1573,7 @@ fn render_chat_message_card_with_rect(
     let hdr_w = if !is_self && !grouped {
         ui.painter()
             .layout_no_wrap(
-                format_display_text(sender_name),
+                shaped_sender,
                 egui::FontId::proportional(12.5),
                 t.text_primary,
             )
@@ -1536,6 +1721,7 @@ mod tests {
                         &mut state,
                         &session,
                         true,
+                        true,
                         "host_node",
                         &peers,
                         &messages,
@@ -1567,6 +1753,7 @@ mod tests {
                         ui,
                         &mut state,
                         &session,
+                        true,
                         true,
                         "host_node",
                         &peers,
@@ -1613,12 +1800,40 @@ mod tests {
                     &mut state,
                     &session,
                     true,
+                    true,
                     "host_node",
                     &peers,
                     &messages,
                     &cache,
                     None,
                 );
+            });
+        });
+
+        // Verify reconnect-paused banner keeps existing chat entries visible
+        let paused_session = SessionState::ReconnectPaused {
+            last_attempt: 5,
+            reason: "Network dropped".into(),
+        };
+        let raw_paused = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 560.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_paused, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let act = render_chat_area(
+                    ui,
+                    &mut state,
+                    &paused_session,
+                    false,
+                    true,
+                    "peer_node",
+                    &peers,
+                    &messages,
+                    &cache,
+                    None,
+                );
+                assert!(matches!(act, ChatAction::None));
             });
         });
     }
@@ -1650,6 +1865,7 @@ mod tests {
                     "hello",
                     1_700_000_000_000,
                     feed_w,
+                    None,
                 )
                 .1;
                 peer_short_rect = render_chat_message_card_with_rect(
@@ -1663,6 +1879,7 @@ mod tests {
                     "hi",
                     1_700_000_010_000,
                     feed_w,
+                    None,
                 )
                 .1;
                 self_long_rect = render_chat_message_card_with_rect(
@@ -1676,6 +1893,7 @@ mod tests {
                     "This is a much longer multi-line chat message designed to verify that wrapping respects the 68 percent maximum width rule without stretching across the full chat pane.",
                     1_700_000_020_000,
                     feed_w,
+                    None,
                 )
                 .1;
                 self_persian_rect = render_chat_message_card_with_rect(
@@ -1689,6 +1907,7 @@ mod tests {
                     "سلام بچه‌ها، صدا چطوره؟",
                     1_700_000_030_000,
                     feed_w,
+                    None,
                 )
                 .1;
             });

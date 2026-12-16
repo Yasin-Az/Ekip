@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Current wire protocol version verified during the initial unencrypted binary hello.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Fixed 50-byte initial handshake hello:
 /// `[protocol_version(2 BE) | eph_x25519_pub(32) | nonce(16)]`
@@ -241,14 +241,6 @@ impl LinkCipher {
                 seq: 0,
             },
         })
-    }
-
-    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        self.tx.seal(plaintext)
-    }
-
-    pub fn open<'a>(&mut self, ciphertext: &'a mut [u8]) -> Result<&'a [u8]> {
-        self.rx.open(ciphertext)
     }
 }
 
@@ -533,24 +525,57 @@ impl RoomSessionCrypto {
         flags: u8,
         opus_data: &[u8],
     ) -> Result<Vec<u8>> {
-        let header = make_voice_header(sender_id, self.epoch, audio_seq, flags);
-        let nonce = make_voice_nonce(&self.session_salt, sender_id, self.epoch, audio_seq);
         let mut out = Vec::with_capacity(ENCRYPTED_VOICE_HEADER_LEN + opus_data.len() + AEAD_TAG_LEN);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(opus_data);
-        let tag = self
-            .voice_key
-            .seal_in_place_separate_tag(
-                nonce,
-                Aad::from(&header),
-                &mut out[ENCRYPTED_VOICE_HEADER_LEN..],
-            )
-            .map_err(|_| anyhow!("voice AEAD seal failed"))?;
-        out.extend_from_slice(tag.as_ref());
+        self.seal_voice_into(sender_id, audio_seq, flags, opus_data, &mut out)?;
         Ok(out)
     }
 
+    /// Seals an Opus frame into a reusable `scratch` buffer.
+    /// Clears `scratch` first and derives a fresh unique `(salt, sender_id, epoch, audio_seq)` nonce.
+    pub fn seal_voice_into(
+        &self,
+        sender_id: u16,
+        audio_seq: u32,
+        flags: u8,
+        opus_data: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        let header = make_voice_header(sender_id, self.epoch, audio_seq, flags);
+        let nonce = make_voice_nonce(&self.session_salt, sender_id, self.epoch, audio_seq);
+        scratch.clear();
+        scratch.reserve(ENCRYPTED_VOICE_HEADER_LEN + opus_data.len() + AEAD_TAG_LEN);
+        scratch.extend_from_slice(&header);
+        scratch.extend_from_slice(opus_data);
+        let tag = match self.voice_key.seal_in_place_separate_tag(
+            nonce,
+            Aad::from(&header),
+            &mut scratch[ENCRYPTED_VOICE_HEADER_LEN..],
+        ) {
+            Ok(t) => t,
+            Err(_) => {
+                scratch.zeroize();
+                scratch.clear();
+                bail!("voice AEAD seal failed");
+            }
+        };
+        scratch.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
     pub fn open_voice(&self, raw: &[u8]) -> Result<(u16, u32, u8, Vec<u8>)> {
+        let mut buf = Vec::with_capacity(raw.len());
+        let (sender_id, audio_seq, flags, plain_len) = self.open_voice_into(raw, &mut buf)?;
+        buf.truncate(plain_len);
+        Ok((sender_id, audio_seq, flags, buf))
+    }
+
+    /// Verifies and decrypts a voice datagram into `scratch[..plain_len]`, returning
+    /// `(sender_id, audio_seq, flags, plain_len)`. Clears/zeroizes `scratch` on any failure.
+    pub fn open_voice_into(
+        &self,
+        raw: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(u16, u32, u8, usize)> {
         if raw.len() < ENCRYPTED_VOICE_HEADER_LEN + AEAD_TAG_LEN {
             bail!("encrypted voice packet too short: {} bytes", raw.len());
         }
@@ -573,13 +598,18 @@ impl RoomSessionCrypto {
         };
 
         let nonce = make_voice_nonce(salt_ref, sender_id, epoch, audio_seq);
-        let mut buf = raw[ENCRYPTED_VOICE_HEADER_LEN..].to_vec();
-        let plain_len = key_ref
-            .open_in_place(nonce, Aad::from(aad_header), &mut buf)
-            .map_err(|_| anyhow!("voice AEAD authentication failed"))?
-            .len();
-        buf.truncate(plain_len);
-        Ok((sender_id, audio_seq, flags, buf))
+        scratch.clear();
+        scratch.extend_from_slice(&raw[ENCRYPTED_VOICE_HEADER_LEN..]);
+        let plain_len = match key_ref.open_in_place(nonce, Aad::from(aad_header), scratch) {
+            Ok(plain) => plain.len(),
+            Err(_) => {
+                scratch.zeroize();
+                scratch.clear();
+                bail!("voice AEAD authentication failed");
+            }
+        };
+        scratch.truncate(plain_len);
+        Ok((sender_id, audio_seq, flags, plain_len))
     }
 
     pub fn seal_chat_tx(&self, sender_id: u16, text: &str) -> Result<SealedPayload> {
@@ -826,22 +856,22 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        let ct1 = host_cipher.seal(b"hello control").unwrap();
-        let ct2 = host_cipher.seal(b"second msg").unwrap();
+        let ct1 = host_cipher.tx.seal(b"hello control").unwrap();
+        let ct2 = host_cipher.tx.seal(b"second msg").unwrap();
 
         // Out-of-order / replay rejected immediately
         let mut ct2_bad_order = ct2.clone();
-        assert!(cli_cipher.open(&mut ct2_bad_order).is_err());
+        assert!(cli_cipher.rx.open(&mut ct2_bad_order).is_err());
 
         // Advance past bad frame check with matching client link test
-        let mut ct_cli = cli_cipher.seal(b"from client").unwrap();
-        let opened = host_cipher.open(&mut ct_cli).unwrap();
+        let mut ct_cli = cli_cipher.tx.seal(b"from client").unwrap();
+        let opened = host_cipher.rx.open(&mut ct_cli).unwrap();
         assert_eq!(opened, b"from client");
 
         // Tamper detection
         let mut tampered = ct1.clone();
         tampered[5] ^= 0xFF;
-        assert!(cli_cipher.open(&mut tampered).is_err());
+        assert!(cli_cipher.rx.open(&mut tampered).is_err());
     }
 
     #[test]
@@ -900,5 +930,26 @@ mod tests {
         // New epoch voice cannot be opened by kicked peer holding old epoch keys
         let new_voice = host_rekeyed.seal_voice(1, 101, 0, b"after-kick").unwrap();
         assert!(peer_room.open_voice(&new_voice).is_err());
+
+        // Scratch buffer reuse safety: shrinking payload + tamper wipe never leaks prior frame bytes
+        let mut seal_buf = Vec::new();
+        let mut open_buf = Vec::new();
+        peer_room
+            .seal_voice_into(2, 500, 0, b"long-sensitive-opus-payload-0123456789", &mut seal_buf)
+            .unwrap();
+        let (_, _, _, n1) = host_room.open_voice_into(&seal_buf, &mut open_buf).unwrap();
+        assert_eq!(&open_buf[..n1], b"long-sensitive-opus-payload-0123456789");
+
+        peer_room
+            .seal_voice_into(2, 501, 1, b"tiny", &mut seal_buf)
+            .unwrap();
+        let (_, _, _, n2) = host_room.open_voice_into(&seal_buf, &mut open_buf).unwrap();
+        assert_eq!(&open_buf[..n2], b"tiny");
+        assert_eq!(open_buf.len(), 4);
+
+        let mut tampered = seal_buf.clone();
+        tampered[ENCRYPTED_VOICE_HEADER_LEN] ^= 0xFF;
+        assert!(host_room.open_voice_into(&tampered, &mut open_buf).is_err());
+        assert!(open_buf.is_empty());
     }
 }

@@ -18,6 +18,7 @@ use crate::net::endpoint::{build_ekip_endpoint, EndpointProfile, EKIP_ALPN};
 use crate::net::events::{
     AppEvent, AttachmentKind, ChatEntry, NetworkMetrics, PathKind, PeerDisplay, SessionState,
 };
+use crate::net::host::HostMigrationSeed;
 use crate::net::ProcessCpuSampler;
 use crate::protocol::auth::{compute_auth_proof, derive_room_psk};
 use crate::protocol::crypto::{
@@ -30,13 +31,21 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    VoiceDatagram, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, VoiceDatagram, MAX_VOICE_DATAGRAM_BYTES,
 };
-use crate::protocol::room_code::parse_room_code;
-use crate::protocol::types::{sanitize_chat_text, sanitize_username, PeerId};
+use crate::protocol::room_code::{format_room_code, parse_room_code};
+use crate::protocol::types::{
+    collect_local_endpoint_hints, peer_info_to_endpoint_addr, sanitize_chat_text, sanitize_username,
+    select_migration_candidates, PeerId, PeerInfo,
+};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
+const KNOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(125);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const HEARTBEAT_STALE_TIMEOUT: Duration = Duration::from_secs(6);
+const MIGRATION_CANDIDATE_TIMEOUT: Duration = Duration::from_millis(5500);
+const RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 8];
 
 #[derive(Debug)]
 pub enum ClientAction {
@@ -52,6 +61,23 @@ pub enum ClientAction {
         bytes: Vec<u8>,
     },
     UpdateLocalMuteState { muted: bool, deafened: bool },
+    RetryConnect,
+}
+
+pub struct ClientMigrationPlan {
+    pub username: String,
+    pub room_name: String,
+    pub custom_relay_url: Option<String>,
+    pub initial_muted: bool,
+    pub initial_deafened: bool,
+    pub local_only: bool,
+    pub migration_seed: HostMigrationSeed,
+    pub existing_endpoint: Option<iroh::Endpoint>,
+}
+
+pub enum ClientSessionOutcome {
+    Stopped,
+    PromoteToHost(ClientMigrationPlan),
 }
 
 pub struct ClientLaunchParams {
@@ -73,11 +99,11 @@ pub async fn run_client_session(
     voice_in_tx: mpsc::Sender<Bytes>,
     emit: impl Fn(AppEvent) + Send + Sync + 'static,
     cancel: CancellationToken,
-) {
+) -> ClientSessionOutcome {
     let emit: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(emit);
     let password_buf: Option<Zeroizing<String>> = params.password.take().map(Zeroizing::new);
 
-    let target_addr = match params.explicit_addr {
+    let initial_addr = match params.explicit_addr {
         Some(addr) => addr,
         None => match parse_room_code(&params.room_code) {
             Ok(parsed) => parsed.to_endpoint_addr(),
@@ -86,7 +112,7 @@ pub async fn run_client_session(
                     message: format!("Invalid EkipID: {e}"),
                 });
                 emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                return;
+                return ClientSessionOutcome::Stopped;
             }
         },
     };
@@ -106,211 +132,487 @@ pub async fn run_client_session(
                 message: format!("Failed to start iroh endpoint: {e:#}"),
             });
             emit(AppEvent::SessionChanged(SessionState::Disconnected));
-            return;
+            return ClientSessionOutcome::Stopped;
         }
     };
 
     let clean_username = sanitize_username(&params.username);
     let my_node_id = ep.id().to_string();
+    let (local_relay_hint, local_direct_addrs) = collect_local_endpoint_hints(&ep);
     let local_muted = Arc::new(AtomicBool::new(params.initial_muted));
     let local_deafened = Arc::new(AtomicBool::new(params.initial_deafened));
 
+    let mut current_host_addr = initial_addr;
+    let mut current_host_id = current_host_addr.id.to_string();
+    let mut current_room_code = params.room_code.clone();
+    let mut has_connected_once = false;
+    let mut last_roster: Vec<PeerInfo>;
+    let mut latest_snapshot: Option<MigrationSnapshot>;
+    let mut pending_migrated_host_name: Option<String> = None;
+    let mut pending_accepted: Option<(Connection, AuthAccepted)> = None;
+
     let mut attempt: u32 = 1;
-    let mut backoff = Duration::from_secs(2);
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
 
-        emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
-            attempt,
-        }));
-        emit(AppEvent::SessionChanged(SessionState::Connecting));
+        let (conn, accepted) = if let Some(pair) = pending_accepted.take() {
+            pair
+        } else {
+            emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
+                attempt,
+            }));
+            if !has_connected_once && attempt == 1 {
+                emit(AppEvent::SessionChanged(SessionState::Connecting));
+            }
 
-        let conn_res = tokio::select! {
-            _ = cancel.cancelled() => break,
-            res = timeout(CONNECT_TIMEOUT, ep.connect(target_addr.clone(), EKIP_ALPN)) => res,
-        };
+            let conn_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = timeout(CONNECT_TIMEOUT, ep.connect(current_host_addr.clone(), EKIP_ALPN)) => res,
+            };
 
-        let conn = match conn_res {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                debug!("Connect attempt {} failed: {:#}", attempt, e);
-                emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
-                    attempt,
-                }));
-                if sleep_or_cancel(backoff, &cancel).await {
+            let conn = match conn_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    debug!("Connect attempt {} failed: {:#}", attempt, e);
+                    if !handle_reconnect_delay(
+                        &mut attempt,
+                        has_connected_once,
+                        "Host unreachable",
+                        &mut action_rx,
+                        &emit,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    debug!("Connect attempt {} timed out", attempt);
+                    if !handle_reconnect_delay(
+                        &mut attempt,
+                        has_connected_once,
+                        "Connection timed out",
+                        &mut action_rx,
+                        &emit,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            if !has_connected_once {
+                emit(AppEvent::SessionChanged(SessionState::Authenticating));
+            }
+
+            let auth_outcome = tokio::select! {
+                _ = cancel.cancelled() => {
+                    conn.close(0u32.into(), b"cancelled");
                     break;
                 }
-                attempt = attempt.saturating_add(1);
-                backoff = Duration::from_secs(5);
-                continue;
-            }
-            Err(_) => {
-                debug!("Connect attempt {} timed out", attempt);
-                emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
-                    attempt,
-                }));
-                if sleep_or_cancel(backoff, &cancel).await {
-                    break;
-                }
-                attempt = attempt.saturating_add(1);
-                backoff = Duration::from_secs(5);
-                continue;
-            }
-        };
-
-        emit(AppEvent::SessionChanged(SessionState::Authenticating));
-
-        let auth_outcome = tokio::select! {
-            _ = cancel.cancelled() => {
-                conn.close(0u32.into(), b"cancelled");
-                break;
-            }
-            res = perform_auth(
-                &conn,
-                *ep.id().as_bytes(),
-                password_buf.as_deref().map(|s| s.as_str()),
-                &clean_username,
-                local_muted.load(Ordering::Relaxed),
-                local_deafened.load(Ordering::Relaxed),
-                &emit,
-            ) => res,
-        };
-
-        match auth_outcome {
-            Ok(AuthOutcome::Accepted {
-                your_peer_id,
-                room_name,
-                roster,
-                send_stream,
-                recv_stream,
-                link_tx,
-                link_rx,
-                room_crypto,
-                room_locked,
-            }) => {
-                attempt = 1;
-                backoff = Duration::from_secs(2);
-                info!("Connected to room '{}' as peer_id={}", room_name, your_peer_id);
-
-                let host_name = roster
-                    .iter()
-                    .find(|p| p.is_host)
-                    .map(|p| p.username.trim().to_string())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| {
-                        let trimmed = room_name.trim();
-                        if trimmed.eq_ignore_ascii_case("Ekip Squad") {
-                            String::new()
-                        } else {
-                            trimmed.to_string()
-                        }
-                    });
-
-                if !params.room_code.trim().is_empty() {
-                    emit(AppEvent::SavedRoomSuccess {
-                        room_name: host_name,
-                        room_code: params.room_code.clone(),
-                    });
-                }
-
-                emit(AppEvent::SafetyCodeUpdated(Some(
-                    room_crypto.safety_code().to_string(),
-                )));
-                emit(AppEvent::RoomLockChanged(room_locked));
-                emit(AppEvent::SessionChanged(SessionState::Connected {
-                    room_name,
-                }));
-
-                let mut peer_names: HashMap<PeerId, String> = HashMap::new();
-                let displays: Vec<PeerDisplay> = roster
-                    .into_iter()
-                    .map(|p| {
-                        peer_names.insert(p.peer_id, p.username.clone());
-                        PeerDisplay {
-                            peer_id: p.peer_id,
-                            endpoint_id: p.endpoint_id,
-                            username: p.username,
-                            muted: p.muted,
-                            deafened: p.deafened,
-                            is_host: p.is_host,
-                            speaking: false,
-                        }
-                    })
-                    .collect();
-
-                emit(AppEvent::RosterReplaced {
-                    local_peer_id: your_peer_id,
-                    peers: displays,
-                });
-
-                let exit = run_connected_loop(
-                    conn,
-                    your_peer_id,
-                    my_node_id.clone(),
-                    clean_username.clone(),
-                    send_stream,
-                    recv_stream,
-                    link_tx,
-                    link_rx,
-                    room_crypto,
-                    peer_names,
-                    &mut action_rx,
-                    &mut voice_out_rx,
-                    &voice_in_tx,
-                    &local_muted,
-                    &local_deafened,
+                res = perform_auth(
+                    &conn,
+                    *ep.id().as_bytes(),
+                    password_buf.as_deref().map(|s| s.as_str()),
+                    &clean_username,
+                    local_muted.load(Ordering::Relaxed),
+                    local_deafened.load(Ordering::Relaxed),
+                    local_relay_hint.clone(),
+                    local_direct_addrs.clone(),
                     &emit,
-                    &cancel,
-                )
-                .await;
+                ) => res,
+            };
 
-                emit(AppEvent::SafetyCodeUpdated(None));
-                emit(AppEvent::RoomLockChanged(false));
-
-                match exit {
-                    ConnectedExit::UserCancelled => break,
-                    ConnectedExit::Kicked(reason) => {
-                        emit(AppEvent::AuthRejected { reason });
-                        emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                        drop(password_buf);
-                        ep.close().await;
-                        return;
+            match auth_outcome {
+                Ok(AuthOutcome::Accepted(acc)) => (conn, acc),
+                Ok(AuthOutcome::Rejected(reason)) => {
+                    conn.close(1u32.into(), b"rejected");
+                    emit(AppEvent::SafetyCodeUpdated(None));
+                    emit(AppEvent::RoomLockChanged(false));
+                    emit(AppEvent::AuthRejected { reason });
+                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                    drop(password_buf);
+                    ep.close().await;
+                    return ClientSessionOutcome::Stopped;
+                }
+                Err(err) => {
+                    debug!("Auth handshake failed on attempt {}: {:#}", attempt, err);
+                    conn.close(0u32.into(), b"auth error");
+                    if !handle_reconnect_delay(
+                        &mut attempt,
+                        has_connected_once,
+                        "Authentication interrupted",
+                        &mut action_rx,
+                        &emit,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
                     }
-                    ConnectedExit::HostLost => {
-                        warn!("Lost connection to host; entering WaitingForHost auto-reconnect");
-                        emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
-                            attempt: 1,
-                        }));
-                        if sleep_or_cancel(Duration::from_secs(2), &cancel).await {
-                            break;
-                        }
-                    }
+                    continue;
                 }
             }
-            Ok(AuthOutcome::Rejected(reason)) => {
-                conn.close(1u32.into(), b"rejected");
-                emit(AppEvent::SafetyCodeUpdated(None));
-                emit(AppEvent::RoomLockChanged(false));
+        };
+
+        has_connected_once = true;
+        attempt = 1;
+        let AuthAccepted {
+            your_peer_id,
+            room_name,
+            roster,
+            send_stream,
+            recv_stream,
+            link_tx,
+            link_rx,
+            room_crypto,
+            room_locked,
+            require_approval,
+            migration_snapshot,
+        } = accepted;
+        info!("Connected to room '{}' as peer_id={}", room_name, your_peer_id);
+
+        last_roster = roster.clone();
+        latest_snapshot = Some(migration_snapshot);
+
+        let host_name = roster
+            .iter()
+            .find(|p| p.is_host)
+            .map(|p| p.username.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                let trimmed = room_name.trim();
+                if trimmed.eq_ignore_ascii_case("Ekip Squad") {
+                    String::new()
+                } else {
+                    trimmed.to_string()
+                }
+            });
+
+        if !current_room_code.trim().is_empty() {
+            emit(AppEvent::SavedRoomSuccess {
+                room_name: host_name,
+                room_code: current_room_code.clone(),
+            });
+        }
+
+        if let Some(new_host) = pending_migrated_host_name.take() {
+            emit(AppEvent::HostMigrated {
+                new_host_name: new_host,
+                new_room_code: current_room_code.clone(),
+                local_promoted: false,
+            });
+        }
+
+        emit(AppEvent::SafetyCodeUpdated(Some(
+            room_crypto.safety_code().to_string(),
+        )));
+        emit(AppEvent::RoomLockChanged(room_locked));
+        emit(AppEvent::RequireApprovalChanged(require_approval));
+        emit(AppEvent::SessionChanged(SessionState::Connected {
+            room_name,
+        }));
+
+        let mut peer_names: HashMap<PeerId, String> = HashMap::new();
+        let displays: Vec<PeerDisplay> = roster
+            .iter()
+            .map(|p| {
+                peer_names.insert(p.peer_id, p.username.clone());
+                PeerDisplay {
+                    peer_id: p.peer_id,
+                    endpoint_id: p.endpoint_id.clone(),
+                    username: p.username.clone(),
+                    muted: p.muted,
+                    deafened: p.deafened,
+                    is_host: p.is_host,
+                    speaking: false,
+                }
+            })
+            .collect();
+
+        emit(AppEvent::RosterReplaced {
+            local_peer_id: your_peer_id,
+            peers: displays,
+        });
+
+        let (exit, mut updated_roster, maybe_snap) = run_connected_loop(
+            conn,
+            your_peer_id,
+            my_node_id.clone(),
+            clean_username.clone(),
+            send_stream,
+            recv_stream,
+            link_tx,
+            link_rx,
+            room_crypto,
+            peer_names,
+            roster,
+            latest_snapshot.take().unwrap(),
+            &mut action_rx,
+            &mut voice_out_rx,
+            &voice_in_tx,
+            &local_muted,
+            &local_deafened,
+            &emit,
+            &cancel,
+        )
+        .await;
+
+        if !updated_roster.is_empty() {
+            last_roster = std::mem::take(&mut updated_roster);
+        }
+        latest_snapshot = Some(maybe_snap);
+
+        emit(AppEvent::SafetyCodeUpdated(None));
+        emit(AppEvent::RoomLockChanged(false));
+
+        match exit {
+            ConnectedExit::UserCancelled => break,
+            ConnectedExit::Kicked(reason) => {
                 emit(AppEvent::AuthRejected { reason });
                 emit(AppEvent::SessionChanged(SessionState::Disconnected));
                 drop(password_buf);
                 ep.close().await;
-                return;
+                return ClientSessionOutcome::Stopped;
             }
-            Err(err) => {
-                debug!("Auth handshake failed on attempt {}: {:#}", attempt, err);
-                conn.close(0u32.into(), b"auth error");
-                emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
-                    attempt,
-                }));
-                if sleep_or_cancel(backoff, &cancel).await {
+            ConnectedExit::HostMigrating | ConnectedExit::HostLost => {
+                let immediate_migration = matches!(exit, ConnectedExit::HostMigrating);
+                if immediate_migration {
+                    info!("Host signalled clean departure; starting immediate Host Migration");
+                } else {
+                    warn!("Lost connection to host; attempting quick reconnect before migration");
+                    emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
+                        attempt: 1,
+                    }));
+                    // Brief reconnect check in case Host had a transient 1-2s network hiccup
+                    let mut reconnected_same = None;
+                    for quick_attempt in 1..=2u32 {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
+                            attempt: quick_attempt,
+                        }));
+                        let try_c = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            r = timeout(Duration::from_millis(1400), ep.connect(current_host_addr.clone(), EKIP_ALPN)) => r,
+                        };
+                        if let Ok(Ok(c)) = try_c {
+                            let auth = tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    c.close(0u32.into(), b"cancelled");
+                                    break;
+                                }
+                                r = perform_auth(
+                                    &c,
+                                    *ep.id().as_bytes(),
+                                    password_buf.as_deref().map(|s| s.as_str()),
+                                    &clean_username,
+                                    local_muted.load(Ordering::Relaxed),
+                                    local_deafened.load(Ordering::Relaxed),
+                                    local_relay_hint.clone(),
+                                    local_direct_addrs.clone(),
+                                    &emit,
+                                ) => r,
+                            };
+                            match auth {
+                                Ok(AuthOutcome::Accepted(acc)) => {
+                                    reconnected_same = Some((c, acc));
+                                    break;
+                                }
+                                Ok(AuthOutcome::Rejected(reason)) => {
+                                    c.close(1u32.into(), b"rejected");
+                                    emit(AppEvent::AuthRejected { reason });
+                                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                                    drop(password_buf);
+                                    ep.close().await;
+                                    return ClientSessionOutcome::Stopped;
+                                }
+                                Err(_) => {
+                                    c.close(0u32.into(), b"auth retry err");
+                                }
+                            }
+                        }
+                        if quick_attempt == 1 && sleep_or_cancel(Duration::from_millis(600), &cancel).await {
+                            break;
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Some(pair) = reconnected_same {
+                        pending_accepted = Some(pair);
+                        continue;
+                    }
+                }
+
+                // Deterministically migrate across remaining members ordered by `join_order`
+                let mut excluded_hosts = vec![current_host_id.clone()];
+                let mut migrated_to_new_host = false;
+
+                loop {
+                    if cancel.is_cancelled() {
+                        ep.close().await;
+                        return ClientSessionOutcome::Stopped;
+                    }
+                    let candidates = select_migration_candidates(&last_roster, &excluded_hosts);
+                    if candidates.is_empty() {
+                        break;
+                    }
+                    let candidate = candidates[0].clone();
+                    if candidate.endpoint_id == my_node_id {
+                        info!(
+                            "Local peer '{}' (join_order={}) elected as new Host!",
+                            clean_username, candidate.join_order
+                        );
+                        emit(AppEvent::SessionChanged(SessionState::Migrating {
+                            target_name: clean_username.clone(),
+                        }));
+                        let Some(snap) = latest_snapshot.take() else {
+                            break;
+                        };
+                        let seed = build_host_migration_seed(&snap, &last_roster, &excluded_hosts);
+                        let room_name_migrated = snap.room_name.clone();
+                        drop(snap);
+                        drop(password_buf);
+                        return ClientSessionOutcome::PromoteToHost(ClientMigrationPlan {
+                            username: clean_username,
+                            room_name: room_name_migrated,
+                            custom_relay_url: params.custom_relay_url,
+                            initial_muted: local_muted.load(Ordering::Relaxed),
+                            initial_deafened: local_deafened.load(Ordering::Relaxed),
+                            local_only: params.local_only,
+                            migration_seed: seed,
+                            existing_endpoint: Some(ep),
+                        });
+                    }
+
+                    info!(
+                        "Migrating to older member '{}' (join_order={})",
+                        candidate.username, candidate.join_order
+                    );
+                    emit(AppEvent::SessionChanged(SessionState::Migrating {
+                        target_name: candidate.username.clone(),
+                    }));
+
+                    let Ok(cand_addr) = peer_info_to_endpoint_addr(&candidate) else {
+                        excluded_hosts.push(candidate.endpoint_id);
+                        continue;
+                    };
+
+                    // Stagger initial candidate dial slightly so promoted Host can bind Endpoint
+                    if excluded_hosts.len() == 1
+                        && sleep_or_cancel(Duration::from_millis(350), &cancel).await
+                    {
+                        ep.close().await;
+                        return ClientSessionOutcome::Stopped;
+                    }
+
+                    let deadline = Instant::now() + MIGRATION_CANDIDATE_TIMEOUT;
+                    while Instant::now() < deadline {
+                        if cancel.is_cancelled() {
+                            ep.close().await;
+                            return ClientSessionOutcome::Stopped;
+                        }
+                        let try_conn = tokio::select! {
+                            _ = cancel.cancelled() => {
+                                ep.close().await;
+                                return ClientSessionOutcome::Stopped;
+                            }
+                            r = timeout(Duration::from_secs(2), ep.connect(cand_addr.clone(), EKIP_ALPN)) => r,
+                        };
+                        if let Ok(Ok(c)) = try_conn {
+                            let auth = tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    c.close(0u32.into(), b"cancelled");
+                                    ep.close().await;
+                                    return ClientSessionOutcome::Stopped;
+                                }
+                                r = perform_auth(
+                                    &c,
+                                    *ep.id().as_bytes(),
+                                    password_buf.as_deref().map(|s| s.as_str()),
+                                    &clean_username,
+                                    local_muted.load(Ordering::Relaxed),
+                                    local_deafened.load(Ordering::Relaxed),
+                                    local_relay_hint.clone(),
+                                    local_direct_addrs.clone(),
+                                    &emit,
+                                ) => r,
+                            };
+                            match auth {
+                                Ok(AuthOutcome::Accepted(acc)) => {
+                                    let new_relay = params
+                                        .custom_relay_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .and_then(|s| s.parse().ok());
+                                    let new_code = format_room_code(cand_addr.id, new_relay.as_ref());
+                                    current_host_addr = cand_addr;
+                                    current_host_id = candidate.endpoint_id.clone();
+                                    current_room_code = new_code;
+                                    pending_migrated_host_name = Some(candidate.username.clone());
+                                    pending_accepted = Some((c, acc));
+                                    migrated_to_new_host = true;
+                                    break;
+                                }
+                                Ok(AuthOutcome::Rejected(reason)) => {
+                                    c.close(1u32.into(), b"rejected");
+                                    emit(AppEvent::AuthRejected { reason });
+                                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                                    drop(password_buf);
+                                    ep.close().await;
+                                    return ClientSessionOutcome::Stopped;
+                                }
+                                Err(e) => {
+                                    debug!("Migration auth attempt to {} failed: {:#}", candidate.username, e);
+                                    c.close(0u32.into(), b"mig auth err");
+                                }
+                            }
+                        }
+                        if sleep_or_cancel(Duration::from_millis(350), &cancel).await {
+                            ep.close().await;
+                            return ClientSessionOutcome::Stopped;
+                        }
+                    }
+
+                    if migrated_to_new_host {
+                        break;
+                    }
+                    warn!(
+                        "Migration candidate '{}' unreachable; failing over to next oldest member",
+                        candidate.username
+                    );
+                    excluded_hosts.push(candidate.endpoint_id);
+                }
+
+                if migrated_to_new_host {
+                    continue;
+                }
+
+                // Fallback to regular exponential-backoff Auto-Reconnect if all migration options exhausted
+                attempt = 1;
+                if !handle_reconnect_delay(
+                    &mut attempt,
+                    has_connected_once,
+                    "Host disconnected",
+                    &mut action_rx,
+                    &emit,
+                    &cancel,
+                )
+                .await
+                {
                     break;
                 }
-                attempt = attempt.saturating_add(1);
-                backoff = Duration::from_secs(5);
             }
         }
     }
@@ -320,29 +622,134 @@ pub async fn run_client_session(
     emit(AppEvent::RoomLockChanged(false));
     ep.close().await;
     emit(AppEvent::SessionChanged(SessionState::Disconnected));
+    ClientSessionOutcome::Stopped
+}
+
+async fn handle_reconnect_delay(
+    attempt: &mut u32,
+    has_connected_once: bool,
+    reason: &str,
+    action_rx: &mut mpsc::Receiver<ClientAction>,
+    emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
+    cancel: &CancellationToken,
+) -> bool {
+    let idx = (*attempt as usize).saturating_sub(1);
+    if has_connected_once && idx >= RECONNECT_BACKOFF_SECS.len() {
+        emit(AppEvent::SessionChanged(SessionState::ReconnectPaused {
+            last_attempt: *attempt,
+            reason: reason.to_string(),
+        }));
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                act = action_rx.recv() => {
+                    match act {
+                        Some(ClientAction::RetryConnect) => {
+                            *attempt = 1;
+                            return true;
+                        }
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    let wait_secs = if has_connected_once {
+        RECONNECT_BACKOFF_SECS[idx]
+    } else if *attempt == 1 {
+        2
+    } else {
+        5
+    };
+    emit(AppEvent::SessionChanged(SessionState::WaitingForHost {
+        attempt: *attempt,
+    }));
+    if sleep_or_cancel(Duration::from_secs(wait_secs), cancel).await {
+        return false;
+    }
+    *attempt = attempt.saturating_add(1);
+    true
+}
+
+fn build_host_migration_seed(
+    snap: &MigrationSnapshot,
+    roster: &[PeerInfo],
+    excluded_hosts: &[String],
+) -> HostMigrationSeed {
+    let max_pid = roster.iter().map(|p| p.peer_id).max().unwrap_or(1).max(1);
+    let max_ord = roster.iter().map(|p| p.join_order).max().unwrap_or(0);
+    let mut admitted: Vec<String> = snap.session_admitted.clone();
+    for p in roster {
+        if !excluded_hosts.contains(&p.endpoint_id) && !admitted.contains(&p.endpoint_id) {
+            admitted.push(p.endpoint_id.clone());
+        }
+    }
+    admitted.retain(|id| {
+        !excluded_hosts.contains(id)
+            && !snap.banned_peers.iter().any(|(banned_id, _)| banned_id == id)
+    });
+
+    HostMigrationSeed {
+        room_salt: snap.room_salt,
+        room_psk: snap.room_psk,
+        password_required: snap.password_required,
+        room_locked: snap.room_locked,
+        require_approval: snap.require_approval,
+        next_peer_id: snap.next_peer_id.max(max_pid.saturating_add(1)),
+        next_join_order: snap.next_join_order.max(max_ord.saturating_add(1)),
+        session_admitted: admitted,
+        trusted_peers: snap
+            .trusted_peers
+            .iter()
+            .filter(|(node_id, _)| {
+                !snap.banned_peers.iter().any(|(banned_id, _)| banned_id == node_id)
+            })
+            .map(|(node_id, display_name)| crate::config::TrustedPeer {
+                node_id: node_id.clone(),
+                display_name: display_name.clone(),
+                added_at: unix_ms(),
+            })
+            .collect(),
+        banned_peers: snap
+            .banned_peers
+            .iter()
+            .map(|(node_id, display_name)| crate::config::BannedPeer {
+                node_id: node_id.clone(),
+                display_name: display_name.clone(),
+            })
+            .collect(),
+    }
+}
+
+struct AuthAccepted {
+    your_peer_id: PeerId,
+    room_name: String,
+    roster: Vec<PeerInfo>,
+    send_stream: SendStream,
+    recv_stream: RecvStream,
+    link_tx: LinkTx,
+    link_rx: LinkRx,
+    room_crypto: RoomSessionCrypto,
+    room_locked: bool,
+    require_approval: bool,
+    migration_snapshot: MigrationSnapshot,
 }
 
 enum AuthOutcome {
-    Accepted {
-        your_peer_id: PeerId,
-        room_name: String,
-        roster: Vec<crate::protocol::types::PeerInfo>,
-        send_stream: SendStream,
-        recv_stream: RecvStream,
-        link_tx: LinkTx,
-        link_rx: LinkRx,
-        room_crypto: RoomSessionCrypto,
-        room_locked: bool,
-    },
+    Accepted(AuthAccepted),
     Rejected(String),
 }
 
 enum ConnectedExit {
     UserCancelled,
     HostLost,
+    HostMigrating,
     Kicked(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn perform_auth(
     conn: &Connection,
     client_endpoint_bytes: [u8; 32],
@@ -350,6 +757,8 @@ async fn perform_auth(
     username: &str,
     muted: bool,
     deafened: bool,
+    relay_url: Option<String>,
+    direct_addrs: Vec<String>,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) -> Result<AuthOutcome> {
     let host_endpoint_bytes = *conn.remote_id().as_bytes();
@@ -413,6 +822,28 @@ async fn perform_auth(
                         username,
                         muted,
                         deafened,
+                        relay_url,
+                        direct_addrs,
+                    },
+                )
+                .await?;
+                Ok(PromptReplyWait::Standard {
+                    send_stream,
+                    recv_stream,
+                    link_tx,
+                    link_rx,
+                })
+            }
+            ControlMessage::DirectPrompt => {
+                write_encrypted_control_message(
+                    &mut send_stream,
+                    &mut link_tx,
+                    &ControlMessage::DirectJoin {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
                     },
                 )
                 .await?;
@@ -458,6 +889,8 @@ async fn perform_auth(
                         username,
                         muted,
                         deafened,
+                        relay_url,
+                        direct_addrs,
                     },
                 )
                 .await?;
@@ -476,6 +909,8 @@ async fn perform_auth(
                         username,
                         muted,
                         deafened,
+                        relay_url,
+                        direct_addrs,
                     },
                 )
                 .await?;
@@ -487,7 +922,7 @@ async fn perform_auth(
                     link_rx,
                 })
             }
-            _ => bail!("expected AuthChallenge, TrustedPrompt, or KnockPrompt"),
+            _ => bail!("expected AuthChallenge, TrustedPrompt, DirectPrompt, or KnockPrompt"),
         }
     })
     .await
@@ -501,14 +936,34 @@ async fn perform_auth(
             link_tx,
             mut link_rx,
         } => {
-            let reply = timeout(
+            let first = timeout(
                 AUTH_TIMEOUT,
                 read_encrypted_control_message(&mut recv_stream, &mut link_rx),
             )
             .await
             .context("auth reply timeout")??
             .context("EOF waiting for JoinAccept/JoinReject")?;
-            (send_stream, recv_stream, link_tx, link_rx, reply)
+
+            let final_reply = if matches!(first, ControlMessage::WaitingForApprovalNotice) {
+                emit(AppEvent::SessionChanged(SessionState::WaitingForApproval));
+                match timeout(
+                    KNOCK_WAIT_TIMEOUT,
+                    read_encrypted_control_message(&mut recv_stream, &mut link_rx),
+                )
+                .await
+                {
+                    Ok(Ok(Some(msg))) => msg,
+                    Ok(Ok(None)) | Ok(Err(_)) => {
+                        bail!("EOF waiting for host approval")
+                    }
+                    Err(_) => ControlMessage::JoinReject {
+                        reason: "Join request declined".to_string(),
+                    },
+                }
+            } else {
+                first
+            };
+            (send_stream, recv_stream, link_tx, link_rx, final_reply)
         }
         PromptReplyWait::WaitingApproval {
             send_stream,
@@ -516,9 +971,18 @@ async fn perform_auth(
             link_tx,
             mut link_rx,
         } => {
-            let reply = read_encrypted_control_message(&mut recv_stream, &mut link_rx)
-                .await?
-                .context("EOF waiting for host approval")?;
+            let reply = match timeout(
+                KNOCK_WAIT_TIMEOUT,
+                read_encrypted_control_message(&mut recv_stream, &mut link_rx),
+            )
+            .await
+            {
+                Ok(Ok(Some(msg))) => msg,
+                Ok(Ok(None)) | Ok(Err(_)) => bail!("EOF waiting for host approval"),
+                Err(_) => ControlMessage::JoinReject {
+                    reason: "Join request declined".to_string(),
+                },
+            };
             (send_stream, recv_stream, link_tx, link_rx, reply)
         }
     };
@@ -532,6 +996,8 @@ async fn perform_auth(
             room_master_key,
             session_salt,
             room_locked,
+            require_approval,
+            migration_snapshot,
         } => {
             let room_crypto = RoomSessionCrypto::from_material(
                 key_epoch,
@@ -540,7 +1006,7 @@ async fn perform_auth(
                 host_endpoint_bytes,
                 None,
             )?;
-            Ok(AuthOutcome::Accepted {
+            Ok(AuthOutcome::Accepted(AuthAccepted {
                 your_peer_id,
                 room_name,
                 roster,
@@ -550,7 +1016,9 @@ async fn perform_auth(
                 link_rx,
                 room_crypto,
                 room_locked,
-            })
+                require_approval,
+                migration_snapshot,
+            }))
         }
         ControlMessage::JoinReject { reason } => Ok(AuthOutcome::Rejected(reason)),
         _ => bail!("unexpected auth reply message"),
@@ -569,6 +1037,8 @@ async fn run_connected_loop(
     mut link_rx: LinkRx,
     room_crypto: RoomSessionCrypto,
     mut peer_names: HashMap<PeerId, String>,
+    mut roster: Vec<PeerInfo>,
+    mut latest_snapshot: MigrationSnapshot,
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
     voice_in_tx: &mpsc::Sender<Bytes>,
@@ -576,7 +1046,7 @@ async fn run_connected_loop(
     local_deafened: &AtomicBool,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
     cancel: &CancellationToken,
-) -> ConnectedExit {
+) -> (ConnectedExit, Vec<PeerInfo>, MigrationSnapshot) {
     let shared_crypto = Arc::new(std::sync::RwLock::new(Arc::new(room_crypto)));
 
     let uni_cancel = cancel.child_token();
@@ -617,6 +1087,8 @@ async fn run_connected_loop(
         &mut link_rx,
         &shared_crypto,
         &mut peer_names,
+        &mut roster,
+        &mut latest_snapshot,
         action_rx,
         voice_out_rx,
         voice_in_tx,
@@ -629,13 +1101,12 @@ async fn run_connected_loop(
 
     uni_cancel.cancel();
     let _ = uni_handle.await;
-    // Drop/zeroize any remaining unique RoomSessionCrypto owned inside shared_crypto
     if let Ok(mut guard) = shared_crypto.write() {
         if let Some(rc) = Arc::get_mut(&mut *guard) {
             rc.zeroize();
         }
     }
-    exit
+    (exit, roster, latest_snapshot)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -650,6 +1121,8 @@ async fn run_connected_loop_inner(
     link_rx: &mut LinkRx,
     shared_crypto: &Arc<std::sync::RwLock<Arc<RoomSessionCrypto>>>,
     peer_names: &mut HashMap<PeerId, String>,
+    roster: &mut Vec<PeerInfo>,
+    latest_snapshot: &mut MigrationSnapshot,
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
     voice_in_tx: &mpsc::Sender<Bytes>,
@@ -659,6 +1132,10 @@ async fn run_connected_loop_inner(
     cancel: &CancellationToken,
 ) -> ConnectedExit {
     let mut metrics_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut hb_tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ping_seq: u64 = 1;
+    let mut last_host_rx = Instant::now();
     let mut prev_tx: u64 = 0;
     let mut prev_rx: u64 = 0;
     let mut prev_sent_pkts: u64 = 0;
@@ -666,6 +1143,9 @@ async fn run_connected_loop_inner(
     let mut prev_time = Instant::now();
     let mut voice_pkt_count: u32 = 0;
     let mut cpu_sampler = ProcessCpuSampler::new();
+    let mut seal_scratch = Vec::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
+    let mut open_scratch = Vec::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
+    let mut dgram_scratch = bytes::BytesMut::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
 
     loop {
         tokio::select! {
@@ -842,24 +1322,42 @@ async fn run_connected_loop_inner(
                             return ConnectedExit::HostLost;
                         }
                     }
+                    Some(ClientAction::RetryConnect) => {}
                     None => {
                         conn.close(0u32.into(), b"channel closed");
                         return ConnectedExit::UserCancelled;
                     }
                 }
             }
+            _ = hb_tick.tick() => {
+                if last_host_rx.elapsed() >= HEARTBEAT_STALE_TIMEOUT {
+                    warn!("Host heartbeat timed out after {:?}", last_host_rx.elapsed());
+                    return ConnectedExit::HostLost;
+                }
+                let ping = ControlMessage::Ping { seq: ping_seq };
+                ping_seq = ping_seq.wrapping_add(1);
+                if write_encrypted_control_message(send_stream, link_tx, &ping).await.is_err() {
+                    return ConnectedExit::HostLost;
+                }
+            }
             maybe_voice_out = voice_out_rx.recv() => {
                 if let Some(dgram) = maybe_voice_out {
                     if let Ok(dg) = VoiceDatagram::decode(&dgram) {
-                        let sealed_opt = shared_crypto
+                        let seal_res = shared_crypto
                             .read()
-                            .ok()
-                            .and_then(|c| c.seal_voice(my_peer_id, dg.audio_seq, dg.flags, &dg.opus_data).ok());
-                        if let Some(sealed) = sealed_opt {
-                            if sealed.len() <= MAX_VOICE_DATAGRAM_BYTES {
-                                let _ = conn.send_datagram(Bytes::from(sealed));
-                                voice_pkt_count = voice_pkt_count.saturating_add(1);
-                            }
+                            .map_err(|_| anyhow::anyhow!("crypto lock poisoned"))
+                            .and_then(|c| {
+                                c.seal_voice_into(
+                                    my_peer_id,
+                                    dg.audio_seq,
+                                    dg.flags,
+                                    &dg.opus_data,
+                                    &mut seal_scratch,
+                                )
+                            });
+                        if seal_res.is_ok() && seal_scratch.len() <= MAX_VOICE_DATAGRAM_BYTES {
+                            let _ = conn.send_datagram(Bytes::copy_from_slice(&seal_scratch));
+                            voice_pkt_count = voice_pkt_count.saturating_add(1);
                         }
                     }
                 }
@@ -867,25 +1365,27 @@ async fn run_connected_loop_inner(
             dgram_res = conn.read_datagram() => {
                 match dgram_res {
                     Ok(raw) => {
+                        last_host_rx = Instant::now();
                         if raw.len() <= MAX_VOICE_DATAGRAM_BYTES && !local_deafened.load(Ordering::Relaxed) {
                             let opened = shared_crypto
                                 .read()
                                 .ok()
-                                .and_then(|c| c.open_voice(&raw).ok());
-                            if let Some((sender_id, audio_seq, flags, opus_data)) = opened {
+                                .and_then(|c| c.open_voice_into(&raw, &mut open_scratch).ok());
+                            if let Some((sender_id, audio_seq, flags, plain_len)) = opened {
                                 if sender_id != my_peer_id {
-                                    if let Ok(plain_dg) = (VoiceDatagram {
+                                    if let Ok(plain_dg) = VoiceDatagram::encode_parts_into(
                                         sender_id,
                                         audio_seq,
                                         flags,
-                                        opus_data: Bytes::from(opus_data),
-                                    })
-                                    .encode()
-                                    {
+                                        &open_scratch[..plain_len],
+                                        &mut dgram_scratch,
+                                    ) {
                                         voice_pkt_count = voice_pkt_count.saturating_add(1);
                                         let _ = voice_in_tx.try_send(plain_dg);
                                     }
                                 }
+                                open_scratch.zeroize();
+                                open_scratch.clear();
                             }
                         }
                     }
@@ -894,9 +1394,14 @@ async fn run_connected_loop_inner(
             }
             ctrl_res = read_encrypted_control_message(recv_stream, link_rx) => {
                 match ctrl_res {
-                    Ok(Some(msg)) => match msg {
+                    Ok(Some(msg)) => {
+                        last_host_rx = Instant::now();
+                        match msg {
                         ControlMessage::PeerJoined(info) => {
                             peer_names.insert(info.peer_id, info.username.clone());
+                            roster.retain(|p| p.peer_id != info.peer_id && p.endpoint_id != info.endpoint_id);
+                            roster.push(info.clone());
+                            roster.sort_by_key(|p| p.join_order);
                             emit(AppEvent::ChatReceived(ChatEntry::System {
                                 text: format!("{} joined the room", info.username),
                                 sent_at_unix_ms: unix_ms(),
@@ -912,6 +1417,7 @@ async fn run_connected_loop_inner(
                             }));
                         }
                         ControlMessage::PeerLeft { peer_id, reason } => {
+                            roster.retain(|p| p.peer_id != peer_id);
                             let name = peer_names
                                 .remove(&peer_id)
                                 .unwrap_or_else(|| format!("Peer {peer_id}"));
@@ -926,6 +1432,10 @@ async fn run_connected_loop_inner(
                             });
                         }
                         ControlMessage::StateUpdate { peer_id, muted, deafened } => {
+                            if let Some(p) = roster.iter_mut().find(|p| p.peer_id == peer_id) {
+                                p.muted = muted;
+                                p.deafened = deafened;
+                            }
                             emit(AppEvent::PeerStateUpdated { peer_id, muted, deafened });
                         }
                         ControlMessage::ChatBroadcast {
@@ -985,6 +1495,25 @@ async fn run_connected_loop_inner(
                         ControlMessage::RoomLockUpdated { locked } => {
                             emit(AppEvent::RoomLockChanged(locked));
                         }
+                        ControlMessage::RequireApprovalUpdated { enabled } => {
+                            emit(AppEvent::RequireApprovalChanged(enabled));
+                        }
+                        ControlMessage::MigrationStateUpdated(snap) => {
+                            *latest_snapshot = snap;
+                        }
+                        ControlMessage::Ping { seq } => {
+                            if write_encrypted_control_message(
+                                send_stream,
+                                link_tx,
+                                &ControlMessage::Pong { seq },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return ConnectedExit::HostLost;
+                            }
+                        }
+                        ControlMessage::Pong { .. } => {}
                         ControlMessage::DeleteMessage { msg_id } => {
                             emit(AppEvent::MessageDeleted { msg_id });
                         }
@@ -992,11 +1521,16 @@ async fn run_connected_loop_inner(
                             conn.close(3u32.into(), b"kicked");
                             return ConnectedExit::Kicked(reason);
                         }
+                        ControlMessage::HostMigrating => {
+                            conn.close(0u32.into(), b"host migrating");
+                            return ConnectedExit::HostMigrating;
+                        }
                         ControlMessage::Disconnect => {
                             return ConnectedExit::HostLost;
                         }
                         _ => {}
-                    },
+                        }
+                    }
                     Ok(None) | Err(_) => return ConnectedExit::HostLost,
                 }
             }

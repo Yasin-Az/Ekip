@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
@@ -13,7 +13,7 @@ use crate::audio::capture::{list_input_devices, open_capture_stream, CaptureResa
 use crate::audio::codec::{OpusDecoder, OpusEncoder, FRAME_SAMPLES};
 use crate::audio::cues::CuePlayer;
 use crate::audio::jitter::PeerJitterBuffer;
-use crate::audio::pipeline::{CaptureOutput, CapturePipeline, CaptureTxPacket};
+use crate::audio::pipeline::{CapturePipeline, CaptureTxPacket};
 use crate::audio::playback::{list_output_devices, open_playback_stream, PlaybackResampler};
 use crate::config::{AudioConfig, PeerAudioPref, VoiceMode};
 use crate::net::events::{AppEvent, AudioDeviceStatus, CueKind};
@@ -22,10 +22,12 @@ use crate::protocol::messages::{VoiceDatagram, FLAG_END_OF_TALKSPURT};
 
 struct SharedAudioState {
     config: RwLock<AudioConfig>,
+    config_gen: AtomicU64,
     muted: AtomicBool,
     deafened: AtomicBool,
     ptt_active: AtomicBool,
     mic_test_enabled: AtomicBool,
+    mic_meter_active: AtomicBool,
     shutdown: Arc<AtomicBool>,
     config_dirty_capture: AtomicBool,
     config_dirty_playback: AtomicBool,
@@ -54,10 +56,12 @@ impl AudioSupervisor {
     ) -> Arc<Self> {
         let shared = Arc::new(SharedAudioState {
             config: RwLock::new(initial_config),
+            config_gen: AtomicU64::new(1),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             ptt_active: AtomicBool::new(false),
             mic_test_enabled: AtomicBool::new(false),
+            mic_meter_active: AtomicBool::new(false),
             shutdown,
             config_dirty_capture: AtomicBool::new(false),
             config_dirty_playback: AtomicBool::new(false),
@@ -117,6 +121,7 @@ impl AudioBackendSink for AudioSupervisor {
     fn on_audio_config(&self, cfg: AudioConfig) {
         let prev = self.shared.config.read().unwrap().clone();
         *self.shared.config.write().unwrap() = cfg.clone();
+        self.shared.config_gen.fetch_add(1, Ordering::Release);
         if prev.input_device != cfg.input_device {
             self.shared.config_dirty_capture.store(true, Ordering::Release);
         }
@@ -166,6 +171,10 @@ impl AudioBackendSink for AudioSupervisor {
         self.shared.mic_test_enabled.store(enabled, Ordering::Release);
     }
 
+    fn on_mic_meter_active(&self, active: bool) {
+        self.shared.mic_meter_active.store(active, Ordering::Release);
+    }
+
     fn on_play_cue(&self, cue: CueKind) {
         if let Ok(mut q) = self.shared.cue_queue.lock() {
             q.push(cue);
@@ -204,9 +213,10 @@ fn run_capture_loop(
     app_tx: std_mpsc::Sender<AppEvent>,
     egui_ctx: egui::Context,
 ) {
-    let initial_cfg = shared.config.read().unwrap().clone();
-    let mut pipeline = CapturePipeline::new(initial_cfg.noise_suppression);
-    let mut current_bitrate = initial_cfg.bitrate;
+    let mut cached_cfg = shared.config.read().unwrap().clone();
+    let mut last_cfg_gen = shared.config_gen.load(Ordering::Acquire);
+    let mut pipeline = CapturePipeline::new(cached_cfg.noise_suppression);
+    let mut current_bitrate = cached_cfg.bitrate;
     let mut encoder = match OpusEncoder::new(current_bitrate) {
         Ok(e) => e,
         Err(err) => {
@@ -228,6 +238,8 @@ fn run_capture_loop(
     let mut backoff = Duration::from_millis(500);
     let mut pcm_960 = [0.0_f32; FRAME_SAMPLES];
     let mut opus_out = [0u8; 1024];
+    let mut capture_packets: Vec<CaptureTxPacket> = Vec::with_capacity(12);
+    let mut voice_scratch = BytesMut::with_capacity(1024);
     let mut fallback_to_default = false;
 
     loop {
@@ -303,24 +315,28 @@ fn run_capture_loop(
                 break;
             }
 
-            let cfg = shared.config.read().unwrap().clone();
-            pipeline.set_noise_suppression(cfg.noise_suppression);
-            if cfg.bitrate != current_bitrate {
-                current_bitrate = cfg.bitrate;
-                let _ = encoder.apply_preset(current_bitrate);
+            let gen_now = shared.config_gen.load(Ordering::Acquire);
+            if gen_now != last_cfg_gen {
+                cached_cfg = shared.config.read().unwrap().clone();
+                last_cfg_gen = gen_now;
+                pipeline.set_noise_suppression(cached_cfg.noise_suppression);
+                if cached_cfg.bitrate != current_bitrate {
+                    current_bitrate = cached_cfg.bitrate;
+                    let _ = encoder.apply_preset(current_bitrate);
+                }
             }
 
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
             if mic_test && !was_mic_test && last_speaking {
                 // Cleanly end remote talkspurt before entering local mic loopback test.
-                let dgram = VoiceDatagram {
-                    sender_id: 0,
-                    audio_seq,
-                    flags: FLAG_END_OF_TALKSPURT,
-                    opus_data: Bytes::new(),
-                };
                 audio_seq = audio_seq.wrapping_add(1);
-                if let Ok(encoded) = dgram.encode() {
+                if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                    0,
+                    audio_seq.wrapping_sub(1),
+                    FLAG_END_OF_TALKSPURT,
+                    &[],
+                    &mut voice_scratch,
+                ) {
                     let _ = voice_out_tx.try_send(encoded);
                 }
             }
@@ -333,13 +349,16 @@ fn run_capture_loop(
                 let deafened = shared.deafened.load(Ordering::Acquire);
                 let ptt = shared.ptt_active.load(Ordering::Acquire);
 
-                let CaptureOutput {
-                    packets,
-                    speaking,
-                    mic_level_db: mic_db,
-                } = pipeline.process_20ms(&pcm_960, muted, deafened, &cfg, ptt);
+                let (speaking, mic_db) = pipeline.process_20ms_into(
+                    &pcm_960,
+                    muted,
+                    deafened,
+                    &cached_cfg,
+                    ptt,
+                    &mut capture_packets,
+                );
 
-                for pkt in packets {
+                for pkt in capture_packets.drain(..) {
                     match pkt {
                         CaptureTxPacket::Audio(frame) => {
                             if let Ok(len) = encoder.encode_frame(&frame, &mut opus_out) {
@@ -358,14 +377,15 @@ fn run_capture_loop(
                                         }
                                     }
                                 } else {
-                                    let dgram = VoiceDatagram {
-                                        sender_id: 0,
-                                        audio_seq,
-                                        flags: 0,
-                                        opus_data: Bytes::copy_from_slice(&opus_out[..len]),
-                                    };
+                                    let seq = audio_seq;
                                     audio_seq = audio_seq.wrapping_add(1);
-                                    if let Ok(encoded) = dgram.encode() {
+                                    if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                        0,
+                                        seq,
+                                        0,
+                                        &opus_out[..len],
+                                        &mut voice_scratch,
+                                    ) {
                                         let _ = voice_out_tx.try_send(encoded);
                                     }
                                 }
@@ -373,14 +393,15 @@ fn run_capture_loop(
                         }
                         CaptureTxPacket::EndOfTalkspurt => {
                             if !mic_test {
-                                let dgram = VoiceDatagram {
-                                    sender_id: 0,
-                                    audio_seq,
-                                    flags: FLAG_END_OF_TALKSPURT,
-                                    opus_data: Bytes::new(),
-                                };
+                                let seq = audio_seq;
                                 audio_seq = audio_seq.wrapping_add(1);
-                                if let Ok(encoded) = dgram.encode() {
+                                if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                    0,
+                                    seq,
+                                    FLAG_END_OF_TALKSPURT,
+                                    &[],
+                                    &mut voice_scratch,
+                                ) {
                                     let _ = voice_out_tx.try_send(encoded);
                                 }
                             }
@@ -388,12 +409,15 @@ fn run_capture_loop(
                     }
                 }
 
-                if speaking != last_speaking || last_meter_emit.elapsed() >= Duration::from_millis(55)
+                let meter_active = shared.mic_meter_active.load(Ordering::Relaxed);
+                let effective_speaking = speaking && !mic_test;
+                if effective_speaking != last_speaking
+                    || ((speaking || meter_active) && last_meter_emit.elapsed() >= Duration::from_millis(55))
                 {
-                    last_speaking = speaking;
+                    last_speaking = effective_speaking;
                     last_meter_emit = Instant::now();
                     let _ = app_tx.send(AppEvent::LocalSpeaking {
-                        speaking: speaking && !mic_test,
+                        speaking: effective_speaking,
                         mic_level_db: mic_db,
                     });
                     egui_ctx.request_repaint();
@@ -518,8 +542,6 @@ fn run_playback_loop(
 
             mix_buf.fill(0.0);
             let deafened = shared.deafened.load(Ordering::Acquire);
-            let id_map = shared.peer_id_to_endpoint.read().unwrap();
-            let prefs_map = shared.peer_prefs.read().unwrap();
 
             for (&pid, (jb, was_speaking)) in peers.iter_mut() {
                 let active = jb.pop_20ms(&mut peer_buf);
@@ -533,17 +555,19 @@ fn run_playback_loop(
                 }
 
                 if active && !deafened {
-                    let gain = id_map
-                        .get(&pid)
-                        .and_then(|ep| prefs_map.get(ep))
-                        .map(|pref| {
-                            if pref.local_muted {
-                                0.0_f32
-                            } else {
-                                (pref.volume_pct as f32) / 100.0
-                            }
+                    let gain = {
+                        let id_map = shared.peer_id_to_endpoint.read().unwrap();
+                        id_map.get(&pid).and_then(|ep| {
+                            shared.peer_prefs.read().unwrap().get(ep).map(|pref| {
+                                if pref.local_muted {
+                                    0.0_f32
+                                } else {
+                                    (pref.volume_pct as f32) / 100.0
+                                }
+                            })
                         })
-                        .unwrap_or(1.0_f32);
+                    }
+                    .unwrap_or(1.0_f32);
 
                     if gain > 0.0001 {
                         for (m, &s) in mix_buf.iter_mut().zip(peer_buf.iter()) {
@@ -552,8 +576,6 @@ fn run_playback_loop(
                     }
                 }
             }
-            drop(prefs_map);
-            drop(id_map);
 
             // Drain loopback mic test samples every tick so buffer never backs up
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
