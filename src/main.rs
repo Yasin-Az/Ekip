@@ -57,6 +57,8 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([420.0, 480.0])
             .with_resizable(false)
             .with_icon(generate_window_icon()),
+        centered: true,
+        persist_window: false,
         ..Default::default()
     };
 

@@ -6,11 +6,9 @@ use crate::config::BitratePreset;
 use crate::net::events::{NetworkMetrics, PathKind, SessionState};
 use crate::ui::icons::{
     draw_copy_icon, draw_disconnect_icon, draw_win_close_icon, draw_win_maximize_icon,
-    draw_win_minimize_icon, render_brand_logo, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_TEAL_BG,
-    ACCENT_TEAL_TEXT, AMBER_WARN, BG_CARD_HOVER, BG_ELEVATED, BG_SIDEBAR, BORDER_SUBTLE,
-    HOST_BADGE_BG, HOST_BADGE_BORDER, HOST_BADGE_TEXT, LIVE_PILL_BG, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    draw_win_minimize_icon, render_brand_logo,
 };
+use crate::ui::theme::active_theme;
 
 pub enum HeaderAction {
     None,
@@ -31,16 +29,17 @@ pub fn render_top_header(
     bitrate: BitratePreset,
     copied_until: &mut Option<Instant>,
 ) -> HeaderAction {
+    let t = active_theme();
     let mut action = HeaderAction::None;
 
     let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, Rounding::ZERO, BG_SIDEBAR);
+    ui.painter().rect_filled(rect, Rounding::ZERO, t.bg_sidebar);
     ui.painter().line_segment(
         [
             Pos2::new(rect.left(), rect.bottom()),
             Pos2::new(rect.right(), rect.bottom()),
         ],
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, t.border_subtle),
     );
 
     ui.horizontal_centered(|ui| {
@@ -54,36 +53,36 @@ pub fn render_top_header(
             RichText::new("Ekip")
                 .size(16.5)
                 .strong()
-                .color(TEXT_PRIMARY),
+                .color(t.text_primary),
         );
         ui.add_space(4.0);
 
         let (pill_text, pill_fg, pill_bg, pill_border) = match session {
             SessionState::Hosting { .. } | SessionState::Connected { .. } => (
                 "VOICE LIVE",
-                ACCENT_EMERALD,
-                LIVE_PILL_BG,
-                Color32::from_rgba_unmultiplied(16, 185, 129, 70),
+                t.accent_voice,
+                t.live_pill_bg,
+                t.live_pill_border,
             ),
             SessionState::WaitingForApproval => (
                 "WAITING FOR APPROVAL...",
-                AMBER_WARN,
-                Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-                Color32::from_rgba_unmultiplied(245, 158, 11, 75),
+                t.warn_text,
+                t.warn_bg,
+                t.warn_border,
             ),
             SessionState::WaitingForHost { .. } => (
                 "WAITING FOR HOST...",
-                AMBER_WARN,
-                Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-                Color32::from_rgba_unmultiplied(245, 158, 11, 75),
+                t.warn_text,
+                t.warn_bg,
+                t.warn_border,
             ),
             SessionState::Connecting
             | SessionState::Authenticating
             | SessionState::Disconnected => (
                 "CONNECTING...",
-                ACCENT_TEAL_TEXT,
-                ACCENT_TEAL_BG,
-                Color32::from_rgba_unmultiplied(20, 184, 166, 75),
+                t.accent_text,
+                t.accent_bg,
+                t.border_subtle,
             ),
         };
 
@@ -96,28 +95,28 @@ pub fn render_top_header(
             .unwrap_or_else(|| "--ms".to_string());
         let (dot_col, mode_lbl, tel_bg, tel_fg) = match metrics.path_kind {
             Some(PathKind::Direct) => (
-                ACCENT_EMERALD,
+                t.accent_voice,
                 format!("{rtt_part} · Direct"),
-                Color32::from_rgba_unmultiplied(16, 185, 129, 22),
-                ACCENT_EMERALD,
+                t.live_pill_bg,
+                t.accent_voice,
             ),
             Some(PathKind::Relay) => (
-                AMBER_WARN,
+                t.warn_text,
                 format!("{rtt_part} · Relay"),
-                Color32::from_rgba_unmultiplied(245, 158, 11, 24),
-                AMBER_WARN,
+                t.warn_bg,
+                t.warn_text,
             ),
             Some(PathKind::Connecting) => (
-                ACCENT_CYAN,
+                t.accent,
                 format!("{rtt_part} · Linking"),
-                BG_ELEVATED,
-                TEXT_SECONDARY,
+                t.bg_surface,
+                t.text_secondary,
             ),
             None => (
-                TEXT_SECONDARY,
+                t.text_secondary,
                 format!("{rtt_part} · P2P"),
-                BG_ELEVATED,
-                TEXT_SECONDARY,
+                t.bg_surface,
+                t.text_secondary,
             ),
         };
 
@@ -127,7 +126,7 @@ pub fn render_top_header(
             &mode_lbl,
             tel_fg,
             tel_bg,
-            BORDER_SUBTLE,
+            t.border_subtle,
             Some(dot_col),
         );
 
@@ -145,17 +144,17 @@ pub fn render_top_header(
                     metrics.tx_kbps, metrics.rx_kbps
                 ))
                 .size(12.0)
-                .color(TEXT_PRIMARY),
+                .color(t.text_primary),
             );
             ui.label(
                 RichText::new(format!("Transport: iroh QUIC ({path_lbl})"))
                     .size(11.5)
-                    .color(TEXT_SECONDARY),
+                    .color(t.text_secondary),
             );
             ui.label(
                 RichText::new(format!("Audio: 48kHz Opus ({kbps_label})"))
                     .size(11.5)
-                    .color(TEXT_SECONDARY),
+                    .color(t.text_secondary),
             );
             ui.label(
                 RichText::new(format!(
@@ -163,7 +162,7 @@ pub fn render_top_header(
                     metrics.voice_pkt_per_sec, metrics.est_loss_pct, metrics.process_cpu_pct
                 ))
                 .size(11.0)
-                .color(TEXT_SECONDARY),
+                .color(t.text_secondary),
             );
         });
 
@@ -172,9 +171,9 @@ pub fn render_top_header(
             render_compact_pill(
                 ui,
                 "HOST",
-                HOST_BADGE_TEXT,
-                HOST_BADGE_BG,
-                HOST_BADGE_BORDER,
+                t.host_badge_text,
+                t.host_badge_bg,
+                t.host_badge_border,
                 None,
             );
         }
@@ -193,16 +192,16 @@ pub fn render_top_header(
                 ui.painter().rect_filled(
                     close_rect,
                     Rounding::same(6.0),
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 56),
+                    t.danger_pill_hover,
                 );
             }
             draw_win_close_icon(
                 ui.painter(),
                 close_rect.shrink(7.0),
                 if close_resp.hovered() {
-                    Color32::from_rgb(0xFE, 0xCA, 0xCA)
+                    t.danger_pill_text
                 } else {
-                    TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
             if close_resp
@@ -218,16 +217,16 @@ pub fn render_top_header(
                 ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
             if max_resp.hovered() {
                 ui.painter()
-                    .rect_filled(max_rect, Rounding::same(6.0), BG_CARD_HOVER);
+                    .rect_filled(max_rect, Rounding::same(6.0), t.bg_surface_hover);
             }
             draw_win_maximize_icon(
                 ui.painter(),
                 max_rect.shrink(7.0),
                 is_maximized,
                 if max_resp.hovered() {
-                    TEXT_PRIMARY
+                    t.text_primary
                 } else {
-                    TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
             if max_resp
@@ -243,15 +242,15 @@ pub fn render_top_header(
                 ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
             if min_resp.hovered() {
                 ui.painter()
-                    .rect_filled(min_rect, Rounding::same(6.0), BG_CARD_HOVER);
+                    .rect_filled(min_rect, Rounding::same(6.0), t.bg_surface_hover);
             }
             draw_win_minimize_icon(
                 ui.painter(),
                 min_rect.shrink(7.0),
                 if min_resp.hovered() {
-                    TEXT_PRIMARY
+                    t.text_primary
                 } else {
-                    TEXT_SECONDARY
+                    t.text_secondary
                 },
             );
             if min_resp
@@ -266,22 +265,18 @@ pub fn render_top_header(
             ui.add_space(4.0);
             let (div_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
             ui.painter()
-                .rect_filled(div_rect, Rounding::ZERO, BORDER_SUBTLE);
+                .rect_filled(div_rect, Rounding::ZERO, t.border_subtle);
             ui.add_space(6.0);
 
-            // Subtle translucent red Leave Room button (no harsh red outline)
+            // Subtle translucent red Leave Room button (theme-audited for light & dark)
             let (leave_rect, leave_resp) =
                 ui.allocate_exact_size(Vec2::new(112.0, 32.0), Sense::click());
             let leave_fill = if leave_resp.hovered() {
-                Color32::from_rgba_unmultiplied(239, 68, 68, 62)
+                t.danger_pill_hover
             } else {
-                Color32::from_rgba_unmultiplied(239, 68, 68, 30)
+                t.danger_pill_bg
             };
-            let leave_fg = if leave_resp.hovered() {
-                Color32::from_rgb(0xFE, 0xCA, 0xCA)
-            } else {
-                Color32::from_rgb(0xFC, 0xA5, 0xA5)
-            };
+            let leave_fg = t.danger_pill_text;
             ui.painter()
                 .rect_filled(leave_rect, Rounding::same(8.0), leave_fill);
             let icon_r = Rect::from_min_size(
@@ -334,16 +329,16 @@ pub fn render_top_header(
                 },
             );
             let id_fill = if copied {
-                LIVE_PILL_BG
+                t.live_pill_bg
             } else if can_copy && id_resp.hovered() {
-                BG_CARD_HOVER
+                t.bg_surface_hover
             } else {
-                BG_ELEVATED
+                t.bg_surface
             };
             let id_border = if copied {
-                Color32::from_rgba_unmultiplied(16, 185, 129, 95)
+                t.live_pill_border
             } else {
-                BORDER_SUBTLE
+                t.border_subtle
             };
             ui.painter().rect(
                 id_rect,
@@ -358,32 +353,32 @@ pub fn render_top_header(
                     egui::Align2::CENTER_CENTER,
                     "Copied ✓",
                     egui::FontId::proportional(12.5),
-                    ACCENT_EMERALD,
+                    t.accent_voice,
                 );
             } else {
                 let mut x = id_rect.left() + 12.0;
                 let lbl_galley = ui.painter().layout_no_wrap(
                     "EkipID:".to_string(),
                     egui::FontId::proportional(11.5),
-                    TEXT_SECONDARY,
+                    t.text_secondary,
                 );
                 let lbl_w = lbl_galley.size().x;
                 ui.painter().galley(
                     Pos2::new(x, id_rect.center().y - lbl_galley.size().y * 0.5),
                     lbl_galley,
-                    TEXT_SECONDARY,
+                    t.text_secondary,
                 );
                 x += lbl_w + 6.0;
 
                 let code_galley = ui.painter().layout_no_wrap(
                     short_code,
                     egui::FontId::monospace(12.0),
-                    TEXT_PRIMARY,
+                    t.text_primary,
                 );
                 ui.painter().galley(
                     Pos2::new(x, id_rect.center().y - code_galley.size().y * 0.5),
                     code_galley,
-                    TEXT_PRIMARY,
+                    t.text_primary,
                 );
 
                 let copy_rect = Rect::from_center_size(
@@ -391,9 +386,9 @@ pub fn render_top_header(
                     Vec2::splat(14.0),
                 );
                 let copy_col = if can_copy && id_resp.hovered() {
-                    ACCENT_TEAL_TEXT
+                    t.accent_text
                 } else {
-                    TEXT_SECONDARY
+                    t.text_secondary
                 };
                 draw_copy_icon(ui.painter(), copy_rect, copy_col);
             }

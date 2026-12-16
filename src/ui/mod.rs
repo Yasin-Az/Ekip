@@ -5,13 +5,14 @@ pub mod header;
 pub mod icons;
 pub mod settings;
 pub mod sidebar;
+pub mod theme;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use egui::{Color32, Rounding, Stroke, Visuals};
+use egui::{Color32, Rounding, Stroke};
 use tokio::sync::mpsc;
 use tracing::warn;
 
@@ -28,12 +29,9 @@ use crate::tray::TrayController;
 use crate::ui::chat::{render_chat_area, ChatAction, ChatUiState};
 use crate::ui::connect::{render_connect_screen, ConnectAction, ConnectFormState, ConnectTab};
 use crate::ui::header::{render_top_header, HeaderAction};
-use crate::ui::icons::{
-    ACCENT_CYAN, ACCENT_EMERALD, ACCENT_TEAL_BG, ACCENT_TEAL_TEXT, BG_CARD_HOVER, BG_ELEVATED,
-    BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
 use crate::ui::settings::{render_settings_modal, SettingsAction, SettingsModalState};
 use crate::ui::sidebar::{render_sidebar, SidebarAction, SidebarState};
+use crate::ui::theme::{active_theme, apply_theme, set_active_theme};
 
 /// Explicit Mute / Deafen state machine (SPEC.md Section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,37 +123,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
 }
 
 pub fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::dark();
-    visuals.dark_mode = true;
-    visuals.panel_fill = BG_MAIN;
-    visuals.window_fill = BG_ELEVATED;
-    visuals.extreme_bg_color = Color32::from_rgb(0x11, 0x15, 0x1D);
-    visuals.faint_bg_color = BG_SIDEBAR;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgba_premultiplied(20, 100, 90, 95);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-
-    visuals.widgets.noninteractive.bg_fill = BG_SIDEBAR;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
-
-    visuals.widgets.inactive.bg_fill = BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.rounding = Rounding::same(6.0);
-
-    visuals.widgets.hovered.bg_fill = BG_CARD_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x36, 0x40, 0x52));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.rounding = Rounding::same(6.0);
-
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x22, 0x29, 0x38);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.active.rounding = Rounding::same(6.0);
-
-    ctx.set_visuals(visuals);
+    apply_theme(ctx, active_theme());
 }
 
 /// Optional callback hook invoked by UI when hotkeys or remembered password preferences change.
@@ -208,6 +176,7 @@ pub struct EkipApp {
     audio_state: LocalAudioState,
     in_room_view: bool,
     last_window_room_mode: bool,
+    pending_initial_center: bool,
     is_local_host: bool,
     active_room_code: String,
     session: SessionState,
@@ -257,6 +226,7 @@ impl EkipApp {
         shutdown_threads: Arc<AtomicBool>,
     ) -> Self {
         configure_fonts(&cc.egui_ctx);
+        set_active_theme(config.theme);
         apply_dark_theme(&cc.egui_ctx);
 
         let force_quit = Arc::new(AtomicBool::new(false));
@@ -312,6 +282,7 @@ impl EkipApp {
             audio_state: LocalAudioState::default(),
             in_room_view: false,
             last_window_room_mode: false,
+            pending_initial_center: true,
             is_local_host: false,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
@@ -373,18 +344,29 @@ impl EkipApp {
     }
 
     fn sync_window_mode(&mut self, ctx: &egui::Context) {
-        if self.last_window_room_mode == self.in_room_view {
+        let mode_changed = self.last_window_room_mode != self.in_room_view;
+        let initial_center = self.pending_initial_center && !self.in_room_view;
+        if !mode_changed && !initial_center {
             return;
         }
+        self.pending_initial_center = false;
         self.last_window_room_mode = self.in_room_view;
+
+        let work_area = active_monitor_work_area_logical(ctx);
+        let (target_size, min_size, pos) = compute_centered_window_rect(work_area, self.in_room_view);
+
         if self.in_room_view {
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(760.0, 500.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1150.0, 740.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(420.0, 480.0)));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(420.0, 540.0)));
+            if mode_changed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
         }
         ctx.request_repaint();
@@ -1030,7 +1012,7 @@ impl eframe::App for EkipApp {
         if !self.in_room_view {
             self.heartbeat.set_phase(hb_phase::UI_CONNECT);
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(crate::ui::connect::LOGIN_BG))
+                .frame(egui::Frame::none().fill(active_theme().bg_main))
                 .show(ctx, |ui| {
                     let act = render_connect_screen(
                         ui,
@@ -1150,10 +1132,11 @@ impl eframe::App for EkipApp {
                 });
         } else {
             // Top Full-Width Header Bar
+            let t = active_theme();
             self.heartbeat.set_phase(hb_phase::UI_TOP_BAR);
             egui::TopBottomPanel::top("ekip_top_header")
                 .exact_height(60.0)
-                .frame(egui::Frame::none().fill(BG_SIDEBAR))
+                .frame(egui::Frame::none().fill(t.bg_sidebar))
                 .show(ctx, |ui| {
                     match render_top_header(
                         ui,
@@ -1195,7 +1178,7 @@ impl eframe::App for EkipApp {
             egui::SidePanel::left("ekip_sidebar")
                 .exact_width(240.0)
                 .resizable(false)
-                .frame(egui::Frame::none().fill(BG_SIDEBAR))
+                .frame(egui::Frame::none().fill(t.bg_sidebar))
                 .show(ctx, |ui| {
                     let act = render_sidebar(
                         ui,
@@ -1243,7 +1226,7 @@ impl eframe::App for EkipApp {
             // Right Main Area: GROUP TEXT CHAT
             self.heartbeat.set_phase(hb_phase::UI_CHAT_FEED);
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(BG_MAIN))
+                .frame(egui::Frame::none().fill(t.bg_main))
                 .show(ctx, |ui| {
                     let chat_act = render_chat_area(
                         ui,
@@ -1344,6 +1327,18 @@ impl eframe::App for EkipApp {
         }
         match settings_act {
             SettingsAction::None => {}
+            SettingsAction::SelectTheme(theme_id) => {
+                set_active_theme(theme_id);
+                apply_theme(ctx, active_theme());
+                self.config.theme = theme_id;
+                if let Err(e) = self.config.save() {
+                    warn!("Failed saving selected theme: {}", e);
+                }
+                if let Some(tray) = &self.tray {
+                    tray.update_config_snapshot(&self.config);
+                }
+                ctx.request_repaint();
+            }
             SettingsAction::RefreshDevices => {
                 self.send_cmd(UiCommand::RefreshDevices);
             }
@@ -1362,6 +1357,8 @@ impl eframe::App for EkipApp {
                     new_cfg.hotkeys.toggle_deafen = canon;
                 }
                 self.config = new_cfg;
+                set_active_theme(self.config.theme);
+                apply_theme(ctx, active_theme());
                 if let Err(e) = self.config.save() {
                     warn!("Failed saving config: {}", e);
                 }
@@ -1440,6 +1437,7 @@ impl eframe::App for EkipApp {
         // Non-blocking Host Join Request (Knock) Notification Popup
         self.heartbeat.set_phase(6);
         if self.in_room_view && self.is_local_host && !self.pending_join_requests.is_empty() {
+            let t = active_theme();
             let mut responses: Vec<(u64, KnockDecision)> = Vec::new();
             egui::Area::new(egui::Id::new("ekip_knock_requests"))
                 .order(egui::Order::Foreground)
@@ -1450,8 +1448,8 @@ impl eframe::App for EkipApp {
                         let req_name = crate::ui::bidi::format_display_text(&req.username);
                         let short_id: String = req.node_id.chars().take(12).collect();
                         egui::Frame::none()
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.2_f32, ACCENT_CYAN))
+                            .fill(t.bg_surface)
+                            .stroke(Stroke::new(1.2_f32, t.accent))
                             .rounding(Rounding::same(10.0))
                             .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                             .show(ui, |ui| {
@@ -1460,14 +1458,14 @@ impl eframe::App for EkipApp {
                                     egui::RichText::new(format!("\"{req_name}\" wants to join"))
                                         .size(14.0)
                                         .strong()
-                                        .color(TEXT_PRIMARY),
+                                        .color(t.text_primary),
                                 );
                                 ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(format!("Peer ID: {short_id}..."))
                                         .size(11.0)
                                         .monospace()
-                                        .color(TEXT_SECONDARY),
+                                        .color(t.text_secondary),
                                 );
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
@@ -1476,9 +1474,9 @@ impl eframe::App for EkipApp {
                                         egui::RichText::new("Accept")
                                             .size(12.0)
                                             .strong()
-                                            .color(BG_MAIN),
+                                            .color(t.on_accent_text),
                                     )
-                                    .fill(ACCENT_EMERALD)
+                                    .fill(t.accent_voice)
                                     .rounding(Rounding::same(6.0))
                                     .min_size(egui::Vec2::new(76.0, 28.0));
                                     if ui.add(accept_btn).clicked() {
@@ -1489,10 +1487,10 @@ impl eframe::App for EkipApp {
                                         egui::RichText::new("Accept & Trust")
                                             .size(12.0)
                                             .strong()
-                                            .color(ACCENT_TEAL_TEXT),
+                                            .color(t.accent_text),
                                     )
-                                    .fill(ACCENT_TEAL_BG)
-                                    .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                                    .fill(t.accent_bg)
+                                    .stroke(Stroke::new(1.0_f32, t.accent))
                                     .rounding(Rounding::same(6.0))
                                     .min_size(egui::Vec2::new(112.0, 28.0));
                                     if ui.add(trust_btn).clicked() {
@@ -1506,10 +1504,10 @@ impl eframe::App for EkipApp {
                                         egui::RichText::new("Reject")
                                             .size(12.0)
                                             .strong()
-                                            .color(DANGER_RED),
+                                            .color(t.danger_pill_text),
                                     )
-                                    .fill(DANGER_PILL_BG)
-                                    .stroke(Stroke::new(1.0_f32, DANGER_RED))
+                                    .fill(t.danger_pill_bg)
+                                    .stroke(Stroke::new(1.0_f32, t.danger_text))
                                     .rounding(Rounding::same(6.0))
                                     .min_size(egui::Vec2::new(72.0, 28.0));
                                     if ui.add(reject_btn).clicked() {
@@ -1539,6 +1537,7 @@ impl eframe::App for EkipApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pending_kick = None;
             } else {
+                let t = active_theme();
                 let mut open = true;
                 let mut confirmed = false;
                 let display_name = crate::ui::bidi::format_display_text(&kick_username);
@@ -1550,8 +1549,8 @@ impl eframe::App for EkipApp {
                     .fixed_size(egui::Vec2::new(340.0, 130.0))
                     .frame(
                         egui::Frame::window(&ctx.style())
-                            .fill(BG_SIDEBAR)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .fill(t.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
                             .rounding(Rounding::same(12.0))
                             .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
                     )
@@ -1560,7 +1559,7 @@ impl eframe::App for EkipApp {
                             egui::RichText::new(format!("Kick {display_name}?"))
                                 .size(15.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(t.text_primary),
                         );
                         ui.add_space(6.0);
                         ui.label(
@@ -1568,7 +1567,7 @@ impl eframe::App for EkipApp {
                                 "They will be disconnected immediately and banned from rejoining with the current password.",
                             )
                             .size(12.5)
-                            .color(TEXT_SECONDARY),
+                            .color(t.text_secondary),
                         );
                         ui.add_space(14.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1578,7 +1577,7 @@ impl eframe::App for EkipApp {
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(DANGER_RED)
+                            .fill(t.danger_text)
                             .rounding(Rounding::same(6.0))
                             .min_size(egui::Vec2::new(112.0, 32.0));
                             if ui.add(confirm_btn).clicked() {
@@ -1588,10 +1587,10 @@ impl eframe::App for EkipApp {
                             ui.add_space(6.0);
 
                             let cancel_btn = egui::Button::new(
-                                egui::RichText::new("Cancel").size(13.0).color(TEXT_PRIMARY),
+                                egui::RichText::new("Cancel").size(13.0).color(t.text_primary),
                             )
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .fill(t.bg_surface)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
                             .rounding(Rounding::same(6.0))
                             .min_size(egui::Vec2::new(82.0, 32.0));
                             if ui.add(cancel_btn).clicked() {
@@ -1612,6 +1611,7 @@ impl eframe::App for EkipApp {
         }
 
         if self.in_room_view && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            let t = active_theme();
             render_frameless_resize_handles(ctx);
             ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -1620,7 +1620,7 @@ impl eframe::App for EkipApp {
             .rect_stroke(
                 ctx.screen_rect().shrink(0.5),
                 Rounding::ZERO,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                Stroke::new(1.0_f32, t.window_border),
             );
         }
 
@@ -1734,6 +1734,126 @@ fn render_frameless_resize_handles(ctx: &egui::Context) {
     }
 }
 
+pub fn compute_centered_window_rect(
+    work_area: egui::Rect,
+    room_mode: bool,
+) -> (egui::Vec2, egui::Vec2, egui::Pos2) {
+    let wa_w = work_area.width().max(420.0);
+    let wa_h = work_area.height().max(480.0);
+
+    let (target_size, min_size) = if room_mode {
+        let w = 1150.0_f32.min(wa_w * 0.92).max(760.0_f32.min(wa_w * 0.92));
+        let h = 740.0_f32.min(wa_h * 0.90).max(500.0_f32.min(wa_h * 0.90));
+        (
+            egui::vec2(w.round(), h.round()),
+            egui::vec2(760.0_f32.min(w), 500.0_f32.min(h)),
+        )
+    } else {
+        let w = 420.0_f32.min(wa_w * 0.92);
+        let h = 540.0_f32.min(wa_h * 0.90);
+        (
+            egui::vec2(w.round(), h.round()),
+            egui::vec2(w.min(420.0), h.min(480.0)),
+        )
+    };
+
+    let pos_x = work_area.left() + ((wa_w - target_size.x) * 0.5).max(0.0);
+    let pos_y = work_area.top() + ((wa_h - target_size.y) * 0.5).max(0.0);
+    (target_size, min_size, egui::pos2(pos_x.round(), pos_y.round()))
+}
+
+fn active_monitor_work_area_logical(ctx: &egui::Context) -> egui::Rect {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinRect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+        #[repr(C)]
+        struct MonitorInfo {
+            cb_size: u32,
+            rc_monitor: WinRect,
+            rc_work: WinRect,
+            dw_flags: u32,
+        }
+        extern "system" {
+            fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+            fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+            fn SystemParametersInfoW(
+                ui_action: u32,
+                ui_param: u32,
+                pv_param: *mut WinRect,
+                f_win_ini: u32,
+            ) -> i32;
+        }
+        const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+        const SPI_GETWORKAREA: u32 = 0x0030;
+
+        let ppp = ctx.pixels_per_point().max(1.0);
+        unsafe {
+            let hmon = if let Some(hwnd) = crate::tray::capture_ekip_hwnd() {
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(0, MONITOR_DEFAULTTOPRIMARY)
+            };
+            if hmon != 0 {
+                let mut mi = MonitorInfo {
+                    cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                    rc_monitor: WinRect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    rc_work: WinRect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    dw_flags: 0,
+                };
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    let r = mi.rc_work;
+                    if r.right > r.left && r.bottom > r.top {
+                        return egui::Rect::from_min_max(
+                            egui::pos2(r.left as f32 / ppp, r.top as f32 / ppp),
+                            egui::pos2(r.right as f32 / ppp, r.bottom as f32 / ppp),
+                        );
+                    }
+                }
+            }
+            let mut wr = WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wr, 0) != 0
+                && wr.right > wr.left
+                && wr.bottom > wr.top
+            {
+                return egui::Rect::from_min_max(
+                    egui::pos2(wr.left as f32 / ppp, wr.top as f32 / ppp),
+                    egui::pos2(wr.right as f32 / ppp, wr.bottom as f32 / ppp),
+                );
+            }
+        }
+    }
+
+    let fallback = ctx
+        .input(|i| i.viewport().monitor_size)
+        .unwrap_or(egui::vec2(1280.0, 720.0));
+    egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(fallback.x, (fallback.y - 40.0).max(400.0)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,5 +1889,29 @@ mod tests {
         assert!(s.deafened && s.muted);
         assert_eq!(s.toggle_mute(), CueKind::MuteOff);
         assert!(!s.deafened && !s.muted);
+    }
+
+    #[test]
+    fn centered_window_rect_clamps_to_work_area_and_centers() {
+        // Standard 1080p work area (taskbar 40px at bottom)
+        let wa_1080 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1040.0));
+        let (sz_login, _, pos_login) = compute_centered_window_rect(wa_1080, false);
+        assert_eq!(sz_login, egui::vec2(420.0, 540.0));
+        assert_eq!(pos_login, egui::pos2(750.0, 250.0));
+
+        let (sz_room, _, pos_room) = compute_centered_window_rect(wa_1080, true);
+        assert_eq!(sz_room, egui::vec2(1150.0, 740.0));
+        assert_eq!(pos_room, egui::pos2(385.0, 150.0));
+
+        // 1080p @ 150% DPI (~1280x693 logical work area) -> height clamps to ~90% so bottom stays above taskbar
+        let wa_150 = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 693.0));
+        let (sz_dpi, _, pos_dpi) = compute_centered_window_rect(wa_150, true);
+        assert!(sz_dpi.y <= 693.0 * 0.90 + 1.0);
+        assert!(pos_dpi.y > 0.0 && pos_dpi.y + sz_dpi.y < wa_150.bottom());
+
+        // Secondary monitor offset to the right
+        let wa_mon2 = egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(1920.0, 1040.0));
+        let (_, _, pos_mon2) = compute_centered_window_rect(wa_mon2, false);
+        assert!(pos_mon2.x > 1920.0);
     }
 }

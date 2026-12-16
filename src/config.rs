@@ -126,6 +126,69 @@ impl Default for HotkeysConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    NordicFrost,
+    MidnightViolet,
+    PureBlack,
+    Daylight,
+}
+
+impl<'de> Deserialize<'de> for ThemeId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer).unwrap_or_default();
+        Ok(match raw.trim() {
+            "nordic_frost" => ThemeId::NordicFrost,
+            "midnight_violet" => ThemeId::MidnightViolet,
+            "pure_black" => ThemeId::PureBlack,
+            "daylight" => ThemeId::Daylight,
+            // Graceful fallback for removed themes or unknown future identifiers
+            _ => ThemeId::NordicFrost,
+        })
+    }
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 4] = [
+        ThemeId::NordicFrost,
+        ThemeId::MidnightViolet,
+        ThemeId::PureBlack,
+        ThemeId::Daylight,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ThemeId::NordicFrost => "Nordic Frost",
+            ThemeId::MidnightViolet => "Midnight Violet",
+            ThemeId::PureBlack => "Pure Black",
+            ThemeId::Daylight => "Daylight",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => ThemeId::MidnightViolet,
+            2 => ThemeId::PureBlack,
+            3 => ThemeId::Daylight,
+            _ => ThemeId::NordicFrost,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            ThemeId::NordicFrost => 0,
+            ThemeId::MidnightViolet => 1,
+            ThemeId::PureBlack => 2,
+            ThemeId::Daylight => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -197,6 +260,8 @@ pub struct AppConfig {
     pub saved_rooms: Vec<SavedRoom>,
     /// Clicking the window close (X) button hides Ekip to the Windows System Tray.
     pub minimize_to_tray: bool,
+    /// Active UI color theme persisted across restarts.
+    pub theme: ThemeId,
 }
 
 impl Default for AppConfig {
@@ -214,6 +279,7 @@ impl Default for AppConfig {
             banned_peers: Vec::new(),
             saved_rooms: Vec::new(),
             minimize_to_tray: true,
+            theme: ThemeId::default(),
         }
     }
 }
@@ -349,6 +415,7 @@ mod tests {
         cfg.audio.voice_mode = VoiceMode::AlwaysOpen;
         cfg.audio.ptt_cues_enabled = false;
         cfg.minimize_to_tray = false;
+        cfg.theme = ThemeId::MidnightViolet;
         cfg.set_peer_pref(
             "peer_ep_1".into(),
             PeerAudioPref {
@@ -392,5 +459,37 @@ mod tests {
         assert_eq!(cfg.saved_rooms.len(), 1);
         assert_eq!(cfg.saved_rooms[0].room_name, "TestHost");
         assert_eq!(cfg.saved_rooms[0].display_label(), "TestHost");
+    }
+
+    #[test]
+    fn all_four_themes_persist_across_config_restarts() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ekip_theme_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = temp_dir.join("config.toml");
+
+        for theme in ThemeId::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.theme = theme;
+            cfg.save_to(&path).expect("save theme config");
+            let loaded = AppConfig::load_from(&path);
+            assert_eq!(loaded.theme, theme);
+        }
+
+        // Verify removed theme names fall back gracefully without wiping config fields
+        for legacy in ["emerald_slate", "obsidian_amber"] {
+            let toml_text = format!("username = \"Persisted\"\ntheme = \"{legacy}\"\n");
+            fs::write(&path, toml_text).expect("write legacy config");
+            let loaded = AppConfig::load_from(&path);
+            assert_eq!(loaded.username, "Persisted");
+            assert_eq!(loaded.theme, ThemeId::NordicFrost);
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,13 +1,10 @@
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
-use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, VoiceMode};
+use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, ThemeId, VoiceMode};
 use crate::net::events::AudioDeviceStatus;
 use crate::ui::bidi::format_display_text;
-use crate::ui::icons::{
-    draw_github_icon, ACCENT_CYAN, ACCENT_EMERALD, AMBER_WARN, APP_VERSION, BG_MAIN, BG_SIDEBAR,
-    BORDER_SUBTLE, DANGER_PILL_BG, DANGER_RED, DEVELOPER_URL, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
-};
+use crate::ui::icons::{draw_github_icon, APP_VERSION, DEVELOPER_URL};
+use crate::ui::theme::{active_theme, theme_for_id};
 
 pub struct SettingsModalState {
     pub open: bool,
@@ -43,6 +40,7 @@ impl SettingsModalState {
 
 pub enum SettingsAction {
     None,
+    SelectTheme(ThemeId),
     RefreshDevices,
     SetMicTest(bool),
     ApplyAndSave(AppConfig),
@@ -88,6 +86,7 @@ pub fn render_settings_modal(
         }
     }
 
+    let t = active_theme();
     let any_recording =
         state.recording_ptt_bind || state.recording_mute_bind || state.recording_deafen_bind;
     let mut action = SettingsAction::None;
@@ -112,11 +111,7 @@ pub fn render_settings_modal(
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (_, bg_resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(8, 10, 14, 155),
-            );
+            ui.painter().rect_filled(screen, Rounding::ZERO, t.backdrop_dim);
             if bg_resp.clicked() && !any_recording {
                 action = SettingsAction::Close;
             }
@@ -141,8 +136,8 @@ pub fn render_settings_modal(
         .max_size(Vec2::new(inner_w, inner_h))
         .frame(
             egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(0x14, 0x18, 0x20))
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .fill(t.bg_modal)
+                .stroke(Stroke::new(1.0_f32, t.border_subtle))
                 .rounding(Rounding::same(12.0))
                 .inner_margin(egui::Margin::symmetric(20.0, 16.0)),
         )
@@ -157,11 +152,11 @@ pub fn render_settings_modal(
                         RichText::new("Settings")
                             .size(16.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(t.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let close_btn = egui::Button::new(
-                            RichText::new("×").size(16.0).color(TEXT_SECONDARY),
+                            RichText::new("×").size(16.0).color(t.text_secondary),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
@@ -176,7 +171,7 @@ pub fn render_settings_modal(
                 let (h_div, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), egui::Sense::hover());
                 ui.painter().line_segment(
                     [h_div.left_center(), h_div.right_center()],
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, t.border_subtle),
                 );
             });
 
@@ -187,10 +182,98 @@ pub fn render_settings_modal(
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                    // Appearance / Theme Switcher
+                    section_heading(ui, "Theme");
+                    for row in ThemeId::ALL.chunks(2) {
+                        ui.columns(2, |cols| {
+                            for (col_idx, &theme_id) in row.iter().enumerate() {
+                                let preview = theme_for_id(theme_id);
+                                let selected = state.draft_config.theme == theme_id;
+                                let col_ui = &mut cols[col_idx];
+                                let w = col_ui.available_width();
+                                let (rect, resp) = col_ui.allocate_exact_size(
+                                    Vec2::new(w, 36.0),
+                                    egui::Sense::click(),
+                                );
+                                let fill = if selected {
+                                    preview.accent_bg
+                                } else if resp.hovered() {
+                                    t.bg_surface_hover
+                                } else {
+                                    t.bg_surface
+                                };
+                                let stroke = if selected {
+                                    Stroke::new(1.5_f32, preview.accent)
+                                } else {
+                                    Stroke::new(1.0_f32, t.border_subtle)
+                                };
+                                col_ui.painter().rect(
+                                    rect,
+                                    Rounding::same(8.0),
+                                    fill,
+                                    stroke,
+                                );
+
+                                // 3-color preview swatches: bg_main, accent, bubble_own_bg
+                                let cy = rect.center().y;
+                                let s1 = Pos2::new(rect.left() + 14.0, cy);
+                                let s2 = Pos2::new(rect.left() + 26.0, cy);
+                                let s3 = Pos2::new(rect.left() + 38.0, cy);
+                                col_ui.painter().circle(
+                                    s1,
+                                    5.5,
+                                    preview.bg_main,
+                                    Stroke::new(1.0_f32, t.border_hover),
+                                );
+                                col_ui.painter().circle_filled(s2, 5.5, preview.accent);
+                                col_ui.painter().circle(
+                                    s3,
+                                    5.5,
+                                    preview.bubble_own_bg,
+                                    Stroke::new(1.0_f32, preview.bubble_own_border),
+                                );
+
+                                let label_col = if selected {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                };
+                                col_ui.painter().text(
+                                    Pos2::new(rect.left() + 52.0, cy),
+                                    egui::Align2::LEFT_CENTER,
+                                    preview.name,
+                                    egui::FontId::proportional(12.0),
+                                    label_col,
+                                );
+
+                                if selected {
+                                    col_ui.painter().text(
+                                        Pos2::new(rect.right() - 12.0, cy),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "✓",
+                                        egui::FontId::proportional(12.0),
+                                        preview.accent_text,
+                                    );
+                                }
+
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    state.draft_config.theme = theme_id;
+                                    action = SettingsAction::SelectTheme(theme_id);
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(10.0);
+
                     // Audio Devices
                     section_heading(ui, "Audio Devices");
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Input (Mic)").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Input (Mic)").color(t.text_secondary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.small_button("Refresh").clicked() {
                                 action = SettingsAction::RefreshDevices;
@@ -228,7 +311,7 @@ pub fn render_settings_modal(
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Output (Headphones)").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Output (Headphones)").color(t.text_secondary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             render_device_badge(ui, &state.output_status);
                         });
@@ -265,7 +348,7 @@ pub fn render_settings_modal(
                     section_heading(ui, "Voice Processing & Mic Gain");
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Noise Suppression:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Noise Suppression:").color(t.text_secondary));
                         ui.radio_value(
                             &mut state.draft_config.audio.noise_suppression,
                             NoiseSuppressionMode::Off,
@@ -285,7 +368,7 @@ pub fn render_settings_modal(
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Mic Input Gain:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Mic Input Gain:").color(t.text_secondary));
                         ui.add(
                             egui::Slider::new(
                                 &mut state.draft_config.audio.mic_gain_db,
@@ -303,7 +386,7 @@ pub fn render_settings_modal(
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Audio Quality:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Audio Quality:").color(t.text_secondary));
                         egui::ComboBox::from_id_salt("settings_bitrate")
                             .width(240.0)
                             .selected_text(state.draft_config.audio.bitrate.label())
@@ -328,15 +411,15 @@ pub fn render_settings_modal(
                     let norm_thresh =
                         ((state.draft_config.audio.vad_threshold_db + 65.0) / 65.0).clamp(0.0, 1.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Mic Level:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Mic Level:").color(t.text_secondary));
                         let bar_w = 240.0;
                         let (bar_rect, _) =
                             ui.allocate_exact_size(Vec2::new(bar_w, 14.0), egui::Sense::hover());
                         ui.painter().rect(
                             bar_rect,
                             Rounding::same(4.0),
-                            BG_MAIN,
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            t.bg_main,
+                            Stroke::new(1.0_f32, t.border_subtle),
                         );
                         if norm_level > 0.01 {
                             let fill_rect = Rect::from_min_max(
@@ -347,9 +430,9 @@ pub fn render_settings_modal(
                                 ),
                             );
                             let bar_col = if local_speaking {
-                                ACCENT_EMERALD
+                                t.accent_voice
                             } else {
-                                ACCENT_CYAN
+                                t.accent
                             };
                             ui.painter()
                                 .rect_filled(fill_rect, Rounding::same(4.0), bar_col);
@@ -361,13 +444,13 @@ pub fn render_settings_modal(
                                     Pos2::new(tx, bar_rect.top() - 2.0),
                                     Pos2::new(tx, bar_rect.bottom() + 2.0),
                                 ],
-                                Stroke::new(2.0_f32, AMBER_WARN),
+                                Stroke::new(2.0_f32, t.warn_text),
                             );
                         }
                         ui.label(
                             RichText::new(format!("{mic_level_db:.0} dB"))
                                 .size(11.5)
-                                .color(TEXT_SECONDARY),
+                                .color(t.text_secondary),
                         );
                     });
 
@@ -383,22 +466,22 @@ pub fn render_settings_modal(
                                 .size(12.0)
                                 .strong()
                                 .color(if state.mic_test_enabled {
-                                    BG_MAIN
+                                    t.on_accent_text
                                 } else {
-                                    TEXT_PRIMARY
+                                    t.text_primary
                                 }),
                         )
                         .fill(if state.mic_test_enabled {
-                            ACCENT_EMERALD
+                            t.accent_voice
                         } else {
-                            BG_SIDEBAR
+                            t.bg_sidebar
                         })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if state.mic_test_enabled {
-                                ACCENT_EMERALD
+                                t.accent_voice
                             } else {
-                                BORDER_SUBTLE
+                                t.border_subtle
                             },
                         ))
                         .rounding(Rounding::same(6.0))
@@ -411,14 +494,14 @@ pub fn render_settings_modal(
                             ui.label(
                                 RichText::new("Loopback active (remote TX paused)")
                                     .size(11.0)
-                                    .color(ACCENT_EMERALD),
+                                    .color(t.accent_voice),
                             );
                         }
                     });
 
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Voice Mode:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Voice Mode:").color(t.text_secondary));
                         ui.radio_value(
                             &mut state.draft_config.audio.voice_mode,
                             VoiceMode::VoiceActivation,
@@ -441,7 +524,7 @@ pub fn render_settings_modal(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("VAD Sensitivity / Threshold:")
-                                        .color(TEXT_SECONDARY),
+                                        .color(t.text_secondary),
                                 );
                                 ui.add(
                                     egui::Slider::new(
@@ -456,7 +539,7 @@ pub fn render_settings_modal(
                         VoiceMode::PushToTalk => {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("PTT Keybind:").color(TEXT_SECONDARY));
+                                ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
                                 let rec_text = if state.recording_ptt_bind {
                                     "Press any key or Mouse4/5 (Esc cancels)...".to_string()
                                 } else {
@@ -467,22 +550,22 @@ pub fn render_settings_modal(
                                         .size(12.0)
                                         .strong()
                                         .color(if state.recording_ptt_bind {
-                                            BG_MAIN
+                                            t.warn_text
                                         } else {
-                                            TEXT_PRIMARY
+                                            t.text_primary
                                         }),
                                 )
                                 .fill(if state.recording_ptt_bind {
-                                    AMBER_WARN
+                                    t.warn_bg
                                 } else {
-                                    BG_SIDEBAR
+                                    t.bg_sidebar
                                 })
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if state.recording_ptt_bind {
-                                        AMBER_WARN
+                                        t.warn_border
                                     } else {
-                                        ACCENT_CYAN
+                                        t.accent
                                     },
                                 ))
                                 .rounding(Rounding::same(6.0))
@@ -522,7 +605,7 @@ pub fn render_settings_modal(
                             ui.label(
                                 RichText::new("Microphone stays open continuously unless muted.")
                                     .size(11.5)
-                                    .color(TEXT_SECONDARY),
+                                    .color(t.text_secondary),
                             );
                         }
                     }
@@ -542,20 +625,20 @@ pub fn render_settings_modal(
                     ui.label(
                         RichText::new("Trusted Peers (1-click passwordless rejoin)")
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
+                            .color(t.text_secondary),
                     );
                     if state.draft_config.trusted_peers.is_empty() {
                         ui.label(
                             RichText::new("No trusted peers yet.")
                                 .size(11.5)
                                 .italics()
-                                .color(TEXT_SECONDARY),
+                                .color(t.text_secondary),
                         );
                     } else {
                         for tp in state.draft_config.trusted_peers.clone() {
                             egui::Frame::none()
-                                .fill(BG_SIDEBAR)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .fill(t.bg_sidebar)
+                                .stroke(Stroke::new(1.0_f32, t.border_subtle))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
@@ -564,14 +647,14 @@ pub fn render_settings_modal(
                                             RichText::new(format_display_text(&tp.display_name))
                                                 .size(12.0)
                                                 .strong()
-                                                .color(TEXT_PRIMARY),
+                                                .color(t.text_primary),
                                         );
                                         let short_id: String = tp.node_id.chars().take(12).collect();
                                         ui.label(
                                             RichText::new(format!("({short_id}...)"))
                                                 .size(11.0)
                                                 .monospace()
-                                                .color(TEXT_SECONDARY),
+                                                .color(t.text_secondary),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -581,7 +664,7 @@ pub fn render_settings_modal(
                                                         egui::Button::new(
                                                             RichText::new("Revoke")
                                                                 .size(11.0)
-                                                                .color(AMBER_WARN),
+                                                                .color(t.warn_text),
                                                         )
                                                         .rounding(Rounding::same(5.0)),
                                                     )
@@ -603,23 +686,20 @@ pub fn render_settings_modal(
                     ui.label(
                         RichText::new("Banned Peers (blocked from joining)")
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
+                            .color(t.text_secondary),
                     );
                     if state.draft_config.banned_peers.is_empty() {
                         ui.label(
                             RichText::new("No banned peers.")
                                 .size(11.5)
                                 .italics()
-                                .color(TEXT_SECONDARY),
+                                .color(t.text_secondary),
                         );
                     } else {
                         for bp in state.draft_config.banned_peers.clone() {
                             egui::Frame::none()
-                                .fill(DANGER_PILL_BG)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    Color32::from_rgb(0x7F, 0x1D, 0x1D),
-                                ))
+                                .fill(t.danger_pill_bg)
+                                .stroke(Stroke::new(1.0_f32, t.danger_text))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
@@ -628,14 +708,14 @@ pub fn render_settings_modal(
                                             RichText::new(format_display_text(&bp.display_name))
                                                 .size(12.0)
                                                 .strong()
-                                                .color(TEXT_PRIMARY),
+                                                .color(t.text_primary),
                                         );
                                         let short_id: String = bp.node_id.chars().take(12).collect();
                                         ui.label(
                                             RichText::new(format!("({short_id}...)"))
                                                 .size(11.0)
                                                 .monospace()
-                                                .color(TEXT_SECONDARY),
+                                                .color(t.text_secondary),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -645,7 +725,7 @@ pub fn render_settings_modal(
                                                         egui::Button::new(
                                                             RichText::new("Unban")
                                                                 .size(11.0)
-                                                                .color(ACCENT_EMERALD),
+                                                                .color(t.accent_voice),
                                                         )
                                                         .rounding(Rounding::same(5.0)),
                                                     )
@@ -666,11 +746,11 @@ pub fn render_settings_modal(
                     ui.add_space(14.0);
                     section_heading(ui, "Global Hotkeys");
                     if let Some(warn) = &state.hotkey_warning {
-                        ui.label(RichText::new(warn).size(11.5).color(AMBER_WARN));
+                        ui.label(RichText::new(warn).size(11.5).color(t.warn_text));
                         ui.add_space(4.0);
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Toggle Mute:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Toggle Mute:").color(t.text_secondary));
                         ui.add_sized(
                             [165.0, 26.0],
                             egui::TextEdit::singleline(&mut state.draft_config.hotkeys.toggle_mute)
@@ -683,15 +763,15 @@ pub fn render_settings_modal(
                         };
                         let btn = egui::Button::new(
                             RichText::new(lbl).size(11.5).color(if state.recording_mute_bind {
-                                BG_MAIN
+                                t.warn_text
                             } else {
-                                TEXT_PRIMARY
+                                t.text_primary
                             }),
                         )
                         .fill(if state.recording_mute_bind {
-                            AMBER_WARN
+                            t.warn_bg
                         } else {
-                            BG_SIDEBAR
+                            t.bg_sidebar
                         })
                         .rounding(Rounding::same(5.0))
                         .min_size(Vec2::new(72.0, 26.0));
@@ -703,7 +783,7 @@ pub fn render_settings_modal(
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Toggle Deafen:").color(TEXT_SECONDARY));
+                        ui.label(RichText::new("Toggle Deafen:").color(t.text_secondary));
                         ui.add_sized(
                             [165.0, 26.0],
                             egui::TextEdit::singleline(
@@ -718,15 +798,15 @@ pub fn render_settings_modal(
                         };
                         let btn = egui::Button::new(
                             RichText::new(lbl).size(11.5).color(if state.recording_deafen_bind {
-                                BG_MAIN
+                                t.warn_text
                             } else {
-                                TEXT_PRIMARY
+                                t.text_primary
                             }),
                         )
                         .fill(if state.recording_deafen_bind {
-                            AMBER_WARN
+                            t.warn_bg
                         } else {
-                            BG_SIDEBAR
+                            t.bg_sidebar
                         })
                         .rounding(Rounding::same(5.0))
                         .min_size(Vec2::new(72.0, 26.0));
@@ -742,7 +822,7 @@ pub fn render_settings_modal(
                     ui.label(
                         RichText::new("Custom Relay URL (leave blank for default iroh relays)")
                             .size(12.0)
-                            .color(TEXT_SECONDARY),
+                            .color(t.text_secondary),
                     );
                     ui.add_space(4.0);
                     let mut relay_str = state
@@ -777,16 +857,16 @@ pub fn render_settings_modal(
                     ui.allocate_exact_size(Vec2::new(inner_w, 1.0), egui::Sense::hover());
                 ui.painter().line_segment(
                     [f_div.left_center(), f_div.right_center()],
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, t.border_subtle),
                 );
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let save_btn = egui::Button::new(
-                            RichText::new("Save & Apply").strong().color(BG_MAIN),
+                            RichText::new("Save & Apply").strong().color(t.on_accent_text),
                         )
-                        .fill(ACCENT_EMERALD)
+                        .fill(t.accent)
                         .rounding(Rounding::same(7.0))
                         .min_size(Vec2::new(112.0, 32.0));
                         if ui.add(save_btn).clicked() {
@@ -811,13 +891,13 @@ pub fn render_settings_modal(
                     ui.label(
                         RichText::new(format!("Ekip {APP_VERSION}"))
                             .size(11.5)
-                            .color(TEXT_MUTED),
+                            .color(t.text_muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let link_id = ui.id().with("settings_dev_credit");
                         let hovered_prev =
                             ui.memory(|m| m.data.get_temp::<bool>(link_id).unwrap_or(false));
-                        let link_col = if hovered_prev { ACCENT_CYAN } else { TEXT_MUTED };
+                        let link_col = if hovered_prev { t.accent } else { t.text_muted };
 
                         let resp = ui
                             .horizontal(|ui| {
@@ -855,26 +935,27 @@ fn section_heading(ui: &mut egui::Ui, title: &str) {
         RichText::new(title)
             .size(13.0)
             .strong()
-            .color(ACCENT_CYAN),
+            .color(active_theme().accent),
     );
     ui.add_space(4.0);
 }
 
 fn render_device_badge(ui: &mut egui::Ui, status: &AudioDeviceStatus) {
+    let t = active_theme();
     match status {
         AudioDeviceStatus::Ok => {}
         AudioDeviceStatus::Recovering { reason } => {
             ui.label(
                 RichText::new(format!("Recovering ({reason})"))
                     .size(11.0)
-                    .color(AMBER_WARN),
+                    .color(t.warn_text),
             );
         }
         AudioDeviceStatus::Error { reason } => {
             ui.label(
                 RichText::new(format!("Error: {reason}"))
                     .size(11.0)
-                    .color(DANGER_RED),
+                    .color(t.danger_text),
             );
         }
     }

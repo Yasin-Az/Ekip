@@ -7,20 +7,10 @@ use image::ImageEncoder;
 use crate::diagnostics::{phase as hb_phase, UiHeartbeat};
 use crate::net::events::{AttachmentInfo, AttachmentKind, ChatEntry, PeerDisplay, SessionState};
 use crate::protocol::file_transfer::{format_bytes, AttachmentCache};
-use crate::ui::bidi::{format_display_text, format_editor_text};
-use crate::ui::icons::{
-    draw_file_icon, draw_paperclip_icon, draw_trash_icon, ACCENT_CYAN, ACCENT_EMERALD,
-    ACCENT_TEAL_TEXT, AMBER_WARN, BG_CARD_HOVER, BG_ELEVATED, BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE,
-    DANGER_RED, HOST_BADGE_BG, HOST_BADGE_BORDER, HOST_BADGE_TEXT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
-};
+use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_editor_text};
+use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon};
 use crate::ui::sidebar::avatar_color;
-
-const SELF_BUBBLE_BG: Color32 = Color32::from_rgb(0x12, 0x2B, 0x28);
-const SELF_BUBBLE_BORDER: Color32 = Color32::from_rgba_premultiplied(4, 41, 28, 56);
-const SELF_BUBBLE_TS: Color32 = Color32::from_rgb(0x74, 0xA8, 0x9F);
-const PEER_BUBBLE_BG: Color32 = BG_ELEVATED;
-const PEER_BUBBLE_BORDER: Color32 = BORDER_SUBTLE;
+use crate::ui::theme::active_theme;
 
 pub struct StagedImage {
     pub file_name: String,
@@ -87,9 +77,10 @@ pub fn render_chat_area(
     heartbeat: Option<&UiHeartbeat>,
 ) -> ChatAction {
     let mut action = ChatAction::None;
+    let t = active_theme();
 
     let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, Rounding::ZERO, BG_MAIN);
+    ui.painter().rect_filled(rect, Rounding::ZERO, t.bg_main);
 
     // Handle Ctrl+V screenshot image paste anywhere inside chat panel
     let ctrl_v_pressed = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::V));
@@ -128,7 +119,7 @@ pub fn render_chat_area(
                 RichText::new("GROUP TEXT CHAT")
                     .size(11.0)
                     .strong()
-                    .color(TEXT_SECONDARY),
+                    .color(t.text_secondary),
             );
         });
     });
@@ -156,8 +147,8 @@ pub fn render_chat_area(
             ui.vertical_centered(|ui| {
                 ui.add_space(((feed_rect.height() - 170.0) * 0.42).max(24.0));
                 egui::Frame::none()
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, AMBER_WARN))
+                    .fill(t.bg_surface)
+                    .stroke(Stroke::new(1.0_f32, t.warn_border))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::symmetric(24.0, 20.0))
                     .show(ui, |ui| {
@@ -169,7 +160,7 @@ pub fn render_chat_area(
                                 RichText::new("Waiting for Host approval...")
                                     .size(16.0)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(t.text_primary),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -177,17 +168,17 @@ pub fn render_chat_area(
                                     "This room has no password. Waiting for the host to accept your join request.",
                                 )
                                 .size(12.5)
-                                .color(TEXT_SECONDARY),
+                                .color(t.text_secondary),
                             );
                             ui.add_space(14.0);
                             let cancel_btn = egui::Button::new(
                                 RichText::new("Cancel")
                                     .size(13.0)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(t.text_primary),
                             )
-                            .fill(BG_SIDEBAR)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .fill(t.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(104.0, 32.0));
                             if ui.add(cancel_btn).clicked() {
@@ -358,7 +349,11 @@ pub fn render_chat_area(
             ui.painter().rect(
                 pill_rect,
                 Rounding::same(13.0),
-                ACCENT_CYAN,
+                if pill_resp.hovered() {
+                    t.accent_hover
+                } else {
+                    t.accent
+                },
                 Stroke::NONE,
             );
             ui.painter().text(
@@ -366,7 +361,7 @@ pub fn render_chat_area(
                 egui::Align2::CENTER_CENTER,
                 "Jump to latest ↓",
                 egui::FontId::proportional(11.5),
-                BG_MAIN,
+                t.on_accent_text,
             );
             if pill_resp.clicked() {
                 state.stick_to_bottom = true;
@@ -379,15 +374,19 @@ pub fn render_chat_area(
             ui.painter().rect(
                 feed_rect.shrink(12.0),
                 Rounding::same(12.0),
-                Color32::from_rgba_premultiplied(15, 40, 44, 210),
-                Stroke::new(2.0_f32, ACCENT_CYAN),
+                if t.is_light {
+                    Color32::from_rgba_unmultiplied(219, 234, 254, 220)
+                } else {
+                    Color32::from_rgba_premultiplied(15, 25, 35, 215)
+                },
+                Stroke::new(2.0_f32, t.accent),
             );
             ui.painter().text(
                 feed_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "Drop file or image to share with Ekip (max 50 MB)",
                 egui::FontId::proportional(15.0),
-                TEXT_PRIMARY,
+                t.text_primary,
             );
         }
     });
@@ -400,10 +399,10 @@ pub fn render_chat_area(
         Pos2::new(rect.left(), rect.bottom() - input_bar_h),
         Pos2::new(rect.right(), rect.bottom()),
     );
-    ui.painter().rect_filled(bar_rect, Rounding::ZERO, BG_SIDEBAR);
+    ui.painter().rect_filled(bar_rect, Rounding::ZERO, t.bg_sidebar);
     ui.painter().line_segment(
         [bar_rect.left_top(), bar_rect.right_top()],
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, t.border_subtle),
     );
 
     let input_enabled = !matches!(session, SessionState::WaitingForApproval);
@@ -415,8 +414,8 @@ pub fn render_chat_area(
             let mut clear_staged = false;
             if let Some(staged) = &state.staged_image {
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(0x14, 0x1A, 0x24))
-                    .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                    .fill(t.bg_surface)
+                    .stroke(Stroke::new(1.0_f32, t.accent))
                     .rounding(Rounding::same(8.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
@@ -436,7 +435,7 @@ pub fn render_chat_area(
                                     RichText::new("Clipboard Screenshot")
                                         .size(12.0)
                                         .strong()
-                                        .color(ACCENT_TEAL_TEXT),
+                                        .color(t.accent_text),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -446,7 +445,7 @@ pub fn render_chat_area(
                                         format_bytes(staged.png_bytes.len() as u64)
                                     ))
                                     .size(11.0)
-                                    .color(TEXT_SECONDARY),
+                                    .color(t.text_secondary),
                                 );
                             });
 
@@ -458,9 +457,9 @@ pub fn render_chat_area(
                                     RichText::new("Send Image")
                                         .size(12.0)
                                         .strong()
-                                        .color(BG_MAIN),
+                                        .color(t.on_accent_text),
                                 )
-                                .fill(ACCENT_EMERALD)
+                                .fill(t.accent)
                                 .rounding(Rounding::same(6.0));
                                 if ui.add(send_img_btn).clicked() {
                                     action = ChatAction::SendStagedImage {
@@ -487,13 +486,21 @@ pub fn render_chat_area(
                 let row_h = 40.0;
                 let pill_w = (ui.available_width() - send_btn_w - 8.0).max(120.0);
 
-                // Unified input container: paperclip integrated inside left + borderless TextEdit
+                // Unified input container: paperclip integrated inside left + borderless TextEdit + accent focus ring
                 let mut enter_pressed = false;
                 let mut edit_resp_opt: Option<egui::Response> = None;
+                let input_focus_id = ui.id().with("chat_input_focused");
+                let was_focused =
+                    ui.memory(|m| m.data.get_temp::<bool>(input_focus_id).unwrap_or(false));
+                let input_border = if was_focused {
+                    t.accent
+                } else {
+                    t.border_subtle
+                };
 
                 egui::Frame::none()
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .fill(t.bg_surface)
+                    .stroke(Stroke::new(1.0_f32, input_border))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(egui::Margin::symmetric(6.0, 0.0))
                     .show(ui, |ui| {
@@ -510,16 +517,16 @@ pub fn render_chat_area(
                                     ui.painter().rect_filled(
                                         clip_rect,
                                         Rounding::same(7.0),
-                                        BG_CARD_HOVER,
+                                        t.bg_surface_hover,
                                     );
                                 }
                                 draw_paperclip_icon(
                                     ui.painter(),
                                     Rect::from_center_size(clip_rect.center(), Vec2::splat(17.0)),
                                     if clip_resp.hovered() {
-                                        TEXT_PRIMARY
+                                        t.text_primary
                                     } else {
-                                        TEXT_SECONDARY
+                                        t.text_secondary
                                     },
                                 );
                             }
@@ -532,26 +539,39 @@ pub fn render_chat_area(
                             }
 
                             let edit_w = (ui.available_width() - 4.0).max(60.0);
+                            let draft_is_rtl = contains_arabic_or_persian(&state.draft);
                             let mut persian_layouter =
-                                |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                                |ui: &egui::Ui, string: &str, _wrap_width: f32| {
                                     let shaped = format_editor_text(string);
                                     let mut job = egui::text::LayoutJob::single_section(
                                         shaped,
                                         egui::TextFormat {
                                             font_id: egui::TextStyle::Body.resolve(ui.style()),
-                                            color: TEXT_PRIMARY,
+                                            color: t.text_primary,
                                             ..Default::default()
                                         },
                                     );
-                                    job.wrap.max_width = wrap_width;
+                                    // Singleline TextEdit handles horizontal scroll and right alignment
+                                    // via TextEdit::horizontal_align; job.halign MUST stay Align::LEFT so
+                                    // epaint keeps glyphs in positive [0..width] coordinates.
+                                    job.wrap.max_width = f32::INFINITY;
                                     ui.fonts(|f| f.layout_job(job))
                                 };
                             let edit = egui::TextEdit::singleline(&mut state.draft)
                                 .id(egui::Id::new("ekip_chat_input"))
                                 .frame(false)
-                                .hint_text("Message Ekip... (Ctrl+V to paste image)")
+                                .hint_text(
+                                    RichText::new("Message Ekip... (Ctrl+V to paste image)")
+                                        .color(t.text_muted),
+                                )
                                 .char_limit(500)
-                                .margin(egui::Margin::symmetric(6.0, 10.0))
+                                .horizontal_align(if draft_is_rtl {
+                                    Align::RIGHT
+                                } else {
+                                    Align::LEFT
+                                })
+                                .vertical_align(Align::Center)
+                                .margin(egui::Margin::symmetric(6.0, 8.0))
                                 .desired_width(edit_w)
                                 .layouter(&mut persian_layouter);
                             let resp = ui.add_sized([edit_w, row_h], edit);
@@ -562,18 +582,46 @@ pub fn render_chat_area(
                         });
                     });
 
-                let send_btn = egui::Button::new(
+                let now_focused = edit_resp_opt.as_ref().is_some_and(|r| r.has_focus());
+                ui.memory_mut(|m| m.data.insert_temp(input_focus_id, now_focused));
+
+                let (send_rect, send_resp) = ui.allocate_exact_size(
+                    Vec2::new(send_btn_w, row_h),
+                    Sense::click(),
+                );
+                let send_fill = if send_resp.is_pointer_button_down_on() {
+                    t.accent_active
+                } else if send_resp.hovered() {
+                    t.accent_hover
+                } else {
+                    t.accent
+                };
+                ui.painter()
+                    .rect_filled(send_rect, Rounding::same(10.0), send_fill);
+                let send_galley = egui::WidgetText::from(
                     RichText::new("Send")
                         .size(13.5)
                         .strong()
-                        .color(BG_MAIN),
+                        .color(t.on_accent_text),
                 )
-                .fill(ACCENT_CYAN)
-                .stroke(Stroke::NONE)
-                .rounding(Rounding::same(10.0))
-                .min_size(Vec2::new(send_btn_w, row_h));
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::TextStyle::Body,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        send_rect.center().x - send_galley.size().x * 0.5,
+                        send_rect.center().y - send_galley.size().y * 0.5,
+                    ),
+                    send_galley,
+                    t.on_accent_text,
+                );
 
-                let clicked_send = ui.add(send_btn).clicked();
+                let clicked_send = send_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
 
                 if enter_pressed || clicked_send {
                     let trimmed = state.draft.trim();
@@ -641,7 +689,7 @@ pub fn render_chat_area(
                                     RichText::new(format!("{file_title}  ·  {size_str}"))
                                         .size(13.0)
                                         .strong()
-                                        .color(TEXT_PRIMARY),
+                                        .color(t.text_primary),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                     ui.add_space(18.0);
@@ -649,10 +697,10 @@ pub fn render_chat_area(
                                         RichText::new("X")
                                             .size(14.0)
                                             .strong()
-                                            .color(TEXT_PRIMARY),
+                                            .color(t.text_primary),
                                     )
-                                    .fill(BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .fill(t.bg_surface)
+                                    .stroke(Stroke::new(1.0_f32, t.border_subtle))
                                     .rounding(Rounding::same(8.0))
                                     .min_size(Vec2::new(34.0, 32.0));
                                     if ui
@@ -669,9 +717,9 @@ pub fn render_chat_area(
                                         RichText::new("Save As...")
                                             .size(13.0)
                                             .strong()
-                                            .color(BG_MAIN),
+                                            .color(t.on_accent_text),
                                     )
-                                    .fill(ACCENT_CYAN)
+                                    .fill(t.accent)
                                     .rounding(Rounding::same(8.0))
                                     .min_size(Vec2::new(96.0, 32.0));
                                     if ui.add(save_btn).clicked() {
@@ -697,8 +745,8 @@ pub fn render_chat_area(
                         ui.painter().rect(
                             img_rect.expand(2.0),
                             Rounding::same(8.0),
-                            Color32::from_rgb(0x0B, 0x0E, 0x14),
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            t.bg_main,
+                            Stroke::new(1.0_f32, t.border_subtle),
                         );
 
                         let img_resp = ui
@@ -807,6 +855,7 @@ fn try_read_clipboard_image(ctx: &egui::Context) -> Option<StagedImage> {
 }
 
 fn render_system_notice_banner(ui: &mut egui::Ui, text: &str, feed_w: f32) {
+    let t = active_theme();
     let row_w = (feed_w - 36.0).max(200.0);
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -818,7 +867,7 @@ fn render_system_notice_banner(ui: &mut egui::Ui, text: &str, feed_w: f32) {
                 ui.label(
                     RichText::new(format_display_text(text))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(t.text_muted),
                 );
             },
         );
@@ -839,90 +888,109 @@ fn render_bubble_row(
     ts: &str,
     content_w: f32,
     add_body: impl FnOnce(&mut egui::Ui),
-) -> bool {
+) -> (bool, Rect) {
+    let t = active_theme();
     let mut delete_clicked = false;
     let prev_hovered = ui.memory(|m| m.data.get_temp::<bool>(hov_id).unwrap_or(false));
     let row_w = (feed_w - 12.0).max(220.0);
 
+    let max_bubble_w = (feed_w * 0.68).clamp(180.0, 620.0);
+    let min_bubble_w = 72.0_f32;
+    let bubble_w = (content_w + 24.0).clamp(min_bubble_w, max_bubble_w);
+    let inner_w = (bubble_w - 24.0).max(48.0);
+
     let (fill, border, rounding, ts_col) = if is_self {
         (
-            SELF_BUBBLE_BG,
-            SELF_BUBBLE_BORDER,
+            t.bubble_own_bg,
+            t.bubble_own_border,
             Rounding {
                 nw: 14.0,
                 ne: 14.0,
                 sw: 14.0,
                 se: 4.0,
             },
-            SELF_BUBBLE_TS,
+            t.bubble_own_ts,
         )
     } else {
         (
-            PEER_BUBBLE_BG,
-            PEER_BUBBLE_BORDER,
+            t.bubble_peer_bg,
+            t.bubble_peer_border,
             Rounding {
                 nw: 14.0,
                 ne: 14.0,
                 sw: 4.0,
                 se: 14.0,
             },
-            TEXT_MUTED,
+            t.text_muted,
         )
     };
 
-    let render_bubble_frame = |ui: &mut egui::Ui| {
-        egui::Frame::none()
-            .fill(fill)
-            .stroke(Stroke::new(1.0_f32, border))
-            .rounding(rounding)
-            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(content_w);
-                    if !is_self && !grouped {
-                        let shaped_name = format_display_text(sender_name);
-                        let name_col = if is_host {
-                            ACCENT_TEAL_TEXT
-                        } else {
-                            avatar_color(sender_name)
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new(&shaped_name)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(name_col),
-                            );
-                            if is_host {
-                                egui::Frame::none()
-                                    .fill(HOST_BADGE_BG)
-                                    .stroke(Stroke::new(1.0_f32, HOST_BADGE_BORDER))
-                                    .rounding(Rounding::same(4.0))
-                                    .inner_margin(egui::Margin::symmetric(5.0, 1.0))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("HOST")
-                                                .size(9.0)
-                                                .strong()
-                                                .color(HOST_BADGE_TEXT),
-                                        );
-                                    });
-                            }
-                        });
+    let render_bubble_frame = |ui: &mut egui::Ui| -> Rect {
+        let mut frame_rect = Rect::NOTHING;
+        ui.allocate_ui_with_layout(
+            Vec2::new(bubble_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(bubble_w);
+                let resp = egui::Frame::none()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .rounding(rounding)
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        if !is_self && !grouped {
+                            let shaped_name = format_display_text(sender_name);
+                            let name_col = if is_host {
+                                t.accent_text
+                            } else {
+                                avatar_color(sender_name)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(&shaped_name)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(name_col),
+                                );
+                                if is_host {
+                                    egui::Frame::none()
+                                        .fill(t.host_badge_bg)
+                                        .stroke(Stroke::new(1.0_f32, t.host_badge_border))
+                                        .rounding(Rounding::same(4.0))
+                                        .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("HOST")
+                                                    .size(9.0)
+                                                    .strong()
+                                                    .color(t.host_badge_text),
+                                            );
+                                        });
+                                }
+                            });
+                            ui.add_space(3.0);
+                        }
+
+                        add_body(ui);
+
                         ui.add_space(3.0);
-                    }
-
-                    add_body(ui);
-
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(ts).size(10.0).color(ts_col));
-                        });
-                    });
-                });
-            });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 13.0),
+                            egui::Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.set_max_width(inner_w);
+                                ui.label(RichText::new(ts).size(10.0).color(ts_col));
+                            },
+                        );
+                    })
+                    .response;
+                frame_rect = resp.rect;
+            },
+        );
+        frame_rect
     };
 
     let render_delete_slot = |ui: &mut egui::Ui, clicked_out: &mut bool| {
@@ -932,9 +1000,9 @@ fn render_bubble_row(
         let (del_rect, del_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
         if prev_hovered || del_resp.hovered() {
             let col = if del_resp.hovered() {
-                DANGER_RED
+                t.danger_text
             } else {
-                TEXT_SECONDARY
+                t.text_secondary
             };
             draw_trash_icon(ui.painter(), del_rect.shrink(3.5), col);
         }
@@ -947,62 +1015,73 @@ fn render_bubble_row(
         }
     };
 
+    let mut bubble_rect = Rect::NOTHING;
     let row_resp = ui
-        .allocate_ui(Vec2::new(row_w, 0.0), |ui| {
-            if is_self {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(12.0);
-                    render_bubble_frame(ui);
-                    ui.add_space(4.0);
-                    render_delete_slot(ui, &mut delete_clicked);
-                });
-            } else {
+        .allocate_ui_with_layout(
+            Vec2::new(row_w, 0.0),
+            egui::Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(row_w);
                 ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    if !grouped {
-                        let (av_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                        let av_center = av_rect.center();
-                        let av_bg = if is_host {
-                            Color32::from_rgb(0x16, 0x3D, 0x38)
-                        } else {
-                            Color32::from_rgb(0x22, 0x2A, 0x3A)
-                        };
-                        ui.painter().circle_filled(av_center, 13.5, av_bg);
-                        let initial = sender_name
-                            .chars()
-                            .next()
-                            .unwrap_or('?')
-                            .to_uppercase()
-                            .to_string();
-                        ui.painter().text(
-                            av_center,
-                            egui::Align2::CENTER_CENTER,
-                            initial,
-                            egui::FontId::proportional(11.5),
-                            if is_host {
-                                ACCENT_TEAL_TEXT
-                            } else {
-                                TEXT_PRIMARY
-                            },
-                        );
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if is_self {
+                        let del_total = if can_delete { 24.0 } else { 0.0 };
+                        let left_spacer = (row_w - 12.0 - bubble_w - del_total).max(4.0);
+                        ui.add_space(left_spacer);
+                        render_delete_slot(ui, &mut delete_clicked);
+                        if can_delete {
+                            ui.add_space(4.0);
+                        }
+                        bubble_rect = render_bubble_frame(ui);
                     } else {
-                        ui.add_space(28.0);
+                        ui.add_space(12.0);
+                        if !grouped {
+                            let (av_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            let av_center = av_rect.center();
+                            let av_bg = if is_host {
+                                t.accent_bg
+                            } else {
+                                t.bg_surface_hover
+                            };
+                            ui.painter().circle_filled(av_center, 13.5, av_bg);
+                            let initial = sender_name
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string();
+                            ui.painter().text(
+                                av_center,
+                                egui::Align2::CENTER_CENTER,
+                                initial,
+                                egui::FontId::proportional(11.5),
+                                if is_host {
+                                    t.accent_text
+                                } else {
+                                    t.text_primary
+                                },
+                            );
+                        } else {
+                            ui.add_space(28.0);
+                        }
+                        ui.add_space(6.0);
+                        bubble_rect = render_bubble_frame(ui);
+                        if can_delete {
+                            ui.add_space(4.0);
+                            render_delete_slot(ui, &mut delete_clicked);
+                        }
                     }
-                    ui.add_space(6.0);
-                    render_bubble_frame(ui);
-                    ui.add_space(4.0);
-                    render_delete_slot(ui, &mut delete_clicked);
                 });
-            }
-        })
+            },
+        )
         .response;
 
     let is_hovered = ui.rect_contains_pointer(row_resp.rect);
     ui.memory_mut(|m| {
         m.data.insert_temp(hov_id, is_hovered);
     });
-    delete_clicked
+    (delete_clicked, bubble_rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1020,10 +1099,11 @@ fn render_attachment_card(
     feed_w: f32,
     attachment_cache: &AttachmentCache,
 ) -> Option<ChatAction> {
+    let t = active_theme();
     let mut act = None;
     let ts = format_local_hhmm(sent_at_unix_ms);
     let card_hov_id = ui.id().with(("att_card_hov", msg_id));
-    let max_bubble_w = (feed_w * 0.70).clamp(200.0, 580.0);
+    let max_bubble_w = (feed_w * 0.68).clamp(200.0, 580.0);
     let max_inner_w = (max_bubble_w - 24.0).max(160.0);
 
     let cached_opt = attachment_cache.get(attachment.transfer_id);
@@ -1062,7 +1142,7 @@ fn render_attachment_card(
             .layout_no_wrap(
                 format_display_text(sender_name),
                 egui::FontId::proportional(12.5),
-                TEXT_PRIMARY,
+                t.text_primary,
             )
             .size()
             .x
@@ -1070,8 +1150,19 @@ fn render_attachment_card(
         content_w = content_w.max(name_w).min(max_inner_w);
     }
 
+    let bubble_fg = if is_self {
+        t.bubble_own_text
+    } else {
+        t.bubble_peer_text
+    };
+    let bubble_sub = if is_self {
+        t.bubble_own_ts
+    } else {
+        t.text_secondary
+    };
+
     let mut open_preview = false;
-    let delete_clicked = render_bubble_row(
+    let (delete_clicked, _) = render_bubble_row(
         ui,
         card_hov_id,
         feed_w,
@@ -1093,12 +1184,12 @@ fn render_attachment_card(
                     RichText::new(&attachment.file_name)
                         .size(12.5)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(bubble_fg),
                 );
                 ui.add_space(4.0);
                 ui.add(
                     egui::ProgressBar::new(frac)
-                        .fill(ACCENT_EMERALD)
+                        .fill(t.accent_voice)
                         .text(format!("{} / {}", format_bytes(done), format_bytes(total))),
                 );
             } else if let Some(ref tex) = image_tex {
@@ -1129,7 +1220,7 @@ fn render_attachment_card(
                             format_bytes(attachment.size_bytes)
                         ))
                         .size(11.0)
-                        .color(TEXT_SECONDARY),
+                        .color(bubble_sub),
                     );
                     if ui.small_button("Save As...").clicked() {
                         act = Some(ChatAction::SaveAttachmentAs(attachment.transfer_id));
@@ -1139,7 +1230,11 @@ fn render_attachment_card(
                 ui.horizontal(|ui| {
                     let (icon_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    draw_file_icon(ui.painter(), icon_rect, ACCENT_CYAN);
+                    draw_file_icon(
+                        ui.painter(),
+                        icon_rect,
+                        if is_self { bubble_fg } else { t.accent },
+                    );
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.set_max_width((content_w - 118.0).max(80.0));
@@ -1148,24 +1243,34 @@ fn render_attachment_card(
                                 RichText::new(&attachment.file_name)
                                     .size(12.5)
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(bubble_fg),
                             )
                             .truncate(),
                         );
                         ui.label(
                             RichText::new(format_bytes(attachment.size_bytes))
                                 .size(11.0)
-                                .color(TEXT_SECONDARY),
+                                .color(bubble_sub),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let btn_fill = if is_self && t.is_light {
+                            Color32::WHITE
+                        } else {
+                            t.accent
+                        };
+                        let btn_fg = if is_self && t.is_light {
+                            t.accent
+                        } else {
+                            t.on_accent_text
+                        };
                         let save_btn = egui::Button::new(
                             RichText::new("Save As...")
                                 .size(11.5)
                                 .strong()
-                                .color(BG_MAIN),
+                                .color(btn_fg),
                         )
-                        .fill(ACCENT_CYAN)
+                        .fill(btn_fill)
                         .rounding(Rounding::same(6.0));
                         if ui.add(save_btn).clicked() {
                             act = Some(ChatAction::SaveAttachmentAs(attachment.transfer_id));
@@ -1181,7 +1286,7 @@ fn render_attachment_card(
                     ))
                     .size(11.5)
                     .italics()
-                    .color(TEXT_SECONDARY),
+                    .color(bubble_sub),
                 );
             }
         },
@@ -1209,26 +1314,62 @@ fn render_chat_message_card(
     sent_at_unix_ms: u64,
     feed_w: f32,
 ) -> bool {
+    render_chat_message_card_with_rect(
+        ui,
+        msg_id,
+        is_self,
+        sender_name,
+        is_host,
+        can_delete,
+        grouped,
+        text,
+        sent_at_unix_ms,
+        feed_w,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_message_card_with_rect(
+    ui: &mut egui::Ui,
+    msg_id: u64,
+    is_self: bool,
+    sender_name: &str,
+    is_host: bool,
+    can_delete: bool,
+    grouped: bool,
+    text: &str,
+    sent_at_unix_ms: u64,
+    feed_w: f32,
+) -> (bool, Rect) {
+    let t = active_theme();
+    let is_rtl = contains_arabic_or_persian(text);
     let shaped_body = format_display_text(text);
     let ts = format_local_hhmm(sent_at_unix_ms);
     let card_hov_id = ui.id().with(("msg_card_hov", msg_id));
 
-    let max_bubble_w = (feed_w * 0.70).clamp(180.0, 620.0);
-    let max_inner_w = (max_bubble_w - 24.0).max(120.0);
+    let max_bubble_w = (feed_w * 0.68).clamp(180.0, 620.0);
+    let min_inner_w = 48.0_f32;
+    let max_inner_w = (max_bubble_w - 24.0).max(min_inner_w);
 
+    let body_fg = if is_self {
+        t.bubble_own_text
+    } else {
+        t.bubble_peer_text
+    };
     let body_w = ui
         .painter()
         .layout(
             shaped_body.clone(),
             egui::FontId::proportional(13.0),
-            TEXT_PRIMARY,
+            body_fg,
             max_inner_w,
         )
         .size()
         .x;
     let ts_w = ui
         .painter()
-        .layout_no_wrap(ts.clone(), egui::FontId::proportional(10.0), TEXT_MUTED)
+        .layout_no_wrap(ts.clone(), egui::FontId::proportional(10.0), t.text_muted)
         .size()
         .x;
     let hdr_w = if !is_self && !grouped {
@@ -1236,7 +1377,7 @@ fn render_chat_message_card(
             .layout_no_wrap(
                 format_display_text(sender_name),
                 egui::FontId::proportional(12.5),
-                TEXT_PRIMARY,
+                t.text_primary,
             )
             .size()
             .x
@@ -1245,7 +1386,8 @@ fn render_chat_message_card(
         0.0
     };
 
-    let content_w = (body_w.max(ts_w + 8.0).max(hdr_w) + 6.0).clamp(56.0, max_inner_w);
+    let content_w = (body_w.max(ts_w + 8.0).max(hdr_w) + 6.0).clamp(min_inner_w, max_inner_w);
+    let body_align = if is_rtl { Align::Max } else { Align::Min };
 
     render_bubble_row(
         ui,
@@ -1259,15 +1401,20 @@ fn render_chat_message_card(
         &ts,
         content_w,
         |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&shaped_body)
-                        .size(13.0)
-                        .color(TEXT_PRIMARY),
-                )
-                .selectable(true)
-                .wrap(),
+            let mut job = egui::text::LayoutJob::single_section(
+                shaped_body.clone(),
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(13.0),
+                    color: body_fg,
+                    ..Default::default()
+                },
             );
+            job.wrap.max_width = content_w;
+            job.halign = if is_rtl { Align::RIGHT } else { Align::LEFT };
+            ui.with_layout(egui::Layout::top_down(body_align), |ui| {
+                ui.set_max_width(content_w);
+                ui.add(egui::Label::new(job).selectable(true).wrap());
+            });
         },
     )
 }
@@ -1461,5 +1608,155 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn bubble_layout_self_right_peer_left_compact_and_max_width() {
+        let ctx = egui::Context::default();
+        let feed_w = 800.0_f32;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(feed_w, 500.0))),
+            ..Default::default()
+        };
+
+        let mut self_short_rect = Rect::NOTHING;
+        let mut peer_short_rect = Rect::NOTHING;
+        let mut self_long_rect = Rect::NOTHING;
+        let mut self_persian_rect = Rect::NOTHING;
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                self_short_rect = render_chat_message_card_with_rect(
+                    ui,
+                    1001,
+                    true,
+                    "Me",
+                    true,
+                    true,
+                    false,
+                    "hello",
+                    1_700_000_000_000,
+                    feed_w,
+                )
+                .1;
+                peer_short_rect = render_chat_message_card_with_rect(
+                    ui,
+                    1002,
+                    false,
+                    "Peer",
+                    false,
+                    true,
+                    false,
+                    "hi",
+                    1_700_000_010_000,
+                    feed_w,
+                )
+                .1;
+                self_long_rect = render_chat_message_card_with_rect(
+                    ui,
+                    1003,
+                    true,
+                    "Me",
+                    true,
+                    true,
+                    false,
+                    "This is a much longer multi-line chat message designed to verify that wrapping respects the 68 percent maximum width rule without stretching across the full chat pane.",
+                    1_700_000_020_000,
+                    feed_w,
+                )
+                .1;
+                self_persian_rect = render_chat_message_card_with_rect(
+                    ui,
+                    1004,
+                    true,
+                    "Me",
+                    true,
+                    true,
+                    false,
+                    "سلام بچه‌ها، صدا چطوره؟",
+                    1_700_000_030_000,
+                    feed_w,
+                )
+                .1;
+            });
+        });
+
+        // Short own "hello": compact (>= 72px, < 160px) and right-aligned
+        assert!(self_short_rect.width() >= 71.0 && self_short_rect.width() < 160.0);
+        assert!(self_short_rect.left() > feed_w * 0.65);
+        assert!(self_short_rect.right() > feed_w - 40.0);
+
+        // Short peer "hi": compact and left-aligned
+        assert!(peer_short_rect.width() >= 71.0 && peer_short_rect.width() < 160.0);
+        assert!(peer_short_rect.left() < 70.0);
+
+        // Long own message: capped at 68% max width and right-aligned
+        let max_allowed = feed_w * 0.68 + 2.0;
+        assert!(self_long_rect.width() <= max_allowed);
+        assert!(self_long_rect.right() > feed_w - 40.0);
+
+        // Persian message: compact and right-aligned for self
+        assert!(self_persian_rect.width() <= max_allowed);
+        assert!(self_persian_rect.left() > feed_w * 0.50);
+    }
+
+    #[test]
+    fn persian_input_galley_stays_in_positive_bounds_and_visible() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_fonts(&ctx);
+        for theme_id in crate::config::ThemeId::ALL {
+            crate::ui::theme::set_active_theme(theme_id);
+            crate::ui::theme::apply_theme(&ctx, crate::ui::theme::active_theme());
+            let mut draft = "سلام، خوبی؟".to_string();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let t = crate::ui::theme::active_theme();
+                    let draft_is_rtl = contains_arabic_or_persian(&draft);
+                    let mut persian_layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
+                        let shaped = format_editor_text(string);
+                        let mut job = egui::text::LayoutJob::single_section(
+                            shaped,
+                            egui::TextFormat {
+                                font_id: egui::TextStyle::Body.resolve(ui.style()),
+                                color: t.text_primary,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap.max_width = f32::INFINITY;
+                        ui.fonts(|f| f.layout_job(job))
+                    };
+                    let output = egui::TextEdit::singleline(&mut draft)
+                        .desired_width(400.0)
+                        .horizontal_align(if draft_is_rtl {
+                            Align::RIGHT
+                        } else {
+                            Align::LEFT
+                        })
+                        .layouter(&mut persian_layouter)
+                        .show(ui);
+
+                    assert_eq!(output.galley.rows.len(), 1);
+                    assert!(
+                        output.galley.rect.min.x >= 0.0,
+                        "TextEdit galley must keep glyphs at x >= 0 (found {})",
+                        output.galley.rect.min.x
+                    );
+                    assert!(
+                        output.galley_pos.x >= output.text_clip_rect.left() - 1.0,
+                        "RTL TextEdit text shifted left outside clip rect: galley_pos={} clip_left={}",
+                        output.galley_pos.x,
+                        output.text_clip_rect.left()
+                    );
+                    assert!(
+                        output.galley_pos.x + output.galley.size().x
+                            <= output.text_clip_rect.right() + 2.0
+                    );
+                });
+            });
+        }
     }
 }

@@ -1,30 +1,10 @@
 use egui::{Color32, Pos2, Rect, Response, Rounding, Sense, Stroke, Ui, Vec2};
 
-// Modern Obsidian Layered Palette
-pub const BG_MAIN: Color32 = Color32::from_rgb(0x0B, 0x0F, 0x14);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x11, 0x16, 0x1F);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x17, 0x1E, 0x2A);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1D, 0x26, 0x35);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16); // rgba(255,255,255,0.06)
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEC, 0xEF);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x6B, 0x72, 0x80);
+use crate::ui::theme::active_theme;
+
 pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const DEVELOPER_URL: &str = "https://github.com/Yasin-Az";
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x14, 0xB8, 0xA6);
-pub const ACCENT_TEAL_TEXT: Color32 = Color32::from_rgb(0x5E, 0xEA, 0xD4);
-pub const ACCENT_TEAL_BG: Color32 = Color32::from_rgb(0x13, 0x32, 0x32);
-pub const LIVE_PILL_BG: Color32 = Color32::from_rgb(0x0E, 0x2C, 0x24);
-pub const HOST_BADGE_BG: Color32 = Color32::from_rgb(0x1E, 0x28, 0x1B);
-pub const HOST_BADGE_BORDER: Color32 = Color32::from_rgb(0x65, 0xA3, 0x0D);
-pub const HOST_BADGE_TEXT: Color32 = Color32::from_rgb(0xBE, 0xF2, 0x64);
 pub const CROWN_GOLD: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
-pub const DANGER_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-pub const DANGER_TINT: Color32 = Color32::from_rgba_premultiplied(35, 10, 10, 0x26);
-pub const DANGER_TINT_HOVER: Color32 = Color32::from_rgba_premultiplied(54, 15, 15, 0x3A);
-pub const DANGER_PILL_BG: Color32 = Color32::from_rgb(0x2B, 0x15, 0x1A);
-pub const AMBER_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 
 /// Decodes the embedded rounded 256x256 PNG app icon into RGBA8 pixels.
 pub fn decode_embedded_icon_rgba() -> (Vec<u8>, u32, u32) {
@@ -160,7 +140,10 @@ pub fn draw_mic_icon(painter: &egui::Painter, rect: Rect, muted: bool, color: Co
         let pad = w * 0.16;
         let p1 = Pos2::new(rect.left() + pad, rect.top() + pad);
         let p2 = Pos2::new(rect.right() - pad, rect.bottom() - pad);
-        painter.line_segment([p1, p2], Stroke::new(stroke_w * 2.1, BG_ELEVATED));
+        painter.line_segment(
+            [p1, p2],
+            Stroke::new(stroke_w * 2.1, active_theme().bg_surface),
+        );
         painter.line_segment([p1, p2], Stroke::new((stroke_w * 1.3).max(2.0), color));
     }
 }
@@ -199,7 +182,10 @@ pub fn draw_headphone_icon(painter: &egui::Painter, rect: Rect, deafened: bool, 
         let pad = w * 0.16;
         let p1 = Pos2::new(rect.left() + pad, rect.top() + pad);
         let p2 = Pos2::new(rect.right() - pad, rect.bottom() - pad);
-        painter.line_segment([p1, p2], Stroke::new(stroke_w * 2.1, BG_ELEVATED));
+        painter.line_segment(
+            [p1, p2],
+            Stroke::new(stroke_w * 2.1, active_theme().bg_surface),
+        );
         painter.line_segment([p1, p2], Stroke::new((stroke_w * 1.3).max(2.0), color));
     }
 }
@@ -269,27 +255,28 @@ pub fn draw_disconnect_icon(painter: &egui::Painter, rect: Rect, color: Color32)
 
 /// Interactive Mic toggle button with crisp rounded-square styling and red active background.
 pub fn mic_toggle_button(ui: &mut Ui, muted: bool, size: Vec2) -> Response {
+    let t = active_theme();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, border, icon_col) = if muted {
             (
                 if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 72)
+                    t.danger_pill_hover
                 } else {
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 48)
+                    t.danger_pill_bg
                 },
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)),
-                DANGER_RED,
+                Stroke::new(1.0_f32, t.danger_text),
+                t.danger_text,
             )
         } else {
             (
                 if resp.hovered() {
-                    BG_CARD_HOVER
+                    t.bg_surface_hover
                 } else {
-                    BG_ELEVATED
+                    t.bg_surface
                 },
-                Stroke::new(1.0_f32, BORDER_SUBTLE),
-                TEXT_PRIMARY,
+                Stroke::new(1.0_f32, t.border_subtle),
+                t.text_primary,
             )
         };
         ui.painter().rect(rect, Rounding::same(8.0), fill, border);
@@ -301,27 +288,24 @@ pub fn mic_toggle_button(ui: &mut Ui, muted: bool, size: Vec2) -> Response {
 
 /// Interactive Headphone toggle button with crisp rounded-square styling and amber active background.
 pub fn headphone_toggle_button(ui: &mut Ui, deafened: bool, size: Vec2) -> Response {
+    let t = active_theme();
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let (fill, border, icon_col) = if deafened {
             (
-                if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 72)
-                } else {
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 48)
-                },
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 130)),
-                AMBER_WARN,
+                t.warn_bg,
+                Stroke::new(1.0_f32, t.warn_border),
+                t.warn_text,
             )
         } else {
             (
                 if resp.hovered() {
-                    BG_CARD_HOVER
+                    t.bg_surface_hover
                 } else {
-                    BG_ELEVATED
+                    t.bg_surface
                 },
-                Stroke::new(1.0_f32, BORDER_SUBTLE),
-                TEXT_PRIMARY,
+                Stroke::new(1.0_f32, t.border_subtle),
+                t.text_primary,
             )
         };
         ui.painter().rect(rect, Rounding::same(8.0), fill, border);
@@ -333,6 +317,7 @@ pub fn headphone_toggle_button(ui: &mut Ui, deafened: bool, size: Vec2) -> Respo
 
 /// Crisp dual-sheet Copy icon for the header EkipID pill.
 pub fn draw_copy_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let t = active_theme();
     let w = rect.width().min(rect.height());
     let stroke = Stroke::new((w * 0.10).max(1.25), color);
     let back = Rect::from_min_max(
@@ -344,7 +329,7 @@ pub fn draw_copy_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         Pos2::new(rect.right() - w * 0.10, rect.bottom() - w * 0.10),
     );
     painter.rect_stroke(back, Rounding::same(2.0), stroke);
-    painter.rect_filled(front, Rounding::same(2.0), BG_ELEVATED);
+    painter.rect_filled(front, Rounding::same(2.0), t.bg_surface);
     painter.rect_stroke(front, Rounding::same(2.0), stroke);
 }
 

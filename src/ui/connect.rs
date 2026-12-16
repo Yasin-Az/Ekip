@@ -4,16 +4,10 @@ use crate::config::SavedRoom;
 use crate::net::events::SessionState;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_gear_icon, draw_win_close_icon, draw_win_minimize_icon, render_brand_logo, ACCENT_CYAN,
-    ACCENT_EMERALD, AMBER_WARN, APP_VERSION, BG_ELEVATED, BG_MAIN, BG_SIDEBAR, BORDER_SUBTLE,
-    DANGER_RED, DEVELOPER_URL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_gear_icon, draw_win_close_icon, draw_win_minimize_icon, render_brand_logo, APP_VERSION,
+    DEVELOPER_URL,
 };
-
-pub const LOGIN_BG: Color32 = Color32::from_rgb(0x0F, 0x14, 0x1C);
-const INPUT_BG: Color32 = Color32::from_rgb(0x16, 0x1C, 0x27);
-const SEGMENT_TRACK_BG: Color32 = Color32::from_rgb(0x16, 0x1C, 0x26);
-const PILL_BG: Color32 = Color32::from_rgb(0x17, 0x1E, 0x2A);
-const PILL_BG_HOVER: Color32 = Color32::from_rgb(0x1F, 0x28, 0x37);
+use crate::ui::theme::active_theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectTab {
@@ -62,14 +56,15 @@ pub fn render_connect_screen(
     saved_rooms: &[SavedRoom],
     warning_banner: Option<&str>,
 ) -> ConnectAction {
+    let t = active_theme();
     let mut action = ConnectAction::None;
 
     let available = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(available, Rounding::ZERO, LOGIN_BG);
+    ui.painter().rect_filled(available, Rounding::ZERO, t.bg_main);
     ui.painter().rect_stroke(
         available.shrink(0.5),
         Rounding::ZERO,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+        Stroke::new(1.0_f32, t.window_border),
     );
 
     let is_busy = matches!(
@@ -130,12 +125,12 @@ pub fn render_connect_screen(
                         RichText::new("Ekip")
                             .size(19.0)
                             .strong()
-                            .color(TEXT_PRIMARY),
+                            .color(t.text_primary),
                     );
                     ui.label(
                         RichText::new("Private voice & text chat")
                             .size(11.5)
-                            .color(TEXT_SECONDARY),
+                            .color(t.text_secondary),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -149,16 +144,16 @@ pub fn render_connect_screen(
                         ui.painter().rect_filled(
                             close_rect,
                             Rounding::same(6.0),
-                            Color32::from_rgba_unmultiplied(239, 68, 68, 52),
+                            t.danger_pill_hover,
                         );
                     }
                     draw_win_close_icon(
                         ui.painter(),
                         close_rect.shrink(6.5),
                         if close_hov {
-                            Color32::from_rgb(0xFE, 0xCA, 0xCA)
+                            t.danger_pill_text
                         } else {
-                            TEXT_SECONDARY
+                            t.text_secondary
                         },
                     );
                     if close_resp
@@ -174,15 +169,16 @@ pub fn render_connect_screen(
                         ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
                     let min_hov = min_resp.hovered();
                     if min_hov {
-                        ui.painter().rect_filled(min_rect, Rounding::same(6.0), PILL_BG_HOVER);
+                        ui.painter()
+                            .rect_filled(min_rect, Rounding::same(6.0), t.bg_surface_hover);
                     }
                     draw_win_minimize_icon(
                         ui.painter(),
                         min_rect.shrink(6.5),
                         if min_hov {
-                            TEXT_PRIMARY
+                            t.text_primary
                         } else {
-                            TEXT_SECONDARY
+                            t.text_secondary
                         },
                     );
                     if min_resp
@@ -200,15 +196,16 @@ pub fn render_connect_screen(
                         ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
                     let gear_hov = gear_resp.hovered();
                     if gear_hov {
-                        ui.painter().rect_filled(gear_rect, Rounding::same(6.0), PILL_BG_HOVER);
+                        ui.painter()
+                            .rect_filled(gear_rect, Rounding::same(6.0), t.bg_surface_hover);
                     }
                     draw_gear_icon(
                         ui.painter(),
                         gear_rect.shrink(5.5),
                         if gear_hov {
-                            TEXT_PRIMARY
+                            t.text_primary
                         } else {
-                            TEXT_SECONDARY
+                            t.text_secondary
                         },
                     );
                     if gear_resp
@@ -224,22 +221,34 @@ pub fn render_connect_screen(
             if let Some(warn_msg) = warning_banner {
                 ui.add_space(10.0);
                 egui::Frame::none()
-                    .fill(Color32::from_rgba_premultiplied(38, 25, 4, 48))
-                    .stroke(Stroke::new(1.0_f32, AMBER_WARN))
+                    .fill(t.warn_bg)
+                    .stroke(Stroke::new(1.0_f32, t.warn_border))
                     .rounding(Rounding::same(6.0))
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(warn_msg).size(11.5).color(AMBER_WARN));
+                        ui.label(RichText::new(warn_msg).size(11.5).color(t.warn_text));
                     });
             }
 
-            ui.add_space(16.0);
+            ui.add_space(12.0);
+
+            // Center login form vertically inside remaining area when it fits comfortably
+            let est_form_h = 330.0
+                + if form.tab == ConnectTab::Join && !saved_rooms.is_empty() {
+                    62.0
+                } else {
+                    0.0
+                }
+                + if form.status_error.is_some() { 26.0 } else { 0.0 };
+            let avail_form_h = ui.available_height();
+            let center_pad = ((avail_form_h - est_form_h) * 0.36).clamp(4.0, 48.0);
 
             egui::ScrollArea::vertical()
                 .id_salt("connect_form_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(content_rect.width());
+                    ui.add_space(center_pad);
 
                     ui.add_enabled_ui(!is_busy, |ui| {
                         // Sleek segmented control with centered text inside both tabs
@@ -249,13 +258,13 @@ pub fn render_connect_screen(
 
                         // Username
                         field_label(ui, "Username");
-                        let name_edit = egui::TextEdit::singleline(username)
-                            .hint_text("Enter username")
-                            .char_limit(24)
-                            .margin(egui::Margin::symmetric(10.0, 7.0))
-                            .desired_width(f32::INFINITY);
-                        let name_resp = ui.add_sized([ui.available_width(), 32.0], name_edit);
-                        if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if render_singleline_input(
+                            ui,
+                            "login_username_focused",
+                            username,
+                            "Enter username",
+                            24,
+                        ) {
                             action = trigger_submit(username, form);
                         }
 
@@ -274,30 +283,25 @@ pub fn render_connect_screen(
                         match form.tab {
                             ConnectTab::Join => {
                                 field_label(ui, "EkipID");
-                                let code_edit = egui::TextEdit::singleline(&mut form.room_code)
-                                    .hint_text("ekip1:<id>[@<relay>]")
-                                    .margin(egui::Margin::symmetric(10.0, 7.0))
-                                    .desired_width(f32::INFINITY);
-                                let code_resp =
-                                    ui.add_sized([ui.available_width(), 32.0], code_edit);
-                                if code_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
+                                if render_singleline_input(
+                                    ui,
+                                    "login_ekipid_focused",
+                                    &mut form.room_code,
+                                    "ekip1:<id>[@<relay>]",
+                                    256,
+                                ) {
                                     action = trigger_submit(username, form);
                                 }
                             }
                             ConnectTab::Host => {
                                 field_label(ui, "Room Name");
-                                let room_edit = egui::TextEdit::singleline(&mut form.room_name)
-                                    .hint_text("Room name (optional)")
-                                    .char_limit(32)
-                                    .margin(egui::Margin::symmetric(10.0, 7.0))
-                                    .desired_width(f32::INFINITY);
-                                let room_resp =
-                                    ui.add_sized([ui.available_width(), 32.0], room_edit);
-                                if room_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
+                                if render_singleline_input(
+                                    ui,
+                                    "login_roomname_focused",
+                                    &mut form.room_name,
+                                    "Room name (optional)",
+                                    32,
+                                ) {
                                     action = trigger_submit(username, form);
                                 }
                             }
@@ -317,7 +321,7 @@ pub fn render_connect_screen(
 
                     if let Some(err) = &form.status_error {
                         ui.add_space(10.0);
-                        ui.label(RichText::new(err).size(12.0).color(DANGER_RED));
+                        ui.label(RichText::new(err).size(12.0).color(t.danger_text));
                     }
 
                     ui.add_space(16.0);
@@ -344,8 +348,8 @@ pub fn render_connect_screen(
                             .request_repaint_after(std::time::Duration::from_millis(350));
 
                         egui::Frame::none()
-                            .fill(BG_SIDEBAR)
-                            .stroke(Stroke::new(1.0_f32, ACCENT_CYAN))
+                            .fill(t.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, t.accent))
                             .rounding(Rounding::same(8.0))
                             .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                             .show(ui, |ui| {
@@ -354,7 +358,7 @@ pub fn render_connect_screen(
                                     ui.label(
                                         RichText::new(status_text)
                                             .size(12.5)
-                                            .color(ACCENT_CYAN),
+                                            .color(t.accent),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui
@@ -362,7 +366,7 @@ pub fn render_connect_screen(
                                                 egui::Button::new(
                                                     RichText::new("Cancel")
                                                         .size(12.0)
-                                                        .color(TEXT_PRIMARY),
+                                                        .color(t.text_primary),
                                                 )
                                                 .rounding(Rounding::same(6.0)),
                                             )
@@ -383,11 +387,11 @@ pub fn render_connect_screen(
                             egui::Sense::click(),
                         );
                         let cta_fill = if cta_resp.is_pointer_button_down_on() {
-                            Color32::from_rgb(0x0E, 0x9F, 0x90)
+                            t.accent_active
                         } else if cta_resp.hovered() {
-                            Color32::from_rgb(0x1D, 0xCE, 0xBA)
+                            t.accent_hover
                         } else {
-                            ACCENT_CYAN
+                            t.accent
                         };
                         ui.painter()
                             .rect_filled(cta_rect, Rounding::same(8.0), cta_fill);
@@ -395,7 +399,7 @@ pub fn render_connect_screen(
                             RichText::new(cta_label)
                                 .size(14.0)
                                 .strong()
-                                .color(BG_MAIN),
+                                .color(t.on_accent_text),
                         )
                         .into_galley(
                             ui,
@@ -409,7 +413,7 @@ pub fn render_connect_screen(
                                 cta_rect.center().y - cta_galley.size().y * 0.5,
                             ),
                             cta_galley,
-                            BG_MAIN,
+                            t.on_accent_text,
                         );
 
                         if cta_resp
@@ -438,11 +442,11 @@ pub fn render_connect_screen(
                 ui.label(
                     RichText::new(format!("{APP_VERSION}  ·  Built by"))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(t.text_muted),
                 );
                 let link_id = ui.id().with("lobby_dev_credit");
                 let hov = ui.memory(|m| m.data.get_temp::<bool>(link_id).unwrap_or(false));
-                let col = if hov { ACCENT_CYAN } else { TEXT_MUTED };
+                let col = if hov { t.accent } else { t.text_muted };
                 let mut rt = RichText::new("Yasin").size(11.5).color(col);
                 if hov {
                     rt = rt.underline();
@@ -463,11 +467,57 @@ pub fn render_connect_screen(
 }
 
 fn field_label(ui: &mut egui::Ui, label: &str) {
-    ui.label(RichText::new(label).size(11.5).color(TEXT_MUTED));
+    ui.label(RichText::new(label).size(11.5).color(active_theme().text_muted));
     ui.add_space(4.0);
 }
 
+fn render_singleline_input(
+    ui: &mut egui::Ui,
+    focus_salt: &str,
+    value: &mut String,
+    hint: &str,
+    char_limit: usize,
+) -> bool {
+    let t = active_theme();
+    let mut submitted = false;
+    let total_w = ui.available_width();
+    let focus_id = ui.id().with(focus_salt);
+    let was_focused = ui.memory(|m| m.data.get_temp::<bool>(focus_id).unwrap_or(false));
+    let border_col = if was_focused {
+        t.accent
+    } else {
+        t.border_subtle
+    };
+
+    let mut now_focused = false;
+    egui::Frame::none()
+        .fill(t.bg_input)
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 0.0))
+        .show(ui, |ui| {
+            ui.set_width((total_w - 16.0).max(80.0));
+            ui.set_height(32.0);
+            ui.horizontal_centered(|ui| {
+                let edit_w = ui.available_width().max(60.0);
+                let edit = egui::TextEdit::singleline(value)
+                    .hint_text(RichText::new(hint).color(t.text_muted))
+                    .frame(false)
+                    .char_limit(char_limit)
+                    .desired_width(edit_w);
+                let resp = ui.add_sized([edit_w, 26.0], edit);
+                now_focused = resp.has_focus();
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submitted = true;
+                }
+            });
+        });
+    ui.memory_mut(|m| m.data.insert_temp(focus_id, now_focused));
+    submitted
+}
+
 fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
+    let t = active_theme();
     let total_w = ui.available_width();
     let track_h = 34.0_f32;
     let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, track_h), egui::Sense::hover());
@@ -475,8 +525,8 @@ fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
     ui.painter().rect(
         track_rect,
         Rounding::same(8.0),
-        SEGMENT_TRACK_BG,
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        t.bg_sidebar,
+        Stroke::new(1.0_f32, t.border_subtle),
     );
 
     let pad = 3.0_f32;
@@ -503,9 +553,9 @@ fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
             .interact(rect, ui.id().with(id_salt), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let fill = if active {
-            ACCENT_CYAN
+            t.accent
         } else if resp.hovered() {
-            BG_ELEVATED
+            t.bg_surface
         } else {
             Color32::TRANSPARENT
         };
@@ -513,11 +563,11 @@ fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
             ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
         }
         let text_col = if active {
-            BG_MAIN
+            t.on_accent_text
         } else if resp.hovered() {
-            TEXT_PRIMARY
+            t.text_primary
         } else {
-            TEXT_SECONDARY
+            t.text_secondary
         };
         ui.painter().text(
             rect.center(),
@@ -534,18 +584,19 @@ fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
 }
 
 fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool {
+    let t = active_theme();
     let mut submitted = false;
     let total_w = ui.available_width();
     let focus_id = ui.id().with("login_pw_focused");
     let was_focused = ui.memory(|m| m.data.get_temp::<bool>(focus_id).unwrap_or(false));
     let border_col = if was_focused {
-        ACCENT_CYAN
+        t.accent
     } else {
-        BORDER_SUBTLE
+        t.border_subtle
     };
 
     egui::Frame::none()
-        .fill(INPUT_BG)
+        .fill(t.bg_input)
         .stroke(Stroke::new(1.0_f32, border_col))
         .rounding(Rounding::same(6.0))
         .inner_margin(egui::Margin::symmetric(8.0, 0.0))
@@ -557,7 +608,7 @@ fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool
                 let edit_w = (ui.available_width() - toggle_w - 4.0).max(60.0);
                 let pw_edit = egui::TextEdit::singleline(&mut form.password)
                     .password(!form.show_password)
-                    .hint_text("Password (optional)")
+                    .hint_text(RichText::new("Password (optional)").color(t.text_muted))
                     .frame(false)
                     .desired_width(edit_w);
                 let resp = ui.add_sized([edit_w, 26.0], pw_edit);
@@ -571,7 +622,7 @@ fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool
                 let toggle_resp = ui
                     .add_sized(
                         [toggle_w, 24.0],
-                        egui::Button::new(RichText::new(toggle_txt).size(11.5).color(TEXT_SECONDARY))
+                        egui::Button::new(RichText::new(toggle_txt).size(11.5).color(t.text_secondary))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(4.0)),
@@ -592,6 +643,7 @@ fn render_recent_pills(
     form: &mut ConnectFormState,
     saved_rooms: &[SavedRoom],
 ) -> Option<ConnectAction> {
+    let t = active_theme();
     let mut action = None;
 
     egui::ScrollArea::vertical()
@@ -605,14 +657,14 @@ fn render_recent_pills(
                 for room in saved_rooms {
                     let pill_hov_id = ui.id().with(("recent_pill_hov", &room.room_code));
                     let is_hov = ui.memory(|m| m.data.get_temp::<bool>(pill_hov_id).unwrap_or(false));
-                    let fill = if is_hov { PILL_BG_HOVER } else { PILL_BG };
+                    let fill = if is_hov { t.bg_surface_hover } else { t.bg_surface };
 
                     let mut pill_hovered = false;
                     let mut remove_hovered = false;
 
                     egui::Frame::none()
                         .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, t.border_subtle))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(egui::Margin::symmetric(9.0, 4.0))
                         .show(ui, |ui| {
@@ -624,7 +676,7 @@ fn render_recent_pills(
                                 let galley = ui.painter().layout_no_wrap(
                                     label_text,
                                     font,
-                                    TEXT_PRIMARY,
+                                    t.text_primary,
                                 );
                                 let max_label_w = 150.0_f32;
                                 let text_w = galley.size().x.min(max_label_w);
@@ -639,7 +691,7 @@ fn render_recent_pills(
 
                                 // Subtle dot
                                 let dot_center = Pos2::new(main_rect.left() + 3.5, main_rect.center().y);
-                                ui.painter().circle_filled(dot_center, 2.5, ACCENT_EMERALD);
+                                ui.painter().circle_filled(dot_center, 2.5, t.accent_voice);
 
                                 // Clipped host name / fallback
                                 let text_clip = Rect::from_min_max(
@@ -652,7 +704,7 @@ fn render_recent_pills(
                                         main_rect.center().y - galley.size().y * 0.5,
                                     ),
                                     galley,
-                                    TEXT_PRIMARY,
+                                    t.text_primary,
                                 );
 
                                 let main_resp = main_resp
@@ -679,9 +731,9 @@ fn render_recent_pills(
                                 );
                                 remove_hovered = x_resp.hovered();
                                 let x_col = if remove_hovered {
-                                    TEXT_PRIMARY
+                                    t.text_primary
                                 } else {
-                                    TEXT_MUTED
+                                    t.text_muted
                                 };
                                 ui.painter().text(
                                     x_rect.center(),
@@ -802,7 +854,7 @@ mod tests {
             };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::none().fill(LOGIN_BG))
+                    .frame(egui::Frame::none().fill(active_theme().bg_main))
                     .show(ctx, |ui| {
                         let _ = render_connect_screen(
                             ui,

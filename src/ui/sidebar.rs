@@ -7,10 +7,9 @@ use crate::net::events::PeerDisplay;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
     draw_audio_waves_icon, draw_crown_icon, draw_headphone_icon, draw_mic_icon,
-    draw_sliders_icon, headphone_toggle_button, mic_toggle_button, ACCENT_CYAN, ACCENT_EMERALD,
-    ACCENT_TEAL_BG, ACCENT_TEAL_TEXT, AMBER_WARN, BG_CARD_HOVER, BG_ELEVATED, BG_SIDEBAR,
-    BORDER_SUBTLE, CROWN_GOLD, DANGER_PILL_BG, DANGER_RED, TEXT_PRIMARY, TEXT_SECONDARY,
+    draw_sliders_icon, headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
 };
+use crate::ui::theme::active_theme;
 
 #[derive(Default)]
 pub struct SidebarState {
@@ -43,16 +42,17 @@ pub fn render_sidebar(
     peers: &[PeerDisplay],
     peer_prefs: &HashMap<String, PeerAudioPref>,
 ) -> SidebarAction {
+    let t = active_theme();
     let mut action = SidebarAction::None;
 
     let rect = ui.available_rect_before_wrap();
-    ui.painter().rect_filled(rect, Rounding::ZERO, BG_SIDEBAR);
+    ui.painter().rect_filled(rect, Rounding::ZERO, t.bg_sidebar);
     ui.painter().line_segment(
         [
             Pos2::new(rect.right(), rect.top()),
             Pos2::new(rect.right(), rect.bottom()),
         ],
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, t.border_subtle),
     );
 
     let dock_h = 62.0;
@@ -70,7 +70,7 @@ pub fn render_sidebar(
                     RichText::new(format!("MEMBERS — {}", peers.len()))
                         .size(11.0)
                         .strong()
-                        .color(TEXT_SECONDARY),
+                        .color(t.text_secondary),
                 );
             });
             ui.add_space(8.0);
@@ -125,7 +125,7 @@ pub fn render_sidebar(
     );
     ui.painter().line_segment(
         [dock_rect.left_top(), dock_rect.right_top()],
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, t.border_subtle),
     );
 
     ui.allocate_new_ui(
@@ -137,14 +137,14 @@ pub fn render_sidebar(
                     ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                 let av_center = av_rect.center();
                 let ring_col = if local_speaking && !local_muted && !local_deafened {
-                    ACCENT_EMERALD
+                    t.accent_voice
                 } else {
-                    BORDER_SUBTLE
+                    t.border_subtle
                 };
                 ui.painter().circle(
                     av_center,
                     16.0,
-                    ACCENT_TEAL_BG,
+                    t.accent_bg,
                     Stroke::new(1.6_f32, ring_col),
                 );
                 let initial = local_username
@@ -158,20 +158,20 @@ pub fn render_sidebar(
                     egui::Align2::CENTER_CENTER,
                     initial,
                     egui::FontId::proportional(13.5),
-                    ACCENT_TEAL_TEXT,
+                    t.accent_text,
                 );
 
                 ui.add_space(6.0);
 
                 // Username + clean status (no bitrate suffix)
                 let (status_txt, status_col) = if local_deafened {
-                    ("Deafened", AMBER_WARN)
+                    ("Deafened", t.warn_text)
                 } else if local_muted {
-                    ("Muted", DANGER_RED)
+                    ("Muted", t.danger_text)
                 } else if local_speaking {
-                    ("Speaking", ACCENT_EMERALD)
+                    ("Speaking", t.accent_voice)
                 } else {
-                    ("Online", TEXT_SECONDARY)
+                    ("Online", t.text_secondary)
                 };
 
                 let text_w = (ui.available_width() - 116.0).clamp(44.0, 130.0);
@@ -184,7 +184,7 @@ pub fn render_sidebar(
                             RichText::new(format_display_text(local_username))
                                 .size(13.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(t.text_primary),
                         )
                         .truncate(),
                     );
@@ -204,19 +204,19 @@ pub fn render_sidebar(
                         set_rect,
                         Rounding::same(8.0),
                         if set_resp.hovered() {
-                            BG_CARD_HOVER
+                            t.bg_surface_hover
                         } else {
-                            BG_ELEVATED
+                            t.bg_surface
                         },
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        Stroke::new(1.0_f32, t.border_subtle),
                     );
                     draw_sliders_icon(
                         ui.painter(),
                         set_rect.shrink(7.5),
                         if set_resp.hovered() {
-                            TEXT_PRIMARY
+                            t.text_primary
                         } else {
-                            TEXT_SECONDARY
+                            t.text_secondary
                         },
                     );
                     if set_resp
@@ -258,6 +258,7 @@ fn render_member_card(
     pref: &PeerAudioPref,
     expanded: bool,
 ) -> (bool, bool, Option<PeerAudioPref>) {
+    let t = active_theme();
     let local_muted_by_me = pref.local_muted;
     let volume_pct = pref.volume_pct;
     let is_actively_speaking = peer.speaking && !peer.muted && !peer.deafened;
@@ -271,16 +272,16 @@ fn render_member_card(
     let was_hovered = ui.memory(|m| m.data.get_temp::<bool>(hov_id).unwrap_or(false));
 
     let card_fill = if is_actively_speaking {
-        Color32::from_rgb(0x14, 0x26, 0x22) // Subtle emerald tint
+        t.live_pill_bg
     } else if was_hovered && !is_local {
-        BG_CARD_HOVER
+        t.bg_surface_hover
     } else {
-        BG_ELEVATED
+        t.bg_surface
     };
     let card_stroke = if is_actively_speaking {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 45))
+        Stroke::new(1.0_f32, t.live_pill_border)
     } else {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
+        Stroke::new(1.0_f32, t.border_subtle)
     };
 
     let mut toggle_expand = false;
@@ -320,20 +321,20 @@ fn render_member_card(
                 };
 
                 if ui.is_rect_visible(row_rect) {
-                    // Avatar circle with crisp emerald ring when speaking
+                    // Avatar circle with crisp speaking ring
                     let av_center = Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
                     let av_r = 15.5;
                     let av_fill = if is_actively_speaking {
-                        Color32::from_rgb(0x13, 0x3A, 0x35)
+                        t.accent_bg
                     } else {
-                        Color32::from_rgb(0x25, 0x2D, 0x3C)
+                        t.bg_surface_hover
                     };
                     ui.painter().circle_filled(av_center, av_r, av_fill);
                     if is_actively_speaking {
                         ui.painter().circle_stroke(
                             av_center,
                             av_r + 2.0,
-                            Stroke::new(2.0_f32, ACCENT_EMERALD),
+                            Stroke::new(2.0_f32, t.accent_voice),
                         );
                     }
                     let initial = peer
@@ -349,9 +350,9 @@ fn render_member_card(
                         initial,
                         egui::FontId::proportional(13.0),
                         if is_actively_speaking {
-                            ACCENT_TEAL_TEXT
+                            t.accent_text
                         } else {
-                            TEXT_PRIMARY
+                            t.text_primary
                         },
                     );
 
@@ -361,28 +362,28 @@ fn render_member_card(
                         Vec2::splat(17.0),
                     );
                     if peer.deafened {
-                        draw_headphone_icon(ui.painter(), right_icon_rect, true, AMBER_WARN);
+                        draw_headphone_icon(ui.painter(), right_icon_rect, true, t.warn_text);
                     } else if peer.muted || local_muted_by_me {
                         draw_mic_icon(
                             ui.painter(),
                             right_icon_rect,
                             true,
                             if local_muted_by_me && !peer.muted {
-                                AMBER_WARN
+                                t.warn_text
                             } else {
-                                DANGER_RED
+                                t.danger_text
                             },
                         );
                     } else if is_actively_speaking {
-                        draw_audio_waves_icon(ui.painter(), right_icon_rect, ACCENT_EMERALD);
+                        draw_audio_waves_icon(ui.painter(), right_icon_rect, t.accent_voice);
                     }
 
                     // Draw Kick pill if Host
                     if let Some(ref k_resp) = kick_resp {
                         let k_fill = if k_resp.hovered() {
-                            Color32::from_rgba_unmultiplied(239, 68, 68, 72)
+                            t.danger_pill_hover
                         } else {
-                            DANGER_PILL_BG
+                            t.danger_pill_bg
                         };
                         ui.painter().rect_filled(kick_rect, Rounding::same(5.0), k_fill);
                         ui.painter().text(
@@ -390,7 +391,7 @@ fn render_member_card(
                             egui::Align2::CENTER_CENTER,
                             "Kick",
                             egui::FontId::proportional(10.5),
-                            Color32::from_rgb(0xFC, 0xA5, 0xA5),
+                            t.danger_pill_text,
                         );
                         if k_resp.clicked() {
                             kick_clicked = true;
@@ -420,7 +421,7 @@ fn render_member_card(
                     let name_galley = ui.painter().layout_no_wrap(
                         display_name,
                         egui::FontId::proportional(13.0),
-                        TEXT_PRIMARY,
+                        t.text_primary,
                     );
                     let has_sub = is_actively_speaking
                         || peer.deafened
@@ -435,7 +436,7 @@ fn render_member_card(
                     ui.painter().with_clip_rect(clip).galley(
                         Pos2::new(text_left, name_y),
                         name_galley,
-                        TEXT_PRIMARY,
+                        t.text_primary,
                     );
 
                     // Subtext row
@@ -452,28 +453,28 @@ fn render_member_card(
 
                     let (sub_text, sub_col) = if is_actively_speaking {
                         if peer.is_host {
-                            ("Speaking · Host", ACCENT_EMERALD)
+                            ("Speaking · Host", t.accent_voice)
                         } else {
-                            ("Speaking", ACCENT_EMERALD)
+                            ("Speaking", t.accent_voice)
                         }
                     } else if peer.deafened {
                         if peer.is_host {
-                            ("Deafened · Host", TEXT_SECONDARY)
+                            ("Deafened · Host", t.text_secondary)
                         } else {
-                            ("Deafened", TEXT_SECONDARY)
+                            ("Deafened", t.text_secondary)
                         }
                     } else if peer.muted || local_muted_by_me {
                         if local_muted_by_me && !peer.muted {
-                            ("Muted locally", AMBER_WARN)
+                            ("Muted locally", t.warn_text)
                         } else if peer.is_host {
-                            ("Muted · Host", TEXT_SECONDARY)
+                            ("Muted · Host", t.text_secondary)
                         } else {
-                            ("Muted", TEXT_SECONDARY)
+                            ("Muted", t.text_secondary)
                         }
                     } else if peer.is_host {
-                        ("Host", TEXT_SECONDARY)
+                        ("Host", t.text_secondary)
                     } else {
-                        ("", TEXT_SECONDARY)
+                        ("", t.text_secondary)
                     };
 
                     if !sub_text.is_empty() {
@@ -511,7 +512,7 @@ fn render_member_card(
                             Pos2::new(row_rect.left(), div_y),
                             Pos2::new(row_rect.right(), div_y),
                         ],
-                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        Stroke::new(1.0_f32, t.border_subtle),
                     );
                     ui.add_space(7.0);
 
@@ -521,14 +522,14 @@ fn render_member_card(
                             RichText::new("Volume")
                                 .size(11.5)
                                 .strong()
-                                .color(TEXT_SECONDARY),
+                                .color(t.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{}%", updated_pref.volume_pct))
                                     .size(11.5)
                                     .strong()
-                                    .color(ACCENT_CYAN),
+                                    .color(t.accent),
                             );
                         });
                     });
@@ -560,7 +561,7 @@ fn render_member_card(
 }
 
 pub fn avatar_color(name: &str) -> Color32 {
-    const PALETTE: [Color32; 8] = [
+    const DARK_PALETTE: [Color32; 8] = [
         Color32::from_rgb(0x14, 0xB8, 0xA6),
         Color32::from_rgb(0x10, 0xB9, 0x81),
         Color32::from_rgb(0x38, 0xBD, 0xF8),
@@ -570,10 +571,25 @@ pub fn avatar_color(name: &str) -> Color32 {
         Color32::from_rgb(0x60, 0xA5, 0xFA),
         Color32::from_rgb(0xFB, 0x92, 0x3C),
     ];
+    const LIGHT_PALETTE: [Color32; 8] = [
+        Color32::from_rgb(0x0F, 0x76, 0x6E),
+        Color32::from_rgb(0x04, 0x78, 0x57),
+        Color32::from_rgb(0x03, 0x69, 0xA1),
+        Color32::from_rgb(0x6D, 0x28, 0xD9),
+        Color32::from_rgb(0xBE, 0x18, 0x5D),
+        Color32::from_rgb(0xB4, 0x53, 0x09),
+        Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        Color32::from_rgb(0xC2, 0x41, 0x0C),
+    ];
     let mut h: u32 = 2166136261;
     for b in name.as_bytes() {
         h ^= *b as u32;
         h = h.wrapping_mul(16777619);
     }
-    PALETTE[(h as usize) % PALETTE.len()]
+    let palette = if active_theme().is_light {
+        &LIGHT_PALETTE
+    } else {
+        &DARK_PALETTE
+    };
+    palette[(h as usize) % palette.len()]
 }
