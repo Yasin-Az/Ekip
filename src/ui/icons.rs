@@ -545,3 +545,103 @@ pub fn draw_win_close_icon(painter: &egui::Painter, rect: Rect, color: Color32) 
         stroke,
     );
 }
+
+/// Minimal two-person group silhouette for the sidebar Members header.
+pub fn draw_users_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+
+    // Primary user (left-center)
+    let p_head = Pos2::new(c.x - w * 0.14, c.y - w * 0.17);
+    painter.circle_stroke(p_head, w * 0.14, stroke);
+    let mut arc1 = Vec::with_capacity(9);
+    for i in 0..=8 {
+        let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+        arc1.push(Pos2::new(
+            p_head.x + a.cos() * (w * 0.27),
+            c.y + w * 0.30 + a.sin() * (w * 0.22),
+        ));
+    }
+    painter.add(egui::Shape::line(arc1, stroke));
+
+    // Secondary user (right-behind)
+    let s_head = Pos2::new(c.x + w * 0.20, c.y - w * 0.20);
+    painter.circle_stroke(s_head, w * 0.11, stroke);
+    let mut arc2 = Vec::with_capacity(6);
+    for i in 2..=8 {
+        let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+        arc2.push(Pos2::new(
+            s_head.x + a.cos() * (w * 0.21),
+            c.y + w * 0.27 + a.sin() * (w * 0.17),
+        ));
+    }
+    painter.add(egui::Shape::line(arc2, stroke));
+}
+
+/// Compact chevron caret (right-pointing when collapsed, down-pointing when expanded).
+pub fn draw_chevron_icon(painter: &egui::Painter, rect: Rect, expanded: bool, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let r = (w * 0.24).max(2.6);
+    let stroke = Stroke::new((w * 0.12).max(1.3), color);
+    let pts = if expanded {
+        vec![
+            Pos2::new(c.x - r, c.y - r * 0.45),
+            Pos2::new(c.x, c.y + r * 0.55),
+            Pos2::new(c.x + r, c.y - r * 0.45),
+        ]
+    } else {
+        vec![
+            Pos2::new(c.x - r * 0.45, c.y - r),
+            Pos2::new(c.x + r * 0.55, c.y),
+            Pos2::new(c.x - r * 0.45, c.y + r),
+        ]
+    };
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Compact speaker volume icon with optional mute slash.
+pub fn draw_volume_icon(painter: &egui::Painter, rect: Rect, muted: bool, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+
+    // Speaker cone polygon
+    let cone = vec![
+        Pos2::new(c.x - w * 0.34, c.y - w * 0.13),
+        Pos2::new(c.x - w * 0.16, c.y - w * 0.13),
+        Pos2::new(c.x + w * 0.04, c.y - w * 0.30),
+        Pos2::new(c.x + w * 0.04, c.y + w * 0.30),
+        Pos2::new(c.x - w * 0.16, c.y + w * 0.13),
+        Pos2::new(c.x - w * 0.34, c.y + w * 0.13),
+    ];
+    painter.add(egui::Shape::closed_line(cone, stroke));
+
+    if muted {
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.16, c.y - w * 0.16),
+                Pos2::new(c.x + w * 0.36, c.y + w * 0.16),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x + w * 0.36, c.y - w * 0.16),
+                Pos2::new(c.x + w * 0.16, c.y + w * 0.16),
+            ],
+            stroke,
+        );
+    } else {
+        let mut wave = Vec::with_capacity(7);
+        for i in 0..=6 {
+            let a = -0.65 + (i as f32 / 6.0) * 1.3;
+            wave.push(Pos2::new(
+                c.x + w * 0.12 + a.cos() * (w * 0.19),
+                c.y + a.sin() * (w * 0.24),
+            ));
+        }
+        painter.add(egui::Shape::line(wave, stroke));
+    }
+}

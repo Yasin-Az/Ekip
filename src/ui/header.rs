@@ -178,8 +178,11 @@ pub fn render_top_header(
             );
         }
 
-        // Right side: EkipID pill, Leave Room, divider, Minimize / Maximize / Close window controls
-        let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        // Right side: EkipID pill, Leave Room, divider, Minimize / Fullscreen / Close window controls
+        let is_fullscreen = ui.ctx().input(|i| {
+            i.viewport().fullscreen.unwrap_or(false)
+                || i.viewport().maximized.unwrap_or(false)
+        });
         let mut drag_right_edge = rect.right();
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -222,7 +225,7 @@ pub fn render_top_header(
             draw_win_maximize_icon(
                 ui.painter(),
                 max_rect.shrink(7.0),
-                is_maximized,
+                is_fullscreen,
                 if max_resp.hovered() {
                     t.text_primary
                 } else {
@@ -231,7 +234,11 @@ pub fn render_top_header(
             );
             if max_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                .on_hover_text(if is_fullscreen {
+                    "Exit Fullscreen (F11)"
+                } else {
+                    "Fullscreen (F11)"
+                })
                 .clicked()
             {
                 action = HeaderAction::ToggleMaximizeWindow;
@@ -415,7 +422,9 @@ pub fn render_top_header(
                 let _ = drag_rect;
                 if drag_resp.double_clicked() {
                     action = HeaderAction::ToggleMaximizeWindow;
-                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                } else if !is_fullscreen
+                    && drag_resp.drag_started_by(egui::PointerButton::Primary)
+                {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
             }

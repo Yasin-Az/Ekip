@@ -6,8 +6,9 @@ use crate::config::{BitratePreset, PeerAudioPref};
 use crate::net::events::PeerDisplay;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_audio_waves_icon, draw_crown_icon, draw_headphone_icon, draw_mic_icon,
-    draw_sliders_icon, headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
+    draw_audio_waves_icon, draw_chevron_icon, draw_crown_icon, draw_headphone_icon,
+    draw_mic_icon, draw_sliders_icon, draw_users_icon, draw_volume_icon, headphone_toggle_button,
+    mic_toggle_button, CROWN_GOLD,
 };
 use crate::ui::theme::active_theme;
 
@@ -28,6 +29,16 @@ pub enum SidebarAction {
     },
 }
 
+fn blend_color(a: Color32, b: Color32, t_factor: f32) -> Color32 {
+    let k = t_factor.clamp(0.0, 1.0);
+    let inv = 1.0 - k;
+    Color32::from_rgb(
+        (a.r() as f32 * inv + b.r() as f32 * k).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * k).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * k).round() as u8,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     ui: &mut egui::Ui,
@@ -42,86 +53,167 @@ pub fn render_sidebar(
     peers: &[PeerDisplay],
     peer_prefs: &HashMap<String, PeerAudioPref>,
 ) -> SidebarAction {
-    let t = active_theme();
     let mut action = SidebarAction::None;
+    let t = active_theme();
 
     let rect = ui.available_rect_before_wrap();
+    let panel_w = rect.width().max(180.0);
+    let content_w = (panel_w - 1.0).max(179.0);
+    ui.set_width(panel_w);
+    ui.set_max_width(panel_w);
     ui.painter().rect_filled(rect, Rounding::ZERO, t.bg_sidebar);
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.right(), rect.top()),
-            Pos2::new(rect.right(), rect.bottom()),
-        ],
-        Stroke::new(1.0_f32, t.border_subtle),
-    );
 
     let dock_h = 62.0;
-    let list_h = (ui.available_height() - dock_h).max(80.0);
+    let list_h = (rect.height() - dock_h).max(100.0);
+    let top_rect = Rect::from_min_size(rect.min, Vec2::new(content_w, list_h));
 
-    // Top Member List Area
-    ui.allocate_ui_with_layout(
-        Vec2::new(rect.width(), list_h),
-        Layout::top_down(Align::Min),
+    // Top section: Redesigned Members header + Scrollable Member Cards
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(top_rect)
+            .layout(Layout::top_down(Align::Min)),
         |ui| {
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(format!("MEMBERS — {}", peers.len()))
-                        .size(11.0)
-                        .strong()
-                        .color(t.text_secondary),
+            ui.set_clip_rect(top_rect);
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+
+            // Polished Members Section Header: [Users Icon] Members   [N online pill]
+            let header_h = 42.0;
+            let (hdr_rect, _) =
+                ui.allocate_exact_size(Vec2::new(content_w, header_h), Sense::hover());
+            if ui.is_rect_visible(hdr_rect) {
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(hdr_rect.left() + 20.0, hdr_rect.center().y),
+                    Vec2::splat(14.5),
                 );
-            });
-            ui.add_space(8.0);
+                draw_users_icon(ui.painter(), icon_rect, t.text_muted);
 
-            egui::ScrollArea::vertical()
-                .id_salt("member_list_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for peer in peers {
-                        let is_local = peer.peer_id == local_peer_id;
-                        let pref = peer_prefs
-                            .get(&peer.endpoint_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        let expanded = !is_local
-                            && sidebar.selected_peer_endpoint_id.as_deref()
-                                == Some(peer.endpoint_id.as_str());
+                let title_galley = ui.painter().layout_no_wrap(
+                    "Members".to_string(),
+                    egui::FontId::proportional(13.0),
+                    t.text_primary,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        hdr_rect.left() + 33.0,
+                        hdr_rect.center().y - title_galley.size().y * 0.5,
+                    ),
+                    title_galley,
+                    t.text_primary,
+                );
 
-                        let (toggle_expand, kick_clicked, updated_pref) = render_member_card(
-                            ui,
-                            peer,
-                            is_local,
-                            is_local_host && !is_local && !peer.is_host,
-                            &pref,
-                            expanded,
-                        );
-                        if kick_clicked {
-                            action = SidebarAction::KickPeer(peer.peer_id);
-                        } else if let Some(new_pref) = updated_pref {
-                            action = SidebarAction::UpdatePeerPref {
-                                endpoint_id: peer.endpoint_id.clone(),
-                                pref: new_pref,
-                            };
-                        } else if toggle_expand && !is_local {
-                            if expanded {
-                                sidebar.selected_peer_endpoint_id = None;
-                            } else {
-                                sidebar.selected_peer_endpoint_id = Some(peer.endpoint_id.clone());
+                let badge_label = if peers.is_empty() {
+                    "0".to_string()
+                } else {
+                    format!("{} online", peers.len())
+                };
+                let badge_galley = ui.painter().layout_no_wrap(
+                    badge_label,
+                    egui::FontId::proportional(10.5),
+                    t.accent_text,
+                );
+                let pill_w = badge_galley.size().x + 14.0;
+                let pill_h = 20.0;
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(hdr_rect.right() - 12.0 - pill_w, hdr_rect.center().y - pill_h * 0.5),
+                    Vec2::new(pill_w, pill_h),
+                );
+                ui.painter().rect(
+                    pill_rect,
+                    Rounding::same(10.0),
+                    t.accent_bg,
+                    Stroke::new(1.0_f32, t.live_pill_border),
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        pill_rect.center().x - badge_galley.size().x * 0.5,
+                        pill_rect.center().y - badge_galley.size().y * 0.5,
+                    ),
+                    badge_galley,
+                    t.accent_text,
+                );
+
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hdr_rect.left(), hdr_rect.bottom() - 0.5),
+                        Pos2::new(hdr_rect.right(), hdr_rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border_subtle),
+                );
+            }
+
+            let scroll_h = (top_rect.bottom() - hdr_rect.bottom()).max(40.0);
+            let scroll_rect = Rect::from_min_size(
+                Pos2::new(top_rect.left(), hdr_rect.bottom()),
+                Vec2::new(content_w, scroll_h),
+            );
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(scroll_rect)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| {
+                    ui.set_clip_rect(scroll_rect);
+                    ui.set_max_width(content_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("member_list_scroll")
+                        .max_width(content_w)
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width().min(content_w));
+                            ui.add_space(10.0);
+                            ui.spacing_mut().item_spacing.y = 8.0;
+
+                            let scroll_w = ui.available_width().min(content_w);
+                            for peer in peers {
+                                let is_local = peer.peer_id == local_peer_id;
+                                let pref = peer_prefs
+                                    .get(&peer.endpoint_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let expanded = !is_local
+                                    && !peer.endpoint_id.is_empty()
+                                    && sidebar.selected_peer_endpoint_id.as_deref()
+                                        == Some(peer.endpoint_id.as_str());
+
+                                let (toggle_expand, kick_clicked, updated_pref) =
+                                    render_member_card(
+                                        ui,
+                                        scroll_w,
+                                        peer,
+                                        is_local,
+                                        is_local_host && !is_local && !peer.is_host,
+                                        &pref,
+                                        expanded,
+                                    );
+
+                                if kick_clicked {
+                                    action = SidebarAction::KickPeer(peer.peer_id);
+                                } else if let Some(new_pref) = updated_pref {
+                                    action = SidebarAction::UpdatePeerPref {
+                                        endpoint_id: peer.endpoint_id.clone(),
+                                        pref: new_pref,
+                                    };
+                                } else if toggle_expand && !is_local {
+                                    if expanded {
+                                        sidebar.selected_peer_endpoint_id = None;
+                                    } else {
+                                        sidebar.selected_peer_endpoint_id =
+                                            Some(peer.endpoint_id.clone());
+                                    }
+                                }
                             }
-                        }
-                    }
-                    ui.add_space(6.0);
-                });
+                            ui.add_space(8.0);
+                        });
+                },
+            );
         },
     );
 
-    // Bottom-Left User Dock
+    // Bottom-Left User Dock (flush with sidebar width)
     let dock_rect = Rect::from_min_max(
         Pos2::new(rect.left(), rect.bottom() - dock_h),
-        Pos2::new(rect.right(), rect.bottom()),
+        Pos2::new(rect.left() + content_w, rect.bottom()),
     );
     ui.painter().line_segment(
         [dock_rect.left_top(), dock_rect.right_top()],
@@ -131,22 +223,27 @@ pub fn render_sidebar(
     ui.allocate_new_ui(
         egui::UiBuilder::new().max_rect(dock_rect.shrink2(Vec2::new(12.0, 12.0))),
         |ui| {
+            ui.set_clip_rect(dock_rect);
             ui.horizontal_centered(|ui| {
-                // Local avatar
+                // My circular avatar + speaking ring
                 let (av_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                 let av_center = av_rect.center();
-                let ring_col = if local_speaking && !local_muted && !local_deafened {
-                    t.accent_voice
+                let av_color = avatar_color(local_username);
+                if local_speaking && !local_muted && !local_deafened {
+                    ui.painter().circle_stroke(
+                        av_center,
+                        16.5,
+                        Stroke::new(2.0_f32, t.accent_voice),
+                    );
                 } else {
-                    t.border_subtle
-                };
-                ui.painter().circle(
-                    av_center,
-                    16.0,
-                    t.accent_bg,
-                    Stroke::new(1.6_f32, ring_col),
-                );
+                    ui.painter().circle_stroke(
+                        av_center,
+                        16.0,
+                        Stroke::new(1.0_f32, t.border_subtle),
+                    );
+                }
+                ui.painter().circle_filled(av_center, 14.0, av_color);
                 let initial = local_username
                     .chars()
                     .next()
@@ -157,24 +254,24 @@ pub fn render_sidebar(
                     av_center,
                     egui::Align2::CENTER_CENTER,
                     initial,
-                    egui::FontId::proportional(13.5),
-                    t.accent_text,
+                    egui::FontId::proportional(13.0),
+                    Color32::WHITE,
                 );
 
                 ui.add_space(6.0);
 
-                // Username + clean status (no bitrate suffix)
-                let (status_txt, status_col) = if local_deafened {
-                    ("Deafened", t.warn_text)
+                // Username + live voice state (truncated cleanly inside remaining width)
+                let (status_text, status_color) = if local_deafened {
+                    ("Deafened".to_string(), t.warn_text)
                 } else if local_muted {
-                    ("Muted", t.danger_text)
+                    ("Muted".to_string(), t.danger_text)
                 } else if local_speaking {
-                    ("Speaking", t.accent_voice)
+                    ("Speaking".to_string(), t.accent_voice)
                 } else {
-                    ("Online", t.text_secondary)
+                    ("Connected".to_string(), t.text_muted)
                 };
 
-                let text_w = (ui.available_width() - 116.0).clamp(44.0, 130.0);
+                let text_w = (ui.available_width() - 114.0).clamp(44.0, 128.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
                     ui.set_max_width(text_w);
@@ -189,12 +286,16 @@ pub fn render_sidebar(
                         .truncate(),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(status_txt).size(11.0).color(status_col))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(status_text)
+                                .size(11.0)
+                                .color(status_color),
+                        )
+                        .truncate(),
                     );
                 });
 
-                // Right-aligned crisp rounded-square Mute, Deafen, Settings icon buttons
+                // Rounded-square Mute, Deafen, and Settings buttons aligned cleanly on right
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -247,11 +348,21 @@ pub fn render_sidebar(
         },
     );
 
+    // 1px crisp right-edge sidebar border separating Sidebar flush from Chat Pane
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left() + content_w + 0.5, rect.top()),
+            Pos2::new(rect.left() + content_w + 0.5, rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, t.border_subtle),
+    );
+
     action
 }
 
 fn render_member_card(
     ui: &mut egui::Ui,
+    scroll_avail_w: f32,
     peer: &PeerDisplay,
     is_local: bool,
     show_kick: bool,
@@ -259,303 +370,496 @@ fn render_member_card(
     expanded: bool,
 ) -> (bool, bool, Option<PeerAudioPref>) {
     let t = active_theme();
-    let local_muted_by_me = pref.local_muted;
-    let volume_pct = pref.volume_pct;
-    let is_actively_speaking = peer.speaking && !peer.muted && !peer.deafened;
+    let side_pad = 10.0_f32;
+    let card_w = (scroll_avail_w - side_pad * 2.0).max(150.0);
+    let inner_pad_x = 10.0_f32;
+    let inner_w = (card_w - inner_pad_x * 2.0).max(120.0);
 
-    let outer_w = ui.available_width().max(160.0);
-    let card_w = (outer_w - 24.0).max(136.0);
-    let inner_pad_x = 10.0;
-    let inner_w = (card_w - inner_pad_x * 2.0).max(116.0);
-
-    let hov_id = ui.id().with(("member_card_hov", peer.peer_id));
+    let hov_id = egui::Id::new(("member_card_hov", peer.peer_id, &peer.endpoint_id));
     let was_hovered = ui.memory(|m| m.data.get_temp::<bool>(hov_id).unwrap_or(false));
 
-    let card_fill = if is_actively_speaking {
-        t.live_pill_bg
+    let speaking_active = peer.speaking && !peer.muted && !peer.deafened;
+    let speaking_tint = blend_color(t.bg_surface, t.accent_voice, if t.is_light { 0.10 } else { 0.09 });
+    let card_fill = if expanded {
+        t.bg_surface_hover
+    } else if speaking_active {
+        speaking_tint
     } else if was_hovered && !is_local {
         t.bg_surface_hover
     } else {
         t.bg_surface
     };
-    let card_stroke = if is_actively_speaking {
-        Stroke::new(1.0_f32, t.live_pill_border)
+
+    let card_stroke = if expanded {
+        Stroke::new(1.0_f32, t.border_hover)
+    } else if speaking_active {
+        Stroke::new(1.0_f32, t.accent_voice)
+    } else if was_hovered && !is_local {
+        Stroke::new(1.0_f32, t.border_hover)
     } else {
         Stroke::new(1.0_f32, t.border_subtle)
     };
 
-    let mut toggle_expand = false;
-    let mut kick_clicked = false;
     let mut updated_pref = pref.clone();
     let mut pref_changed = false;
+    let mut toggle_expand = false;
+    let mut kick_clicked = false;
 
-    ui.horizontal(|ui| {
-        ui.set_max_width(outer_w);
-        ui.add_space(12.0);
-        egui::Frame::none()
-            .fill(card_fill)
-            .stroke(card_stroke)
-            .rounding(Rounding::same(10.0))
-            .inner_margin(egui::Margin::symmetric(inner_pad_x, 8.0))
-            .show(ui, |ui| {
-                ui.set_width(inner_w);
-                ui.set_max_width(inner_w);
+    egui::Frame::none()
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .rounding(Rounding::same(10.0))
+        .outer_margin(egui::Margin::symmetric(side_pad, 0.0))
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
 
-                let (row_rect, row_resp) =
-                    ui.allocate_exact_size(Vec2::new(inner_w, 42.0), Sense::click());
-                ui.memory_mut(|m| m.data.insert_temp(hov_id, row_resp.hovered()));
+            // Top interactive band spans the entire upper card (including margins) so clicking
+            // anywhere on a peer's card/name/avatar toggles the inline volume drawer.
+            let (band_rect, band_resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, 54.0), Sense::click());
+            let row_rect = band_rect.shrink2(Vec2::new(inner_pad_x, 6.0));
 
-                // Interactive Kick button rect (left of status icon when Host views remote peer)
-                let kick_rect = Rect::from_center_size(
-                    Pos2::new(row_rect.right() - 44.0, row_rect.center().y),
-                    Vec2::new(34.0, 20.0),
+            let has_secondary_cue = !is_local && (peer.deafened || peer.muted || pref.local_muted || speaking_active);
+            let kick_center_x = if has_secondary_cue {
+                row_rect.right() - 48.0
+            } else {
+                row_rect.right() - 32.0
+            };
+            let kick_rect =
+                Rect::from_center_size(Pos2::new(kick_center_x, row_rect.center().y), Vec2::new(22.0, 22.0));
+            let kick_resp = if show_kick {
+                Some(ui.interact(
+                    kick_rect,
+                    egui::Id::new(("kick_peer_btn", peer.peer_id)),
+                    Sense::click(),
+                ))
+            } else {
+                None
+            };
+
+            let kick_hovered = kick_resp.as_ref().is_some_and(|r| r.hovered() || r.clicked());
+            let card_hovered = band_resp.hovered() && !kick_hovered;
+            ui.memory_mut(|m| m.data.insert_temp(hov_id, card_hovered));
+
+            if ui.is_rect_visible(row_rect) {
+                // Avatar with crisp speaking halo ring
+                let av_center = Pos2::new(row_rect.left() + 17.0, row_rect.center().y);
+                let av_color = avatar_color(&peer.username);
+                if speaking_active {
+                    let halo = Color32::from_rgba_unmultiplied(
+                        t.accent_voice.r(),
+                        t.accent_voice.g(),
+                        t.accent_voice.b(),
+                        52,
+                    );
+                    ui.painter()
+                        .circle_stroke(av_center, 17.0, Stroke::new(3.5_f32, halo));
+                    ui.painter()
+                        .circle_stroke(av_center, 16.0, Stroke::new(1.8_f32, t.accent_voice));
+                } else {
+                    ui.painter()
+                        .circle_stroke(av_center, 15.5, Stroke::new(1.0_f32, t.border_subtle));
+                }
+                ui.painter().circle_filled(av_center, 13.8, av_color);
+                let initial = peer
+                    .username
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string();
+                ui.painter().text(
+                    av_center,
+                    egui::Align2::CENTER_CENTER,
+                    initial,
+                    egui::FontId::proportional(13.0),
+                    Color32::WHITE,
                 );
-                let kick_resp = if show_kick {
-                    Some(ui.interact(
-                        kick_rect,
-                        ui.id().with(("kick_peer", peer.peer_id)),
-                        Sense::click(),
-                    ))
+
+                // Far-right audio state & clickable expand affordance
+                let right_icon_rect = Rect::from_center_size(
+                    Pos2::new(row_rect.right() - 8.0, row_rect.center().y),
+                    Vec2::splat(13.5),
+                );
+                if !is_local {
+                    let arrow_rect = if has_secondary_cue {
+                        Rect::from_center_size(
+                            Pos2::new(row_rect.right() - 25.0, row_rect.center().y),
+                            Vec2::splat(11.0),
+                        )
+                    } else {
+                        right_icon_rect
+                    };
+                    let cue_color = if expanded {
+                        t.accent_text
+                    } else if card_hovered {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    };
+
+                    if expanded || has_secondary_cue || !card_hovered {
+                        draw_chevron_icon(ui.painter(), arrow_rect, expanded, cue_color);
+                    } else {
+                        draw_volume_icon(
+                            ui.painter(),
+                            arrow_rect,
+                            pref.local_muted,
+                            t.accent_text,
+                        );
+                    }
+                }
+
+                if peer.deafened {
+                    draw_headphone_icon(ui.painter(), right_icon_rect, true, t.warn_text);
+                } else if peer.muted {
+                    draw_mic_icon(ui.painter(), right_icon_rect, true, t.danger_text);
+                } else if !is_local && pref.local_muted {
+                    draw_volume_icon(ui.painter(), right_icon_rect, true, t.danger_text);
+                } else if peer.speaking {
+                    draw_audio_waves_icon(ui.painter(), right_icon_rect, t.accent_voice);
+                }
+
+                // Host-only Kick action on remote peers
+                if let Some(k_resp) = kick_resp {
+                    let k_fill = if k_resp.hovered() {
+                        t.danger_pill_hover
+                    } else if card_hovered {
+                        t.danger_pill_bg
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let k_fg = if k_resp.hovered() || card_hovered {
+                        t.danger_pill_text
+                    } else {
+                        t.text_muted
+                    };
+                    if k_fill != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(kick_rect, Rounding::same(5.0), k_fill);
+                    }
+                    ui.painter().text(
+                        kick_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(13.5),
+                        k_fg,
+                    );
+                    if k_resp.clicked() {
+                        kick_clicked = true;
+                    }
+                    let _ = k_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Kick & ban peer from room");
+                }
+
+                // Text column bounded cleanly so long names never reach right icons or clip card
+                let text_left = row_rect.left() + 40.0;
+                let text_right = if show_kick {
+                    kick_rect.left() - 5.0
+                } else if !is_local && has_secondary_cue {
+                    row_rect.right() - 35.0
+                } else if !is_local || peer.deafened || peer.muted || peer.speaking {
+                    row_rect.right() - 22.0
+                } else {
+                    row_rect.right() - 6.0
+                }
+                .max(text_left + 32.0);
+                let text_clip = Rect::from_min_max(
+                    Pos2::new(text_left, row_rect.top()),
+                    Pos2::new(text_right, row_rect.bottom()),
+                );
+
+                // Row 2 metadata check (Host badge and/or non-trivial voice state; no redundant "Ready")
+                let status_info: Option<(String, Color32)> = if peer.deafened {
+                    Some(("Deafened".to_string(), t.warn_text))
+                } else if peer.muted {
+                    Some(("Muted".to_string(), t.danger_text))
+                } else if !is_local && pref.local_muted {
+                    Some(("Muted for me".to_string(), t.danger_text))
+                } else if peer.speaking {
+                    Some(("Speaking".to_string(), t.accent_voice))
+                } else if !is_local && pref.volume_pct != 100 {
+                    Some((format!("Vol {}%", pref.volume_pct), t.accent_text))
                 } else {
                     None
                 };
+                let has_subrow = peer.is_host || status_info.is_some();
 
-                if ui.is_rect_visible(row_rect) {
-                    // Avatar circle with crisp speaking ring
-                    let av_center = Pos2::new(row_rect.left() + 18.0, row_rect.center().y);
-                    let av_r = 15.5;
-                    let av_fill = if is_actively_speaking {
-                        t.accent_bg
-                    } else {
-                        t.bg_surface_hover
-                    };
-                    ui.painter().circle_filled(av_center, av_r, av_fill);
-                    if is_actively_speaking {
-                        ui.painter().circle_stroke(
-                            av_center,
-                            av_r + 2.0,
-                            Stroke::new(2.0_f32, t.accent_voice),
-                        );
-                    }
-                    let initial = peer
-                        .username
-                        .chars()
-                        .next()
-                        .unwrap_or('?')
-                        .to_uppercase()
-                        .to_string();
-                    ui.painter().text(
-                        av_center,
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        egui::FontId::proportional(13.0),
-                        if is_actively_speaking {
-                            t.accent_text
-                        } else {
-                            t.text_primary
-                        },
-                    );
+                // Row 1: Username (+ sleek YOU tag on self)
+                let mut name_avail_w = (text_right - text_left).max(20.0);
+                let you_tag_w = if is_local { 31.0 } else { 0.0 };
+                if is_local && name_avail_w > you_tag_w + 24.0 {
+                    name_avail_w -= you_tag_w + 5.0;
+                }
 
-                    // Right-side status icon (audio waves or muted/deafened)
-                    let right_icon_rect = Rect::from_center_size(
-                        Pos2::new(row_rect.right() - 10.0, row_rect.center().y),
-                        Vec2::splat(17.0),
-                    );
-                    if peer.deafened {
-                        draw_headphone_icon(ui.painter(), right_icon_rect, true, t.warn_text);
-                    } else if peer.muted || local_muted_by_me {
-                        draw_mic_icon(
-                            ui.painter(),
-                            right_icon_rect,
-                            true,
-                            if local_muted_by_me && !peer.muted {
-                                t.warn_text
-                            } else {
-                                t.danger_text
-                            },
+                let mut clean_name = format_display_text(&peer.username);
+                let name_font = egui::FontId::proportional(13.0);
+                let mut name_galley =
+                    ui.painter()
+                        .layout_no_wrap(clean_name.clone(), name_font.clone(), t.text_primary);
+                if name_galley.size().x > name_avail_w {
+                    while clean_name.chars().count() > 1 {
+                        clean_name.pop();
+                        let candidate = format!("{clean_name}…");
+                        let g = ui.painter().layout_no_wrap(
+                            candidate,
+                            name_font.clone(),
+                            t.text_primary,
                         );
-                    } else if is_actively_speaking {
-                        draw_audio_waves_icon(ui.painter(), right_icon_rect, t.accent_voice);
-                    }
-
-                    // Draw Kick pill if Host
-                    if let Some(ref k_resp) = kick_resp {
-                        let k_fill = if k_resp.hovered() {
-                            t.danger_pill_hover
-                        } else {
-                            t.danger_pill_bg
-                        };
-                        ui.painter().rect_filled(kick_rect, Rounding::same(5.0), k_fill);
-                        ui.painter().text(
-                            kick_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Kick",
-                            egui::FontId::proportional(10.5),
-                            t.danger_pill_text,
-                        );
-                        if k_resp.clicked() {
-                            kick_clicked = true;
+                        if g.size().x <= name_avail_w {
+                            name_galley = g;
+                            break;
                         }
                     }
+                }
+                let name_y = if has_subrow {
+                    row_rect.top() + 3.0
+                } else {
+                    row_rect.center().y - name_galley.size().y * 0.5
+                };
+                let name_end_x = text_left + name_galley.size().x;
+                ui.painter().with_clip_rect(text_clip).galley(
+                    Pos2::new(text_left, name_y),
+                    name_galley,
+                    t.text_primary,
+                );
 
-                    // Center text: Name + subtext
-                    let text_left = row_rect.left() + 42.0;
-                    let text_right = if show_kick {
-                        row_rect.right() - 66.0
-                    } else {
-                        row_rect.right() - 26.0
-                    };
-                    let clip = Rect::from_min_max(
-                        Pos2::new(text_left, row_rect.top()),
-                        Pos2::new(text_right, row_rect.bottom()),
+                if is_local && name_end_x + 5.0 + 28.0 <= text_right + 2.0 {
+                    let you_galley = ui.painter().layout_no_wrap(
+                        "YOU".to_string(),
+                        egui::FontId::proportional(8.8),
+                        t.accent_text,
                     );
+                    let badge_w = you_galley.size().x + 8.0;
+                    let badge_h = 14.5;
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(name_end_x + 5.0, name_y + 1.0),
+                        Vec2::new(badge_w, badge_h),
+                    );
+                    ui.painter().with_clip_rect(text_clip).rect(
+                        badge_rect,
+                        Rounding::same(4.0),
+                        t.accent_bg,
+                        Stroke::new(1.0_f32, t.live_pill_border),
+                    );
+                    ui.painter().with_clip_rect(text_clip).galley(
+                        Pos2::new(
+                            badge_rect.center().x - you_galley.size().x * 0.5,
+                            badge_rect.center().y - you_galley.size().y * 0.5,
+                        ),
+                        you_galley,
+                        t.accent_text,
+                    );
+                }
 
-                    let clean_peer_name = format_display_text(&peer.username);
-                    let display_name = if is_local {
-                        format!("{clean_peer_name} (YOU)")
-                    } else if volume_pct != 100 && !local_muted_by_me {
-                        format!("{clean_peer_name} ({volume_pct}%)")
-                    } else {
-                        clean_peer_name
-                    };
-                    let name_galley = ui.painter().layout_no_wrap(
-                        display_name,
-                        egui::FontId::proportional(13.0),
-                        t.text_primary,
-                    );
-                    let has_sub = is_actively_speaking
-                        || peer.deafened
-                        || peer.muted
-                        || local_muted_by_me
-                        || peer.is_host;
-                    let name_y = if has_sub {
-                        row_rect.top() + 4.0
-                    } else {
-                        row_rect.center().y - name_galley.size().y * 0.5
-                    };
-                    ui.painter().with_clip_rect(clip).galley(
-                        Pos2::new(text_left, name_y),
-                        name_galley,
-                        t.text_primary,
-                    );
-
-                    // Subtext row
-                    let mut sub_x = text_left;
+                // Row 2: Crown + HOST badge + live voice/volume state
+                if has_subrow {
                     let sub_y = row_rect.top() + 23.0;
+                    let mut cur_x = text_left;
                     if peer.is_host {
                         let crown_rect = Rect::from_min_size(
-                            Pos2::new(sub_x, sub_y + 2.0),
-                            Vec2::new(11.0, 9.0),
+                            Pos2::new(cur_x, sub_y + 2.0),
+                            Vec2::splat(10.5),
                         );
-                        draw_crown_icon(ui.painter(), crown_rect, CROWN_GOLD);
-                        sub_x += 15.0;
+                        draw_crown_icon(&ui.painter().with_clip_rect(text_clip), crown_rect, CROWN_GOLD);
+                        cur_x += 13.0;
+
+                        let host_galley = ui.painter().layout_no_wrap(
+                            "HOST".to_string(),
+                            egui::FontId::proportional(8.8),
+                            t.host_badge_text,
+                        );
+                        let h_w = host_galley.size().x + 8.0;
+                        let h_rect = Rect::from_min_size(
+                            Pos2::new(cur_x, sub_y + 0.5),
+                            Vec2::new(h_w, 14.0),
+                        );
+                        ui.painter().with_clip_rect(text_clip).rect(
+                            h_rect,
+                            Rounding::same(4.0),
+                            t.host_badge_bg,
+                            Stroke::new(1.0_f32, t.host_badge_border),
+                        );
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            Pos2::new(
+                                h_rect.center().x - host_galley.size().x * 0.5,
+                                h_rect.center().y - host_galley.size().y * 0.5,
+                            ),
+                            host_galley,
+                            t.host_badge_text,
+                        );
+                        cur_x += h_w + 5.0;
                     }
-
-                    let (sub_text, sub_col) = if is_actively_speaking {
-                        if peer.is_host {
-                            ("Speaking · Host", t.accent_voice)
-                        } else {
-                            ("Speaking", t.accent_voice)
-                        }
-                    } else if peer.deafened {
-                        if peer.is_host {
-                            ("Deafened · Host", t.text_secondary)
-                        } else {
-                            ("Deafened", t.text_secondary)
-                        }
-                    } else if peer.muted || local_muted_by_me {
-                        if local_muted_by_me && !peer.muted {
-                            ("Muted locally", t.warn_text)
-                        } else if peer.is_host {
-                            ("Muted · Host", t.text_secondary)
-                        } else {
-                            ("Muted", t.text_secondary)
-                        }
-                    } else if peer.is_host {
-                        ("Host", t.text_secondary)
-                    } else {
-                        ("", t.text_secondary)
-                    };
-
-                    if !sub_text.is_empty() {
-                        let sub_galley = ui.painter().layout_no_wrap(
-                            sub_text.to_string(),
-                            egui::FontId::proportional(11.5),
-                            sub_col,
+                    if let Some((status_txt, status_col)) = status_info {
+                        let st_galley = ui.painter().layout_no_wrap(
+                            status_txt,
+                            egui::FontId::proportional(11.0),
+                            status_col,
                         );
-                        ui.painter().with_clip_rect(clip).galley(
-                            Pos2::new(sub_x, sub_y),
-                            sub_galley,
-                            sub_col,
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            Pos2::new(cur_x, sub_y + 0.5),
+                            st_galley,
+                            status_col,
                         );
-                    }
-                }
-
-                if let Some(k_resp) = kick_resp {
-                    let _ = k_resp.on_hover_text("Kick & ban peer from room");
-                }
-                if !is_local {
-                    let resp = row_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Click to adjust volume or local mute");
-                    if (resp.clicked() || resp.secondary_clicked()) && !kick_clicked {
-                        toggle_expand = true;
                     }
                 }
+            }
 
-                // Inline per-peer volume controls rendered cleanly INSIDE this member card
-                if expanded {
-                    ui.add_space(6.0);
-                    let div_y = ui.cursor().top();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(row_rect.left(), div_y),
-                            Pos2::new(row_rect.right(), div_y),
-                        ],
-                        Stroke::new(1.0_f32, t.border_subtle),
-                    );
-                    ui.add_space(7.0);
+            if !is_local {
+                let resp = band_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to adjust peer volume or mute");
+                if (resp.clicked() || resp.secondary_clicked()) && !kick_clicked && !kick_hovered {
+                    toggle_expand = true;
+                }
+            }
 
-                    ui.spacing_mut().slider_width = (inner_w - 8.0).clamp(60.0, 176.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Volume")
-                                .size(11.5)
-                                .strong()
-                                .color(t.text_secondary),
+            // Inline per-peer audio drawer bounded strictly to `card_w` so sidebar never overflows
+            if expanded && !is_local {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin {
+                        left: inner_pad_x,
+                        right: inner_pad_x,
+                        top: 2.0,
+                        bottom: 10.0,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+
+                        let div_y = ui.cursor().top();
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(row_rect.left(), div_y),
+                                Pos2::new(row_rect.right(), div_y),
+                            ],
+                            Stroke::new(1.0_f32, t.border_subtle),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{}%", updated_pref.volume_pct))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(t.accent),
+                        ui.add_space(7.0);
+
+                        // Volume header painted on an exact-size rect (no unbounded right_to_left!)
+                        let (vol_hdr_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 16.0), Sense::hover());
+                        if ui.is_rect_visible(vol_hdr_rect) {
+                            ui.painter().text(
+                                Pos2::new(vol_hdr_rect.left(), vol_hdr_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "Volume",
+                                egui::FontId::proportional(11.5),
+                                t.text_secondary,
                             );
-                        });
-                    });
+                            let pct_col = if updated_pref.local_muted {
+                                t.danger_text
+                            } else {
+                                t.accent_text
+                            };
+                            let pct_label = if updated_pref.local_muted {
+                                format!("{}% (Muted)", updated_pref.volume_pct)
+                            } else {
+                                format!("{}%", updated_pref.volume_pct)
+                            };
+                            ui.painter().text(
+                                Pos2::new(vol_hdr_rect.right(), vol_hdr_rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                pct_label,
+                                egui::FontId::proportional(11.5),
+                                pct_col,
+                            );
+                        }
 
-                    let mut vol_f = updated_pref.volume_pct as f32;
-                    if ui
-                        .add(
+                        ui.add_space(6.0);
+                        ui.spacing_mut().slider_width = (inner_w - 14.0).clamp(60.0, 180.0);
+                        let mut vol_f = updated_pref.volume_pct as f32;
+                        let slider_resp = ui.add(
                             egui::Slider::new(&mut vol_f, 0.0..=200.0)
                                 .show_value(false)
                                 .step_by(1.0),
-                        )
-                        .changed()
-                    {
-                        updated_pref.volume_pct = vol_f.round().clamp(0.0, 200.0) as u16;
-                        pref_changed = true;
-                    }
+                        );
+                        if slider_resp.changed() {
+                            updated_pref.volume_pct = vol_f.round().clamp(0.0, 200.0) as u16;
+                            pref_changed = true;
+                        }
+                        #[cfg(test)]
+                        ui.memory_mut(|m| {
+                            m.data.insert_temp(
+                                egui::Id::new("test_last_slider_rect"),
+                                slider_resp.rect,
+                            );
+                        });
 
-                    if ui
-                        .checkbox(&mut updated_pref.local_muted, "Mute for me")
-                        .changed()
-                    {
-                        pref_changed = true;
-                    }
-                }
-            });
-    });
+                        ui.add_space(7.0);
+
+                        // Quick Mute toggle pill cleanly fitting inside `inner_w`
+                        let (mute_rect, mute_resp) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+                        #[cfg(test)]
+                        ui.memory_mut(|m| {
+                            m.data
+                                .insert_temp(egui::Id::new("test_last_mute_rect"), mute_rect);
+                        });
+                        if ui.is_rect_visible(mute_rect) {
+                            let m_fill = if updated_pref.local_muted {
+                                if mute_resp.hovered() {
+                                    t.danger_pill_hover
+                                } else {
+                                    t.danger_pill_bg
+                                }
+                            } else if mute_resp.hovered() {
+                                t.bg_surface
+                            } else {
+                                t.bg_input
+                            };
+                            let m_stroke = Stroke::new(
+                                1.0_f32,
+                                if updated_pref.local_muted {
+                                    t.danger_text
+                                } else {
+                                    t.border_subtle
+                                },
+                            );
+                            let m_fg = if updated_pref.local_muted {
+                                t.danger_pill_text
+                            } else if mute_resp.hovered() {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            };
+                            ui.painter().rect(
+                                mute_rect,
+                                Rounding::same(6.0),
+                                m_fill,
+                                m_stroke,
+                            );
+                            let v_icon = Rect::from_center_size(
+                                Pos2::new(mute_rect.left() + 14.0, mute_rect.center().y),
+                                Vec2::splat(13.0),
+                            );
+                            draw_volume_icon(ui.painter(), v_icon, updated_pref.local_muted, m_fg);
+                            ui.painter().text(
+                                Pos2::new(mute_rect.left() + 26.0, mute_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                if updated_pref.local_muted {
+                                    "Muted for me"
+                                } else {
+                                    "Mute for me"
+                                },
+                                egui::FontId::proportional(11.5),
+                                m_fg,
+                            );
+                        }
+                        if mute_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            updated_pref.local_muted = !updated_pref.local_muted;
+                            pref_changed = true;
+                        }
+                    });
+            }
+        });
 
     (toggle_expand, kick_clicked, pref_changed.then_some(updated_pref))
 }
@@ -592,4 +896,282 @@ pub fn avatar_color(name: &str) -> Color32 {
         &DARK_PALETTE
     };
     palette[(h as usize) % palette.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThemeId;
+    use crate::ui::theme::{apply_theme, set_active_theme};
+
+    fn make_peers(n: usize) -> Vec<PeerDisplay> {
+        let mut peers = vec![
+            PeerDisplay {
+                peer_id: 1,
+                endpoint_id: "ep_yasin".into(),
+                username: "Yasin".into(),
+                muted: false,
+                deafened: false,
+                is_host: true,
+                speaking: true,
+            },
+            PeerDisplay {
+                peer_id: 2,
+                endpoint_id: "ep_hinata".into(),
+                username: "Hinata".into(),
+                muted: false,
+                deafened: false,
+                is_host: false,
+                speaking: false,
+            },
+        ];
+        for idx in 3..=n {
+            peers.push(PeerDisplay {
+                peer_id: idx as u16,
+                endpoint_id: format!("ep_{idx}"),
+                username: format!("VeryLongPeerUsername_{idx}_ExceedingWidth"),
+                muted: idx % 3 == 0,
+                deafened: idx % 5 == 0,
+                is_host: false,
+                speaking: false,
+            });
+        }
+        peers
+    }
+
+    #[test]
+    fn sidebar_never_overflows_240px_and_peer_click_opens_volume_drawer() {
+        for (theme_id, is_host, num_peers) in [
+            (ThemeId::PureBlack, true, 2),
+            (ThemeId::Daylight, false, 2),
+            (ThemeId::MidnightViolet, true, 12),
+            (ThemeId::NordicFrost, true, 2),
+        ] {
+            let ctx = egui::Context::default();
+            set_active_theme(theme_id);
+            apply_theme(&ctx, active_theme());
+
+            let mut sidebar = SidebarState::default();
+            let peers = make_peers(num_peers);
+            let mut prefs = HashMap::new();
+            let local_id = if is_host { 1 } else { 2 };
+            let target_ep = if is_host { "ep_hinata" } else { "ep_yasin" };
+            // First card (Yasin) starts around y=112..166; second card (Hinata) starts around y=174..228
+            let click_pos = if is_host {
+                Pos2::new(110.0, 200.0)
+            } else {
+                Pos2::new(110.0, 140.0)
+            };
+
+            let mut saw_pref_update = false;
+            for step in 0..9 {
+                let mut events = Vec::new();
+                if step == 1 {
+                    events.push(egui::Event::PointerMoved(click_pos));
+                    events.push(egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                } else if step == 2 {
+                    events.push(egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                } else if step == 4 {
+                    // Click near right end of slider (~175% volume)
+                    let sl_rect = ctx
+                        .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_last_slider_rect")))
+                        .expect("slider rect recorded when drawer open");
+                    let sl_pos = Pos2::new(sl_rect.right() - 18.0, sl_rect.center().y);
+                    events.push(egui::Event::PointerMoved(sl_pos));
+                    events.push(egui::Event::PointerButton {
+                        pos: sl_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                } else if step == 5 {
+                    let sl_rect = ctx
+                        .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_last_slider_rect")))
+                        .unwrap();
+                    let sl_pos = Pos2::new(sl_rect.right() - 18.0, sl_rect.center().y);
+                    events.push(egui::Event::PointerButton {
+                        pos: sl_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                } else if step == 6 {
+                    // Click the "Mute for me" pill inside expanded drawer
+                    let m_rect = ctx
+                        .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_last_mute_rect")))
+                        .expect("mute pill rect recorded when drawer open");
+                    let mute_pos = m_rect.center();
+                    events.push(egui::Event::PointerMoved(mute_pos));
+                    events.push(egui::Event::PointerButton {
+                        pos: mute_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                } else if step == 7 {
+                    let m_rect = ctx
+                        .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_last_mute_rect")))
+                        .unwrap();
+                    let mute_pos = m_rect.center();
+                    events.push(egui::Event::PointerButton {
+                        pos: mute_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::TopBottomPanel::top("hdr")
+                        .exact_height(60.0)
+                        .show(ctx, |_| {});
+                    let sp = egui::SidePanel::left("ekip_sidebar")
+                        .exact_width(240.0)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::none().fill(active_theme().bg_sidebar))
+                        .show(ctx, |ui| {
+                            let act = render_sidebar(
+                                ui,
+                                &mut sidebar,
+                                local_id,
+                                if is_host { "Yasin" } else { "Hinata" },
+                                false,
+                                false,
+                                false,
+                                is_host,
+                                BitratePreset::High,
+                                &peers,
+                                &prefs,
+                            );
+                            if let SidebarAction::UpdatePeerPref { endpoint_id, pref } = act {
+                                prefs.insert(endpoint_id, pref);
+                                saw_pref_update = true;
+                            }
+                            assert!(
+                                ui.min_rect().right() <= 240.5,
+                                "{theme_id:?} step={step}: sidebar inner content overflowed 240px: {:?}",
+                                ui.min_rect()
+                            );
+                        });
+                    let cp = egui::CentralPanel::default()
+                        .frame(egui::Frame::none().fill(active_theme().bg_main))
+                        .show(ctx, |_| {});
+                    assert!(
+                        (sp.response.rect.width() - 240.0).abs() <= 0.5,
+                        "{theme_id:?} step={step}: SidePanel width drifted: {:?}",
+                        sp.response.rect
+                    );
+                    assert!(
+                        (cp.response.rect.left() - 240.0).abs() <= 0.5,
+                        "{theme_id:?} step={step}: CentralPanel shifted right (black strip): {:?}",
+                        cp.response.rect
+                    );
+                });
+
+                if step == 2 {
+                    assert_eq!(
+                        sidebar.selected_peer_endpoint_id.as_deref(),
+                        Some(target_ep),
+                        "{theme_id:?} clicking peer card must expand its volume drawer"
+                    );
+                }
+            }
+            assert!(
+                saw_pref_update,
+                "{theme_id:?} Slider and Mute-for-me inside expanded drawer must emit UpdatePeerPref"
+            );
+            assert!(
+                prefs.get(target_ep).is_some_and(|p| p.volume_pct > 120),
+                "{theme_id:?} Slider adjustment must increase peer volume_pct (>120%), got {:?}",
+                prefs.get(target_ep)
+            );
+            assert!(
+                prefs.get(target_ep).is_some_and(|p| p.local_muted),
+                "{theme_id:?} Mute-for-me must mark peer local_muted=true"
+            );
+        }
+    }
+
+    #[test]
+    fn host_kick_button_opens_kick_without_toggling_volume_drawer() {
+        let ctx = egui::Context::default();
+        set_active_theme(ThemeId::NordicFrost);
+        apply_theme(&ctx, active_theme());
+        let mut sidebar = SidebarState::default();
+        let peers = make_peers(2);
+        let prefs = HashMap::new();
+        // Hinata row_rect.right() is around 220, kick_center_x is right - 32 = 188, row center y ~ 200
+        let kick_pos = Pos2::new(188.0, 200.0);
+        let mut saw_kick = None;
+
+        for step in 0..3 {
+            let mut events = Vec::new();
+            if step == 1 {
+                events.push(egui::Event::PointerMoved(kick_pos));
+                events.push(egui::Event::PointerButton {
+                    pos: kick_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if step == 2 {
+                events.push(egui::Event::PointerButton {
+                    pos: kick_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("hdr")
+                    .exact_height(60.0)
+                    .show(ctx, |_| {});
+                egui::SidePanel::left("ekip_sidebar")
+                    .exact_width(240.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| {
+                        if let SidebarAction::KickPeer(pid) = render_sidebar(
+                            ui,
+                            &mut sidebar,
+                            1,
+                            "Yasin",
+                            false,
+                            false,
+                            false,
+                            true,
+                            BitratePreset::High,
+                            &peers,
+                            &prefs,
+                        ) {
+                            saw_kick = Some(pid);
+                        }
+                    });
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+        }
+        assert_eq!(saw_kick, Some(2));
+        assert_eq!(sidebar.selected_peer_endpoint_id, None);
+    }
 }

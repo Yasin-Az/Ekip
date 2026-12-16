@@ -177,6 +177,7 @@ pub struct EkipApp {
     in_room_view: bool,
     last_window_room_mode: bool,
     pending_initial_center: bool,
+    pending_window_recenter_frames: u8,
     is_local_host: bool,
     active_room_code: String,
     session: SessionState,
@@ -283,6 +284,7 @@ impl EkipApp {
             in_room_view: false,
             last_window_room_mode: false,
             pending_initial_center: true,
+            pending_window_recenter_frames: 0,
             is_local_host: false,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
@@ -343,10 +345,51 @@ impl EkipApp {
         }
     }
 
+    fn plan_fullscreen_toggle(is_fs: bool, is_max: bool) -> (Vec<egui::ViewportCommand>, u8) {
+        if is_fs || is_max {
+            (
+                vec![
+                    egui::ViewportCommand::Maximized(false),
+                    egui::ViewportCommand::Fullscreen(false),
+                ],
+                4,
+            )
+        } else {
+            (vec![egui::ViewportCommand::Fullscreen(true)], 0)
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let is_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let (cmds, recenter_frames) = Self::plan_fullscreen_toggle(is_fs, is_max);
+        self.pending_window_recenter_frames = recenter_frames;
+        for cmd in cmds {
+            ctx.send_viewport_cmd(cmd);
+        }
+        ctx.request_repaint();
+    }
+
     fn sync_window_mode(&mut self, ctx: &egui::Context) {
         let mode_changed = self.last_window_room_mode != self.in_room_view;
         let initial_center = self.pending_initial_center && !self.in_room_view;
-        if !mode_changed && !initial_center {
+        let viewport_fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let mut recenter_now = false;
+        if self.pending_window_recenter_frames > 0 && !mode_changed {
+            if !viewport_fs {
+                recenter_now = true;
+                self.pending_window_recenter_frames = 0;
+            } else {
+                self.pending_window_recenter_frames =
+                    self.pending_window_recenter_frames.saturating_sub(1);
+                if self.pending_window_recenter_frames == 0 {
+                    recenter_now = true;
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if !mode_changed && !initial_center && !recenter_now {
             return;
         }
         self.pending_initial_center = false;
@@ -362,7 +405,11 @@ impl EkipApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
         } else {
             if mode_changed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                if viewport_fs {
+                    self.pending_window_recenter_frames = 4;
+                }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
@@ -970,6 +1017,14 @@ impl eframe::App for EkipApp {
         self.drain_events(ctx);
         self.sync_window_mode(ctx);
 
+        let recording_bind = self.settings_modal.open
+            && (self.settings_modal.recording_ptt_bind
+                || self.settings_modal.recording_mute_bind
+                || self.settings_modal.recording_deafen_bind);
+        if self.in_room_view && !recording_bind && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.toggle_fullscreen(ctx);
+        }
+
         if let Some(save_at) = self.peer_prefs_dirty_until {
             if Instant::now() >= save_at {
                 self.peer_prefs_dirty_until = None;
@@ -1164,8 +1219,7 @@ impl eframe::App for EkipApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         HeaderAction::ToggleMaximizeWindow => {
-                            let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                            self.toggle_fullscreen(ctx);
                         }
                         HeaderAction::CloseWindow => {
                             self.request_window_close(ctx, false);
@@ -1178,6 +1232,7 @@ impl eframe::App for EkipApp {
             egui::SidePanel::left("ekip_sidebar")
                 .exact_width(240.0)
                 .resizable(false)
+                .show_separator_line(false)
                 .frame(egui::Frame::none().fill(t.bg_sidebar))
                 .show(ctx, |ui| {
                     let act = render_sidebar(
@@ -1610,7 +1665,10 @@ impl eframe::App for EkipApp {
             }
         }
 
-        if self.in_room_view && !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        let is_fs_or_max = ctx.input(|i| {
+            i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+        });
+        if self.in_room_view && !is_fs_or_max {
             let t = active_theme();
             render_frameless_resize_handles(ctx);
             ctx.layer_painter(egui::LayerId::new(
@@ -1913,5 +1971,27 @@ mod tests {
         let wa_mon2 = egui::Rect::from_min_size(egui::pos2(1920.0, 0.0), egui::vec2(1920.0, 1040.0));
         let (_, _, pos_mon2) = compute_centered_window_rect(wa_mon2, false);
         assert!(pos_mon2.x > 1920.0);
+    }
+
+    #[test]
+    fn fullscreen_toggle_covers_taskbar_and_restores_centered_window() {
+        let (enter_cmds, enter_recenter) = EkipApp::plan_fullscreen_toggle(false, false);
+        assert_eq!(enter_cmds, vec![egui::ViewportCommand::Fullscreen(true)]);
+        assert_eq!(enter_recenter, 0);
+
+        let (exit_cmds, exit_recenter) = EkipApp::plan_fullscreen_toggle(true, false);
+        assert_eq!(
+            exit_cmds,
+            vec![
+                egui::ViewportCommand::Maximized(false),
+                egui::ViewportCommand::Fullscreen(false),
+            ]
+        );
+        assert_eq!(exit_recenter, 4);
+    }
+
+    #[test]
+    fn version_string_matches_release_tag() {
+        assert_eq!(crate::ui::icons::APP_VERSION, "v1.2.0-beta");
     }
 }
