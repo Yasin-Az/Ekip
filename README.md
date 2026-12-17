@@ -72,7 +72,7 @@ Requires the Rust toolchain (`cargo`) on Windows:
 ```bash
 git clone https://github.com/Yasin-Az/Ekip.git
 cd Ekip
-cargo test --offline
+cargo test
 cargo build --release
 ```
 
