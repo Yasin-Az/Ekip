@@ -1,54 +1,89 @@
 # Ekip
 
-A small, serverless voice and text chat app for Windows, built in Rust.
+![Release](https://img.shields.io/github/v/release/Yasin-Az/Ekip?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows-blue?style=flat-square)
+![Built with](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)
 
-I made Ekip because I wanted a fast, private way to talk with friends while gaming or hanging out—without accounts, central servers, or heavy apps eating hundreds of megabytes of RAM. Just open one `.exe`, host a room, and share your `EkipID`.
+A lightweight, serverless P2P voice & text chat app for Windows — built to be fast, private, and completely install-free.
 
-<!-- Screenshots: add 1 or 2 screenshots here later, e.g. ![Ekip Room](docs/room.png) -->
+I built Ekip because most chat apps either require accounts and central servers, eat way too much RAM in the background, or feel bloated for just hopping on a quick call with friends. With Ekip, you run a single ~19.6 MB `.exe`, create a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
 
-## What it does
+---
 
-- **Serverless P2P rooms (`iroh` / QUIC):** Connect directly using an `EkipID` with TLS 1.3 encryption and live ping/connection stats.
-- **Flexible room access:** Passwords are optional. If a room has no password, new people can knock to join and the host can Accept, Accept & Trust, or Reject. Trusted peers can rejoin with one click.
-- **Clean voice pipeline:** 48 kHz Opus audio with quality presets (48 / 64 / 96 kbps), Voice Activity Detection (VAD), global Push-to-Talk, noise suppression, AGC, mic loopback test, and per-person volume sliders.
-- **Chat and file sharing:** Messenger-style chat bubbles with full Persian (RTL) support, `Ctrl+V` image pasting, drag-and-drop file sharing (up to 50 MB), fullscreen image preview, and message deletion for the host and sender.
-- **Lightweight desktop app:** Portable single-file Windows build (~6 MB), custom frameless dark UI, global Mute/Deafen hotkeys, Kick/Ban controls, and a system tray icon that changes color when you're muted or deafened.
+## What It Does
 
-## Quick start
+### Privacy & Security (No Central Server)
+- **End-to-End Encrypted Everything:** Chat messages, shared images/files, and real-time voice streams are encrypted using `X25519` key exchange and `ChaCha20-Poly1305` with ephemeral per-session keys.
+- **Session Safety Code:** Every room displays a short verification code in the header so peers can confirm nobody is sitting in the middle of the connection.
+- **Real Protocol-Level Join Approval:** For passwordless rooms (or whenever the host toggles **Require approval**), incoming peers wait at the door and receive zero encryption keys, chat messages, or audio packets until the host clicks **Accept**.
+- **Room Controls & Abuse Protection:** Room passwords are hardened with `Argon2id`, join attempts and chat spam are rate-limited, and hosts can **Lock** rooms or **Kick/Ban** peers.
+- **Memory Hygiene & Input Sanitization:** Images and network frames are strictly validated (size caps, magic bytes, resolution limits) before decoding. Session keys, passwords, and in-memory chat history are wiped from RAM (`zeroize`) when you leave a room or close the app.
 
-1. Download `ekip.exe` from the **Releases** section on GitHub.
-2. Run `ekip.exe` directly. There is no installer—it creates a local `config.toml` on first launch.
-3. Enter a username, click **Host Room**, and send your `EkipID` to your friends (or switch to **Join Room** to connect to theirs).
+### Built for Real-World Networks
+- **Automatic Host Migration:** If the host leaves or loses power/internet, the room doesn't die. The oldest remaining member deterministically takes over as the new host, everyone else reconnects in the background, room locks/ban lists carry over, and the `EkipID` updates automatically for new invites.
+- **Auto-Reconnect:** Brief internet drops don't kick you back to the login screen — Ekip keeps your chat history intact and reconnects automatically using exponential backoff.
+- **On-Demand QR Code:** A small QR button next to `EkipID` opens a high-contrast scannable modal (with a proper white quiet zone across all dark themes).
 
-> **Windows SmartScreen note:** Because this is an unsigned beta build, Windows will likely show an *"Unknown publisher"* warning the first time you open it. Click **More info → Run anyway** if you trust the release, or compile it yourself from source below.
+### Everyday Usability & Performance
+- **Single Portable Binary (~19.6 MB):** No installer, no background updater service, and no UPX/executable packers (to avoid false-positive antivirus flags).
+- **Clean Voice Pipeline:** Opus audio encoding with RNNoise (`nnnoiseless`) noise suppression, lock-free decoding, and reused hot-path buffers.
+- **Taskbar-Friendly Desktop UX:** Custom borderless window that maximizes cleanly to the Windows work area so your taskbar stays accessible without screen flicker.
+- **4 Themes & Persian/RTL Support:** Includes `Nordic Frost`, `Midnight Violet`, `Pure Black`, and `Daylight`, with cached Persian/RTL text shaping so mixed Persian/English chats render smoothly.
+- **In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with live download progress, `SHA-256` verification (`SHA256SUMS.txt`), and safe self-replacement on Windows.
 
-## A quick note on privacy
+---
 
-All traffic runs over `iroh` (QUIC with TLS 1.3), and nothing is saved on a central server—when a room ends, chat history clears from memory. Keep in mind that rooms use a peer-to-host setup (the host routes audio and messages for everyone in the room) and direct P2P connections can reveal your IP address to other members, so Ekip is meant for friends and people you actually trust.
+## Engineering & Optimization Snapshot (`v1.5.0`)
 
-## Building from source
+Before dropping the `-beta` tag, Ekip went through a dedicated optimization and security-regression pass (with no features cut):
 
-**Requirements (Windows):**
-- Rust (MSVC toolchain + Visual Studio C++ Build Tools)
-- CMake (required to build Opus)
+| Area | What Changed | Result |
+| :--- | :--- | :--- |
+| **Binary Size** | Enabled fat LTO, single codegen unit, symbol stripping, pruned unused crates/features (`rand`, `sha2`, `hex`, `thiserror`, Linux GUI backends), and losslessly compressed `icon.ico` | **~19.8% smaller** (`24.41 MiB` → `19.58 MiB`) |
+| **Idle CPU / GPU** | Gated background mic-meter repaints so the UI stops waking up ~18 times/sec when silent and idle | Near-zero idle repaint overhead |
+| **Audio & Crypto Hot Path** | Reused pre-allocated buffers in the 20ms capture/crypto loop, processed RNNoise in-place, and moved Opus decoding out of mutex locks | Lower latency & fewer per-frame allocations |
+| **Memory Footprint** | Added bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, while keeping full originals for `Save As`) | Stable RAM/VRAM in long sessions |
+| **Verification** | Audited host migration state transfer, approval-bypass edge cases, and spoofed control frames | **62 offline unit & regression tests passing** |
+
+---
+
+## Tech Stack
+
+- **Language:** Rust
+- **UI:** `egui` / `eframe` (glow renderer)
+- **Networking:** `iroh` (P2P / Relay QUIC transport)
+- **Cryptography:** `ring`, `X25519`, `ChaCha20-Poly1305`, `Argon2id`, `zeroize`
+- **Audio:** `audiopus` (Opus), RNNoise (`nnnoiseless`)
+
+---
+
+## Getting Started
+
+1. Go to the [**Latest Release**](https://github.com/Yasin-Az/Ekip/releases/latest) page.
+2. Download the `.exe` binary (you can rename it to `Ekip.exe` so future in-app updates keep your shortcuts and taskbar pins intact).
+3. Run it directly — no installation required.
+
+> **Note on Windows SmartScreen:** Because Ekip is an independent open-source project without a paid code-signing certificate, Windows may show *"Windows protected your PC"* on first launch. You can verify the binary's integrity against the `SHA256SUMS.txt` file included in every release, or build it directly from source below.
+
+### Building from Source
+
+Requires the Rust toolchain (`cargo`) on Windows:
 
 ```bash
-git clone [https://github.com/Yasin-Az/ekip.git](https://github.com/Yasin-Az/ekip.git)
-cd ekip
+git clone https://github.com/Yasin-Az/Ekip.git
+cd Ekip
+cargo test --offline
 cargo build --release
 ```
 
-The compiled executable will be at `target/release/ekip.exe`.
+---
 
-## Tech stack
+## How It Was Built (Transparency)
 
-- **Language:** Rust
-- **Networking:** `iroh` (QUIC / P2P)
-- **UI:** `eframe` / `egui`
-- **Audio:** Opus
+Ekip is a **product-led, AI-assisted engineering project**. I believe in being straightforward about how modern software gets built:
 
-## Status
+- **My Role (Product, Architecture, QA & Release):** I defined the problem, product scope, UX/UI direction, and feature roadmap; made the technical and security trade-off calls (serverless P2P architecture, deterministic host migration rules, protocol-level join approval, taskbar-friendly windowing, avoiding UPX packers, and update integrity checks); ran iterative real-world multi-peer testing; caught edge-case bugs; and managed versioning and releases.
+- **Gemini (Design & Audit Collaborator):** Used as a technical thought partner for architecture reviews, security threat modeling, optimization planning, and release documentation.
+- **Antigravity (Implementation Agent):** Used to write, refactor, and compile the Rust codebase based on detailed specifications, audit prompts, and iterative bug reports.
 
-Currently in beta (`v1.3.0-beta`). Still actively refining features and fixing bugs from real sessions with friends—feedback and bug reports are welcome.
-
-Built by [Yasin](https://github.com/Yasin-Az).
+Using this workflow allowed me to take an idea from rough prototypes to a stable, security-hardened, and optimized desktop release (`v1.5.0`) while focusing heavily on product decisions, system reliability, and real-world testing.
