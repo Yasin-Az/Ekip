@@ -801,3 +801,45 @@ pub fn draw_approval_icon(painter: &egui::Painter, rect: Rect, enabled: bool, co
         );
     }
 }
+
+/// Crisp 4-point sparkle icon for the per-peer RX Enhance toggle.
+pub fn draw_sparkle_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let outer = w * 0.44;
+    let inner = w * 0.14;
+    let pts = vec![
+        Pos2::new(c.x, c.y - outer),
+        Pos2::new(c.x + inner, c.y - inner),
+        Pos2::new(c.x + outer, c.y),
+        Pos2::new(c.x + inner, c.y + inner),
+        Pos2::new(c.x, c.y + outer),
+        Pos2::new(c.x - inner, c.y + inner),
+        Pos2::new(c.x - outer, c.y),
+        Pos2::new(c.x - inner, c.y - inner),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Minimal private whisper icon (speaker dot + tight directional arcs).
+pub fn draw_whisper_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let origin = Pos2::new(c.x - w * 0.22, c.y);
+    painter.circle_filled(origin, (w * 0.13).max(1.6), color);
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+    for r_mult in [0.28_f32, 0.48] {
+        let r = w * r_mult;
+        let steps = 7;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let t = (i as f32) / (steps as f32);
+            let angle = -0.62 + t * 1.24;
+            pts.push(Pos2::new(
+                origin.x + r * angle.cos(),
+                origin.y + r * angle.sin(),
+            ));
+        }
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}

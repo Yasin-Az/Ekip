@@ -1,6 +1,8 @@
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
-use crate::config::{AppConfig, BitratePreset, NoiseSuppressionMode, ThemeId, VoiceMode};
+use crate::config::{
+    AppConfig, BitratePreset, NoiseSuppressionMode, SpatialAudioMode, ThemeId, VoiceMode,
+};
 use crate::net::events::AudioDeviceStatus;
 use crate::protocol::file_transfer::format_bytes;
 use crate::ui::bidi::format_display_text;
@@ -46,6 +48,7 @@ pub struct SettingsModalState {
     pub hotkey_warning: Option<String>,
     pub mic_test_enabled: bool,
     pub recording_ptt_bind: bool,
+    pub recording_whisper_bind: bool,
     pub recording_mute_bind: bool,
     pub recording_deafen_bind: bool,
     pub is_local_host: bool,
@@ -65,6 +68,7 @@ impl SettingsModalState {
             hotkey_warning: None,
             mic_test_enabled: false,
             recording_ptt_bind: false,
+            recording_whisper_bind: false,
             recording_mute_bind: false,
             recording_deafen_bind: false,
             is_local_host: false,
@@ -122,6 +126,13 @@ pub fn render_settings_modal(
             }
             state.recording_ptt_bind = false;
         }
+    } else if state.recording_whisper_bind {
+        if let Some(res) = captured_ptt_bind {
+            if let Some(key_name) = res {
+                state.draft_config.audio.whisper_key = key_name;
+            }
+            state.recording_whisper_bind = false;
+        }
     }
     if state.recording_mute_bind {
         if let Some(res) = captured_global_bind.clone() {
@@ -141,8 +152,10 @@ pub fn render_settings_modal(
     }
 
     let t = active_theme();
-    let any_recording =
-        state.recording_ptt_bind || state.recording_mute_bind || state.recording_deafen_bind;
+    let any_recording = state.recording_ptt_bind
+        || state.recording_whisper_bind
+        || state.recording_mute_bind
+        || state.recording_deafen_bind;
     let mut action = SettingsAction::None;
     let screen = ctx.screen_rect();
     let (modal_w, modal_h) = if screen.width() >= 520.0 && screen.height() >= 580.0 {
@@ -703,6 +716,9 @@ pub fn render_settings_modal(
                                 .min_size(Vec2::new(bind_w, 26.0));
                                 if ui.add(rec_btn).clicked() {
                                     state.recording_ptt_bind = !state.recording_ptt_bind;
+                                    state.recording_whisper_bind = false;
+                                    state.recording_mute_bind = false;
+                                    state.recording_deafen_bind = false;
                                 }
 
                                 let preset_w = (scroll_w * 0.28).clamp(86.0, 102.0);
@@ -741,6 +757,101 @@ pub fn render_settings_modal(
                             );
                         }
                     }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Spatial Audio (3D Positioning):")
+                                .color(t.text_secondary),
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.spatial_audio,
+                            SpatialAudioMode::Off,
+                            "Off (Standard)",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.spatial_audio,
+                            SpatialAudioMode::Natural,
+                            "Natural",
+                        );
+                        ui.radio_value(
+                            &mut state.draft_config.audio.spatial_audio,
+                            SpatialAudioMode::Wide,
+                            "Wide (90/10)",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    if is_narrow {
+                        ui.label(RichText::new("Push-to-Whisper Keybind:").color(t.text_secondary));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if !is_narrow {
+                            ui.label(
+                                RichText::new("Push-to-Whisper Keybind:").color(t.text_secondary),
+                            );
+                        }
+                        let w_rec_text = if state.recording_whisper_bind {
+                            "Press key / Mouse4/5 (Esc)...".to_string()
+                        } else {
+                            format!("Bind: [ {} ]", state.draft_config.audio.whisper_key)
+                        };
+                        let w_bind_w = (scroll_w - 115.0).clamp(130.0, 170.0);
+                        let w_rec_btn = egui::Button::new(
+                            RichText::new(w_rec_text)
+                                .size(12.0)
+                                .strong()
+                                .color(if state.recording_whisper_bind {
+                                    t.warn_text
+                                } else {
+                                    t.text_primary
+                                }),
+                        )
+                        .fill(if state.recording_whisper_bind {
+                            t.warn_bg
+                        } else {
+                            t.bg_sidebar
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if state.recording_whisper_bind {
+                                t.warn_border
+                            } else {
+                                t.accent
+                            },
+                        ))
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(w_bind_w, 26.0));
+                        if ui.add(w_rec_btn).clicked() {
+                            state.recording_whisper_bind = !state.recording_whisper_bind;
+                            state.recording_ptt_bind = false;
+                            state.recording_mute_bind = false;
+                            state.recording_deafen_bind = false;
+                        }
+
+                        let w_preset_w = (scroll_w * 0.28).clamp(86.0, 102.0);
+                        egui::ComboBox::from_id_salt("settings_whisper_preset")
+                            .width(w_preset_w)
+                            .selected_text("Presets")
+                            .show_ui(ui, |ui| {
+                                for key in [
+                                    "Left Alt",
+                                    "Right Alt",
+                                    "Mouse4",
+                                    "Mouse5",
+                                    "CapsLock",
+                                    "Backtick",
+                                    "V",
+                                    "F10",
+                                ] {
+                                    ui.selectable_value(
+                                        &mut state.draft_config.audio.whisper_key,
+                                        key.to_string(),
+                                        key,
+                                    );
+                                }
+                            });
+                    });
 
                     ui.add_space(6.0);
                     ui.checkbox(
@@ -905,7 +1016,8 @@ pub fn render_settings_modal(
                          hint: &str,
                          recording: &mut bool,
                          other1: &mut bool,
-                         other2: &mut bool| {
+                         other2: &mut bool,
+                         other3: &mut bool| {
                             let lbl_text = if *recording { "Press keys..." } else { "Bind" };
                             let btn = egui::Button::new(
                                 RichText::new(lbl_text).size(11.5).color(if *recording {
@@ -930,6 +1042,7 @@ pub fn render_settings_modal(
                                         *recording = !*recording;
                                         *other1 = false;
                                         *other2 = false;
+                                        *other3 = false;
                                     }
                                 });
                             } else {
@@ -944,6 +1057,7 @@ pub fn render_settings_modal(
                                         *recording = !*recording;
                                         *other1 = false;
                                         *other2 = false;
+                                        *other3 = false;
                                     }
                                 });
                             }
@@ -957,6 +1071,7 @@ pub fn render_settings_modal(
                         &mut state.recording_mute_bind,
                         &mut state.recording_deafen_bind,
                         &mut state.recording_ptt_bind,
+                        &mut state.recording_whisper_bind,
                     );
                     ui.add_space(4.0);
                     render_hotkey_row(
@@ -967,6 +1082,7 @@ pub fn render_settings_modal(
                         &mut state.recording_deafen_bind,
                         &mut state.recording_mute_bind,
                         &mut state.recording_ptt_bind,
+                        &mut state.recording_whisper_bind,
                     );
 
                     ui.add_space(14.0);

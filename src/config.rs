@@ -53,6 +53,14 @@ pub enum VoiceMode {
     AlwaysOpen,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SpatialAudioMode {
+    #[default]
+    Off,
+    Natural,
+    Wide,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PeerAudioPref {
@@ -60,6 +68,8 @@ pub struct PeerAudioPref {
     pub volume_pct: u16,
     /// Local mute only affects playback on this machine.
     pub local_muted: bool,
+    /// Listener-side RX voice enhancement (RNNoise + Clarity EQ + Auto-Level).
+    pub enhanced: bool,
 }
 
 impl Default for PeerAudioPref {
@@ -67,8 +77,13 @@ impl Default for PeerAudioPref {
         Self {
             volume_pct: 100,
             local_muted: false,
+            enhanced: false,
         }
     }
+}
+
+fn default_whisper_key() -> String {
+    "Left Alt".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -87,6 +102,12 @@ pub struct AudioConfig {
     pub vad_threshold_db: f32,
     /// Push-to-talk key name (e.g. "V", "Left Alt", "Mouse4", "Mouse5", "CapsLock", "Backtick").
     pub ptt_key: String,
+    /// Push-to-whisper key name (default: "Left Alt", distinct from default PTT "V").
+    #[serde(default = "default_whisper_key")]
+    pub whisper_key: String,
+    /// Multi-dimensional 3D stereo seating positioning.
+    #[serde(default)]
+    pub spatial_audio: SpatialAudioMode,
     /// Play subtle soft press/release cues when Push-to-Talk activates or releases.
     pub ptt_cues_enabled: bool,
     pub sound_cues_enabled: bool,
@@ -104,6 +125,8 @@ impl Default for AudioConfig {
             agc_enabled: true,
             vad_threshold_db: -45.0,
             ptt_key: "V".to_string(),
+            whisper_key: default_whisper_key(),
+            spatial_audio: SpatialAudioMode::Off,
             ptt_cues_enabled: true,
             sound_cues_enabled: true,
         }
@@ -354,6 +377,7 @@ impl AppConfig {
             PeerAudioPref {
                 volume_pct: pref.volume_pct.min(200),
                 local_muted: pref.local_muted,
+                enhanced: pref.enhanced,
             },
         );
     }
@@ -413,6 +437,8 @@ mod tests {
         cfg.audio.mic_gain_db = 14.0;
         cfg.audio.agc_enabled = false;
         cfg.audio.voice_mode = VoiceMode::AlwaysOpen;
+        cfg.audio.whisper_key = "Mouse5".into();
+        cfg.audio.spatial_audio = SpatialAudioMode::Wide;
         cfg.audio.ptt_cues_enabled = false;
         cfg.minimize_to_tray = false;
         cfg.theme = ThemeId::MidnightViolet;
@@ -421,6 +447,7 @@ mod tests {
             PeerAudioPref {
                 volume_pct: 145,
                 local_muted: true,
+                enhanced: true,
             },
         );
         cfg.trusted_peers.push(TrustedPeer {
@@ -489,6 +516,54 @@ mod tests {
             assert_eq!(loaded.username, "Persisted");
             assert_eq!(loaded.theme, ThemeId::NordicFrost);
         }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn legacy_v151_config_missing_new_fields_deserializes_with_safe_defaults() {
+        let legacy_toml = r#"
+username = "LegacyUser"
+last_room_code = "ekip1:abc"
+remember_password = false
+minimize_to_tray = true
+theme = "nordic_frost"
+
+[audio]
+noise_suppression = "Light"
+bitrate = "High"
+voice_mode = "VoiceActivation"
+mic_gain_db = 3.0
+agc_enabled = true
+vad_threshold_db = -45.0
+ptt_key = "V"
+ptt_cues_enabled = true
+sound_cues_enabled = true
+
+[peer_prefs."node_old"]
+volume_pct = 135
+local_muted = false
+"#;
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ekip_legacy_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = temp_dir.join("config.toml");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(&path, legacy_toml).unwrap();
+
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.username, "LegacyUser");
+        assert_eq!(loaded.audio.whisper_key, "Left Alt");
+        assert_eq!(loaded.audio.spatial_audio, SpatialAudioMode::Off);
+        let pref = loaded.peer_prefs.get("node_old").expect("peer pref kept");
+        assert_eq!(pref.volume_pct, 135);
+        assert!(!pref.local_muted);
+        assert!(!pref.enhanced);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

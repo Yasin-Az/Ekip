@@ -16,6 +16,8 @@ use crate::ui::{AppHooks, HotkeyTrigger};
 struct PttMonitorState {
     mode: VoiceMode,
     ptt_key: String,
+    whisper_key: String,
+    has_whisper_target: bool,
 }
 
 pub struct DesktopHooks {
@@ -43,6 +45,8 @@ impl DesktopHooks {
         let ptt_state = Arc::new(RwLock::new(PttMonitorState {
             mode: config.audio.voice_mode,
             ptt_key: config.audio.ptt_key.clone(),
+            whisper_key: config.audio.whisper_key.clone(),
+            has_whisper_target: false,
         }));
         spawn_ptt_poll_thread(ptt_state.clone(), ui_tx, egui_ctx, shutdown);
 
@@ -175,6 +179,7 @@ impl AppHooks for DesktopHooks {
         if let Ok(mut guard) = self.ptt_state.write() {
             guard.mode = config.audio.voice_mode;
             guard.ptt_key = config.audio.ptt_key.clone();
+            guard.whisper_key = config.audio.whisper_key.clone();
         }
         self.register_from_config(config)
     }
@@ -183,6 +188,18 @@ impl AppHooks for DesktopHooks {
         if let Ok(mut guard) = self.ptt_state.write() {
             guard.mode = mode;
             guard.ptt_key = ptt_key.to_string();
+        }
+    }
+
+    fn on_whisper_config_updated(&mut self, whisper_key: &str) {
+        if let Ok(mut guard) = self.ptt_state.write() {
+            guard.whisper_key = whisper_key.to_string();
+        }
+    }
+
+    fn on_whisper_target_updated(&mut self, has_target: bool) {
+        if let Ok(mut guard) = self.ptt_state.write() {
+            guard.has_whisper_target = has_target;
         }
     }
 
@@ -413,31 +430,51 @@ fn spawn_ptt_poll_thread(
         .name("ekip-ptt-poll".into())
         .spawn(move || {
             let mut last_active = false;
+            let mut last_whisper_active = false;
             loop {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let (mode, key) = {
+                let (mode, key, whisper_key, has_whisper_target) = {
                     let guard = state.read().unwrap();
-                    (guard.mode, guard.ptt_key.clone())
+                    (
+                        guard.mode,
+                        guard.ptt_key.clone(),
+                        guard.whisper_key.clone(),
+                        guard.has_whisper_target,
+                    )
                 };
 
+                let mut fast_poll = false;
                 if mode == VoiceMode::PushToTalk {
+                    fast_poll = true;
                     let active = is_windows_vk_down(&key);
                     if active != last_active {
                         last_active = active;
                         let _ = ui_tx.try_send(UiCommand::SetPushToTalkActive { active });
                         egui_ctx.request_repaint();
                     }
-                    std::thread::sleep(Duration::from_millis(15));
-                } else {
-                    if last_active {
-                        last_active = false;
-                        let _ = ui_tx.try_send(UiCommand::SetPushToTalkActive { active: false });
+                } else if last_active {
+                    last_active = false;
+                    let _ = ui_tx.try_send(UiCommand::SetPushToTalkActive { active: false });
+                    egui_ctx.request_repaint();
+                }
+
+                if has_whisper_target {
+                    fast_poll = true;
+                    let w_active = is_windows_vk_down(&whisper_key);
+                    if w_active != last_whisper_active {
+                        last_whisper_active = w_active;
+                        let _ = ui_tx.try_send(UiCommand::SetWhisperHotkeyActive { active: w_active });
                         egui_ctx.request_repaint();
                     }
-                    std::thread::sleep(Duration::from_millis(80));
+                } else if last_whisper_active {
+                    last_whisper_active = false;
+                    let _ = ui_tx.try_send(UiCommand::SetWhisperHotkeyActive { active: false });
+                    egui_ctx.request_repaint();
                 }
+
+                std::thread::sleep(Duration::from_millis(if fast_poll { 15 } else { 80 }));
             }
         })
         .expect("spawn ptt monitor thread");

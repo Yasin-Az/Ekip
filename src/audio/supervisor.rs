@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,13 +12,20 @@ use tracing::{info, warn};
 use crate::audio::capture::{list_input_devices, open_capture_stream, CaptureResampler};
 use crate::audio::codec::{OpusDecoder, OpusEncoder, FRAME_SAMPLES};
 use crate::audio::cues::CuePlayer;
+use crate::audio::enhance::PeerEnhanceProcessor;
 use crate::audio::jitter::PeerJitterBuffer;
 use crate::audio::pipeline::{CapturePipeline, CaptureTxPacket};
 use crate::audio::playback::{list_output_devices, open_playback_stream, PlaybackResampler};
+use crate::audio::spatial::{compute_spatial_pans, PeerSpatialProcessor};
 use crate::config::{AudioConfig, PeerAudioPref, VoiceMode};
 use crate::net::events::{AppEvent, AudioDeviceStatus, CueKind};
 use crate::net::AudioBackendSink;
-use crate::protocol::messages::{VoiceDatagram, FLAG_END_OF_TALKSPURT};
+use crate::protocol::messages::{VoiceDatagram, FLAG_END_OF_TALKSPURT, FLAG_WHISPER};
+
+// Auto-ducking envelope constants at 48 kHz: ~15 ms attack to 0.55, ~200 ms release back to 1.0
+const DUCK_TARGET_GAIN: f32 = 0.55;
+const DUCK_ATTACK_ALPHA: f32 = 0.001389;
+const DUCK_RELEASE_ALPHA: f32 = 0.0001042;
 
 struct SharedAudioState {
     config: RwLock<AudioConfig>,
@@ -26,13 +33,18 @@ struct SharedAudioState {
     muted: AtomicBool,
     deafened: AtomicBool,
     ptt_active: AtomicBool,
+    whisper_target_peer_id: AtomicU16,
+    whisper_hotkey_active: AtomicBool,
+    mouse_whisper_target: AtomicU16,
     mic_test_enabled: AtomicBool,
     mic_meter_active: AtomicBool,
     shutdown: Arc<AtomicBool>,
     config_dirty_capture: AtomicBool,
     config_dirty_playback: AtomicBool,
+    spatial_dirty: AtomicBool,
     peer_prefs: RwLock<HashMap<String, PeerAudioPref>>,
     peer_id_to_endpoint: RwLock<HashMap<u16, String>>,
+    active_peers_sorted: RwLock<Vec<u16>>,
     cue_queue: Mutex<Vec<CueKind>>,
     input_status: Mutex<AudioDeviceStatus>,
     output_status: Mutex<AudioDeviceStatus>,
@@ -60,13 +72,18 @@ impl AudioSupervisor {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             ptt_active: AtomicBool::new(false),
+            whisper_target_peer_id: AtomicU16::new(0),
+            whisper_hotkey_active: AtomicBool::new(false),
+            mouse_whisper_target: AtomicU16::new(0),
             mic_test_enabled: AtomicBool::new(false),
             mic_meter_active: AtomicBool::new(false),
             shutdown,
             config_dirty_capture: AtomicBool::new(false),
             config_dirty_playback: AtomicBool::new(false),
+            spatial_dirty: AtomicBool::new(true),
             peer_prefs: RwLock::new(initial_peer_prefs),
             peer_id_to_endpoint: RwLock::new(HashMap::new()),
+            active_peers_sorted: RwLock::new(Vec::new()),
             cue_queue: Mutex::new(Vec::new()),
             input_status: Mutex::new(AudioDeviceStatus::Ok),
             output_status: Mutex::new(AudioDeviceStatus::Ok),
@@ -115,6 +132,23 @@ impl AudioSupervisor {
         let _ = self.app_tx.send(ev);
         self.egui_ctx.request_repaint();
     }
+
+    fn emit_local_whisper_state(&self) {
+        let hotkey_down = self.shared.whisper_hotkey_active.load(Ordering::Acquire);
+        let mouse = self.shared.mouse_whisper_target.load(Ordering::Acquire);
+        let armed = self.shared.whisper_target_peer_id.load(Ordering::Acquire);
+        let active_target_peer_id = if mouse > 0 {
+            Some(mouse)
+        } else if hotkey_down && armed > 0 {
+            Some(armed)
+        } else {
+            None
+        };
+        self.emit(AppEvent::LocalWhisperState {
+            active_target_peer_id,
+            hotkey_down,
+        });
+    }
 }
 
 impl AudioBackendSink for AudioSupervisor {
@@ -129,6 +163,9 @@ impl AudioBackendSink for AudioSupervisor {
             self.shared
                 .config_dirty_playback
                 .store(true, Ordering::Release);
+        }
+        if prev.spatial_audio != cfg.spatial_audio {
+            self.shared.spatial_dirty.store(true, Ordering::Release);
         }
     }
 
@@ -167,6 +204,38 @@ impl AudioBackendSink for AudioSupervisor {
         }
     }
 
+    fn on_whisper_target(&self, target_peer_id: Option<u16>) {
+        let next = target_peer_id.unwrap_or(0);
+        let prev = self
+            .shared
+            .whisper_target_peer_id
+            .swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.emit_local_whisper_state();
+        }
+    }
+
+    fn on_whisper_hotkey_active(&self, active: bool) {
+        let prev = self
+            .shared
+            .whisper_hotkey_active
+            .swap(active, Ordering::AcqRel);
+        if prev != active {
+            self.emit_local_whisper_state();
+        }
+    }
+
+    fn on_mouse_whisper_target(&self, target_peer_id: Option<u16>) {
+        let next = target_peer_id.unwrap_or(0);
+        let prev = self
+            .shared
+            .mouse_whisper_target
+            .swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.emit_local_whisper_state();
+        }
+    }
+
     fn on_mic_test(&self, enabled: bool) {
         self.shared.mic_test_enabled.store(enabled, Ordering::Release);
     }
@@ -187,10 +256,96 @@ impl AudioBackendSink for AudioSupervisor {
         self.emit(AppEvent::AudioDevicesEnumerated { inputs, outputs });
     }
 
-    fn on_session_peers(&self, peers: &[(u16, String)]) {
-        let mut map = self.shared.peer_id_to_endpoint.write().unwrap();
-        for (pid, ep_id) in peers {
-            map.insert(*pid, ep_id.clone());
+    fn on_session_roster(&self, local_peer_id: u16, peers: &[(u16, String)]) {
+        {
+            let mut map = self.shared.peer_id_to_endpoint.write().unwrap();
+            map.clear();
+            for (pid, ep_id) in peers {
+                map.insert(*pid, ep_id.clone());
+            }
+        }
+        let mut sorted_remote: Vec<u16> = peers
+            .iter()
+            .filter_map(|(pid, _)| (*pid != 0 && *pid != local_peer_id).then_some(*pid))
+            .collect();
+        sorted_remote.sort_unstable();
+        sorted_remote.dedup();
+        {
+            let mut guard = self.shared.active_peers_sorted.write().unwrap();
+            *guard = sorted_remote.clone();
+        }
+        self.shared.spatial_dirty.store(true, Ordering::Release);
+
+        let cur_target = self.shared.whisper_target_peer_id.load(Ordering::Acquire);
+        let mut changed = false;
+        if cur_target != 0 && !sorted_remote.contains(&cur_target) {
+            self.shared.whisper_target_peer_id.store(0, Ordering::Release);
+            changed = true;
+        }
+        let cur_mouse = self.shared.mouse_whisper_target.load(Ordering::Acquire);
+        if cur_mouse != 0 && !sorted_remote.contains(&cur_mouse) {
+            self.shared.mouse_whisper_target.store(0, Ordering::Release);
+            changed = true;
+        }
+        if changed {
+            self.emit_local_whisper_state();
+        }
+    }
+
+    fn on_peer_joined(&self, peer_id: u16, endpoint_id: String) {
+        if peer_id == 0 {
+            return;
+        }
+        self.shared
+            .peer_id_to_endpoint
+            .write()
+            .unwrap()
+            .insert(peer_id, endpoint_id);
+        {
+            let mut guard = self.shared.active_peers_sorted.write().unwrap();
+            if !guard.contains(&peer_id) {
+                guard.push(peer_id);
+                guard.sort_unstable();
+            }
+        }
+        self.shared.spatial_dirty.store(true, Ordering::Release);
+    }
+
+    fn on_peer_left(&self, peer_id: u16) {
+        self.shared
+            .peer_id_to_endpoint
+            .write()
+            .unwrap()
+            .remove(&peer_id);
+        {
+            let mut guard = self.shared.active_peers_sorted.write().unwrap();
+            guard.retain(|&id| id != peer_id);
+        }
+        self.shared.spatial_dirty.store(true, Ordering::Release);
+
+        let mut changed = false;
+        if self.shared.whisper_target_peer_id.load(Ordering::Acquire) == peer_id {
+            self.shared.whisper_target_peer_id.store(0, Ordering::Release);
+            changed = true;
+        }
+        if self.shared.mouse_whisper_target.load(Ordering::Acquire) == peer_id {
+            self.shared.mouse_whisper_target.store(0, Ordering::Release);
+            changed = true;
+        }
+        if changed {
+            self.emit_local_whisper_state();
+        }
+    }
+
+    fn on_session_disconnected(&self) {
+        self.shared.peer_id_to_endpoint.write().unwrap().clear();
+        self.shared.active_peers_sorted.write().unwrap().clear();
+        self.shared.spatial_dirty.store(true, Ordering::Release);
+        let prev_t = self.shared.whisper_target_peer_id.swap(0, Ordering::AcqRel);
+        let prev_m = self.shared.mouse_whisper_target.swap(0, Ordering::AcqRel);
+        let prev_h = self.shared.whisper_hotkey_active.swap(false, Ordering::AcqRel);
+        if prev_t != 0 || prev_m != 0 || prev_h {
+            self.emit_local_whisper_state();
         }
     }
 }
@@ -233,6 +388,7 @@ fn run_capture_loop(
     let mut decoded_loopback = [0.0_f32; FRAME_SAMPLES];
     let mut audio_seq: u32 = 1;
     let mut last_speaking = false;
+    let mut last_tx_target: u16 = 0;
     let mut was_mic_test = false;
     let mut last_meter_emit = Instant::now();
     let mut backoff = Duration::from_millis(500);
@@ -327,17 +483,39 @@ fn run_capture_loop(
             }
 
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
-            if mic_test && !was_mic_test && last_speaking {
-                // Cleanly end remote talkspurt before entering local mic loopback test.
-                audio_seq = audio_seq.wrapping_add(1);
-                if let Ok(encoded) = VoiceDatagram::encode_parts_into(
-                    0,
-                    audio_seq.wrapping_sub(1),
-                    FLAG_END_OF_TALKSPURT,
-                    &[],
-                    &mut voice_scratch,
-                ) {
-                    let _ = voice_out_tx.try_send(encoded);
+            if mic_test && !was_mic_test {
+                if last_tx_target > 0 {
+                    for _ in 0..2 {
+                        let seq = audio_seq;
+                        audio_seq = audio_seq.wrapping_add(1);
+                        if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                            0,
+                            last_tx_target,
+                            seq,
+                            FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
+                            &[],
+                            &mut voice_scratch,
+                        ) {
+                            let _ = voice_out_tx.try_send(encoded);
+                        }
+                    }
+                    last_tx_target = 0;
+                    pipeline.flush_silence_state();
+                } else if last_speaking {
+                    // Cleanly end remote talkspurt before entering local mic loopback test.
+                    let seq = audio_seq;
+                    audio_seq = audio_seq.wrapping_add(1);
+                    if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                        0,
+                        0,
+                        seq,
+                        FLAG_END_OF_TALKSPURT,
+                        &[],
+                        &mut voice_scratch,
+                    ) {
+                        let _ = voice_out_tx.try_send(encoded);
+                    }
+                    pipeline.flush_silence_state();
                 }
             }
             was_mic_test = mic_test;
@@ -348,15 +526,73 @@ fn run_capture_loop(
                 let muted = shared.muted.load(Ordering::Acquire);
                 let deafened = shared.deafened.load(Ordering::Acquire);
                 let ptt = shared.ptt_active.load(Ordering::Acquire);
+                let mouse_target = shared.mouse_whisper_target.load(Ordering::Acquire);
+                let hk_target = if shared.whisper_hotkey_active.load(Ordering::Acquire) {
+                    shared.whisper_target_peer_id.load(Ordering::Acquire)
+                } else {
+                    0
+                };
+                let raw_whisper_target = if mouse_target > 0 {
+                    mouse_target
+                } else {
+                    hk_target
+                };
+                let effective_whisper_target = if muted || deafened || mic_test {
+                    0
+                } else {
+                    raw_whisper_target
+                };
 
+                // Enforce strict talkspurt boundaries when entering/exiting/switching Whisper
+                // so private whispers NEVER leak into room broadcast (`target = 0`).
+                if effective_whisper_target != last_tx_target {
+                    if last_tx_target > 0 {
+                        for _ in 0..2 {
+                            let seq = audio_seq;
+                            audio_seq = audio_seq.wrapping_add(1);
+                            if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                0,
+                                last_tx_target,
+                                seq,
+                                FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
+                                &[],
+                                &mut voice_scratch,
+                            ) {
+                                let _ = voice_out_tx.try_send(encoded);
+                            }
+                        }
+                        pipeline.flush_silence_state();
+                    } else if last_speaking && !mic_test {
+                        let seq = audio_seq;
+                        audio_seq = audio_seq.wrapping_add(1);
+                        if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                            0,
+                            0,
+                            seq,
+                            FLAG_END_OF_TALKSPURT,
+                            &[],
+                            &mut voice_scratch,
+                        ) {
+                            let _ = voice_out_tx.try_send(encoded);
+                        }
+                        pipeline.flush_silence_state();
+                    }
+                    last_tx_target = effective_whisper_target;
+                }
+
+                let whisper_hold = effective_whisper_target > 0;
                 let (speaking, mic_db) = pipeline.process_20ms_into(
                     &pcm_960,
                     muted,
                     deafened,
                     &cached_cfg,
                     ptt,
+                    whisper_hold,
                     &mut capture_packets,
                 );
+
+                let tx_target = effective_whisper_target;
+                let base_flags = if whisper_hold { FLAG_WHISPER } else { 0 };
 
                 for pkt in capture_packets.drain(..) {
                     match pkt {
@@ -381,8 +617,9 @@ fn run_capture_loop(
                                     audio_seq = audio_seq.wrapping_add(1);
                                     if let Ok(encoded) = VoiceDatagram::encode_parts_into(
                                         0,
+                                        tx_target,
                                         seq,
-                                        0,
+                                        base_flags,
                                         &opus_out[..len],
                                         &mut voice_scratch,
                                     ) {
@@ -397,8 +634,9 @@ fn run_capture_loop(
                                 audio_seq = audio_seq.wrapping_add(1);
                                 if let Ok(encoded) = VoiceDatagram::encode_parts_into(
                                     0,
+                                    tx_target,
                                     seq,
-                                    FLAG_END_OF_TALKSPURT,
+                                    base_flags | FLAG_END_OF_TALKSPURT,
                                     &[],
                                     &mut voice_scratch,
                                 ) {
@@ -431,6 +669,18 @@ fn run_capture_loop(
     }
 }
 
+struct PeerPlaybackEntry {
+    jb: PeerJitterBuffer,
+    was_speaking: bool,
+    was_whispering: bool,
+    spatial: PeerSpatialProcessor,
+    enhancer: Option<PeerEnhanceProcessor>,
+    scratch_mono: [f32; FRAME_SAMPLES],
+    active_this_tick: bool,
+    whisper_this_tick: bool,
+    idle_since_departed_ticks: u16,
+}
+
 fn run_playback_loop(
     shared: Arc<SharedAudioState>,
     mut voice_in_rx: mpsc::Receiver<Bytes>,
@@ -438,12 +688,19 @@ fn run_playback_loop(
     app_tx: std_mpsc::Sender<AppEvent>,
     egui_ctx: egui::Context,
 ) {
-    let mut peers: HashMap<u16, (PeerJitterBuffer, bool)> = HashMap::new();
+    let mut peers: HashMap<u16, PeerPlaybackEntry> = HashMap::new();
     let mut cues = CuePlayer::new();
     let mut backoff = Duration::from_millis(500);
-    let mut peer_buf = [0.0_f32; FRAME_SAMPLES];
     let mut loopback_buf = [0.0_f32; FRAME_SAMPLES];
-    let mut mix_buf = [0.0_f32; FRAME_SAMPLES];
+    let mut mix_l = [0.0_f32; FRAME_SAMPLES];
+    let mut mix_r = [0.0_f32; FRAME_SAMPLES];
+    let mut duck_curve = [1.0_f32; FRAME_SAMPLES];
+    let mut duck_gain: f32 = 1.0;
+    let mut spatial_targets: HashMap<u16, f32> = HashMap::with_capacity(16);
+    let mut sorted_peers_cache: Vec<u16> = Vec::with_capacity(16);
+    let mut spatial_mode = shared.config.read().unwrap().spatial_audio;
+    let mut sound_cues_enabled = shared.config.read().unwrap().sound_cues_enabled;
+    let mut last_cfg_gen = shared.config_gen.load(Ordering::Acquire);
     let mut fallback_to_default = false;
 
     loop {
@@ -520,15 +777,50 @@ fn run_playback_loop(
                 break;
             }
 
+            // Sync spatial layout and audio config lazily only when changed
+            let gen_now = shared.config_gen.load(Ordering::Acquire);
+            if gen_now != last_cfg_gen {
+                let cfg = shared.config.read().unwrap();
+                spatial_mode = cfg.spatial_audio;
+                sound_cues_enabled = cfg.sound_cues_enabled;
+                last_cfg_gen = gen_now;
+                shared.spatial_dirty.store(true, Ordering::Release);
+            }
+            if shared.spatial_dirty.swap(false, Ordering::AcqRel) {
+                sorted_peers_cache.clear();
+                sorted_peers_cache.extend(shared.active_peers_sorted.read().unwrap().iter().copied());
+                spatial_targets.clear();
+                for (pid, pan) in compute_spatial_pans(&sorted_peers_cache, spatial_mode) {
+                    spatial_targets.insert(pid, pan);
+                    if let Some(entry) = peers.get_mut(&pid) {
+                        entry.spatial.set_target_pan(pan);
+                    }
+                }
+            }
+
             // Drain incoming voice datagrams
             while let Ok(raw) = voice_in_rx.try_recv() {
                 if let Ok(dg) = VoiceDatagram::decode(&raw) {
                     let sid = dg.sender_id;
-                    if let Some((jb, _)) = peers.get_mut(&sid) {
-                        jb.push(dg);
+                    if let Some(entry) = peers.get_mut(&sid) {
+                        entry.jb.push(dg);
                     } else if let Ok(mut jb) = PeerJitterBuffer::new() {
                         jb.push(dg);
-                        peers.insert(sid, (jb, false));
+                        let init_pan = spatial_targets.get(&sid).copied().unwrap_or(0.0);
+                        peers.insert(
+                            sid,
+                            PeerPlaybackEntry {
+                                jb,
+                                was_speaking: false,
+                                was_whispering: false,
+                                spatial: PeerSpatialProcessor::new(init_pan),
+                                enhancer: None,
+                                scratch_mono: [0.0; FRAME_SAMPLES],
+                                active_this_tick: false,
+                                whisper_this_tick: false,
+                                idle_since_departed_ticks: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -540,13 +832,19 @@ fn run_playback_loop(
                 }
             }
 
-            mix_buf.fill(0.0);
+            mix_l.fill(0.0);
+            mix_r.fill(0.0);
             let deafened = shared.deafened.load(Ordering::Acquire);
 
-            for (&pid, (jb, was_speaking)) in peers.iter_mut() {
-                let active = jb.pop_20ms(&mut peer_buf);
-                if active != *was_speaking {
-                    *was_speaking = active;
+            // Pass 1: Tick jitter buffers, update speaking/whisper UI badges & cue, detect active whisper
+            let mut any_whispering = false;
+            for (&pid, entry) in peers.iter_mut() {
+                let (active, is_whisper) = entry.jb.pop_20ms_with_meta(&mut entry.scratch_mono);
+                entry.active_this_tick = active;
+                entry.whisper_this_tick = active && is_whisper;
+
+                if active != entry.was_speaking {
+                    entry.was_speaking = active;
                     let _ = app_tx.send(AppEvent::PeerSpeaking {
                         peer_id: pid,
                         speaking: active,
@@ -554,50 +852,121 @@ fn run_playback_loop(
                     egui_ctx.request_repaint();
                 }
 
-                if active && !deafened {
-                    let gain = {
-                        let id_map = shared.peer_id_to_endpoint.read().unwrap();
-                        id_map.get(&pid).and_then(|ep| {
-                            shared.peer_prefs.read().unwrap().get(ep).map(|pref| {
-                                if pref.local_muted {
-                                    0.0_f32
-                                } else {
-                                    (pref.volume_pct as f32) / 100.0
-                                }
-                            })
-                        })
+                let eff_whisper = active && is_whisper;
+                if eff_whisper != entry.was_whispering {
+                    entry.was_whispering = eff_whisper;
+                    let _ = app_tx.send(AppEvent::PeerWhispering {
+                        peer_id: pid,
+                        whispering: eff_whisper,
+                    });
+                    if eff_whisper && sound_cues_enabled && !deafened {
+                        cues.enqueue(CueKind::WhisperStart);
                     }
-                    .unwrap_or(1.0_f32);
+                    egui_ctx.request_repaint();
+                }
 
-                    if gain > 0.0001 {
-                        for (m, &s) in mix_buf.iter_mut().zip(peer_buf.iter()) {
-                            *m += s * gain;
-                        }
-                    }
+                if entry.whisper_this_tick {
+                    any_whispering = true;
+                }
+                if sorted_peers_cache.contains(&pid) {
+                    entry.idle_since_departed_ticks = 0;
+                } else if !active {
+                    entry.idle_since_departed_ticks =
+                        entry.idle_since_departed_ticks.saturating_add(1);
                 }
             }
 
-            // Drain loopback mic test samples every tick so buffer never backs up
+            // Prune departed & idle peer buffers cleanly
+            if peers.values().any(|e| e.idle_since_departed_ticks > 25) {
+                peers.retain(|pid, e| {
+                    sorted_peers_cache.contains(pid) || e.idle_since_departed_ticks <= 25
+                });
+            }
+
+            // Compute smooth per-sample ducking curve for non-whispering peers (~15ms attack, ~200ms release)
+            let target_duck = if any_whispering { DUCK_TARGET_GAIN } else { 1.0 };
+            let alpha = if target_duck < duck_gain {
+                DUCK_ATTACK_ALPHA
+            } else {
+                DUCK_RELEASE_ALPHA
+            };
+            for d in duck_curve.iter_mut() {
+                duck_gain += alpha * (target_duck - duck_gain);
+                *d = duck_gain;
+            }
+
+            // Pass 2: Apply lazy RX Enhance, per-peer volume/mute, spatial panning, and auto-ducking
+            if !deafened {
+                let id_map = shared.peer_id_to_endpoint.read().unwrap();
+                let prefs_map = shared.peer_prefs.read().unwrap();
+
+                for (&pid, entry) in peers.iter_mut() {
+                    if !entry.active_this_tick {
+                        continue;
+                    }
+                    let (gain, enhanced) = id_map
+                        .get(&pid)
+                        .and_then(|ep| prefs_map.get(ep))
+                        .map(|pref| {
+                            let g = if pref.local_muted {
+                                0.0_f32
+                            } else {
+                                (pref.volume_pct as f32) / 100.0
+                            };
+                            (g, pref.enhanced)
+                        })
+                        .unwrap_or((1.0_f32, false));
+
+                    if !enhanced {
+                        entry.enhancer = None;
+                    }
+
+                    if gain <= 0.0001 {
+                        continue;
+                    }
+
+                    if enhanced {
+                        let enh = entry.enhancer.get_or_insert_with(PeerEnhanceProcessor::new);
+                        enh.process_20ms(&mut entry.scratch_mono);
+                    }
+
+                    let duck = if any_whispering && !entry.whisper_this_tick {
+                        Some(&duck_curve)
+                    } else {
+                        None
+                    };
+                    entry.spatial.process_and_accumulate(
+                        &entry.scratch_mono,
+                        gain,
+                        duck,
+                        &mut mix_l,
+                        &mut mix_r,
+                    );
+                }
+            }
+
+            // Drain loopback mic test samples every tick so buffer never backs up (centered L/R)
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
             loopback_buf.fill(0.0);
             let popped = loopback_cons.pop_slice(&mut loopback_buf);
             if mic_test && popped > 0 && !deafened {
-                for (m, &s) in mix_buf.iter_mut().zip(loopback_buf[..popped].iter()) {
-                    *m += s;
+                for i in 0..popped {
+                    mix_l[i] += loopback_buf[i];
+                    mix_r[i] += loopback_buf[i];
                 }
             }
 
-            // Mix synthesized sound cues (plays even when muted/deafened)
-            cues.mix_into(&mut mix_buf);
+            // Mix synthesized sound cues centered (plays even when muted/deafened)
+            cues.mix_into_stereo(&mut mix_l, &mut mix_r);
 
-            // Soft safety limiter on mixed output
-            for s in mix_buf.iter_mut() {
+            // Soft safety limiter applied independently to both stereo channels
+            for s in mix_l.iter_mut().chain(mix_r.iter_mut()) {
                 if s.abs() > 0.9 {
                     *s = s.tanh();
                 }
             }
 
-            resampler.push_frame(&mix_buf, &mut handle.producer);
+            resampler.push_stereo_frame(&mix_l, &mix_r, &mut handle.producer);
 
             // Smooth hardware-clock drift compensation keeps ~40-60ms buffered without zero-fill clicks
             let frame_samples_out = resampler.nominal_frame_samples();

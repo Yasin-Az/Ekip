@@ -8,6 +8,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod theme;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
@@ -140,6 +141,8 @@ pub trait AppHooks {
         None
     }
     fn on_ptt_config_updated(&mut self, _mode: crate::config::VoiceMode, _ptt_key: &str) {}
+    fn on_whisper_config_updated(&mut self, _whisper_key: &str) {}
+    fn on_whisper_target_updated(&mut self, _has_target: bool) {}
     fn poll_hotkey_events(&mut self) -> Vec<HotkeyTrigger> {
         Vec::new()
     }
@@ -203,6 +206,11 @@ pub struct EkipApp {
     next_transfer_id: u64,
     local_speaking: bool,
     mic_level_db: f32,
+    whisper_target_peer_id: Option<u16>,
+    mouse_whisper_target: Option<u16>,
+    whisper_hotkey_down: bool,
+    active_whisper_target: Option<u16>,
+    whispering_to_me_peers: HashSet<u16>,
     warning_banner: Option<String>,
     copied_until: Option<Instant>,
 
@@ -327,6 +335,11 @@ impl EkipApp {
             next_transfer_id: seed,
             local_speaking: false,
             mic_level_db: -65.0,
+            whisper_target_peer_id: None,
+            mouse_whisper_target: None,
+            whisper_hotkey_down: false,
+            active_whisper_target: None,
+            whispering_to_me_peers: HashSet::new(),
             warning_banner,
             copied_until: None,
             connect_form,
@@ -593,6 +606,14 @@ impl EkipApp {
         self.metrics = NetworkMetrics::default();
         self.local_peer_id = 0;
         self.sidebar_state.selected_peer_endpoint_id = None;
+        self.sidebar_state.mouse_whisper_pressed = None;
+        self.sidebar_state.mouse_whisper_active_peer = None;
+        self.whisper_target_peer_id = None;
+        self.mouse_whisper_target = None;
+        self.whisper_hotkey_down = false;
+        self.active_whisper_target = None;
+        self.whispering_to_me_peers.clear();
+        self.hooks.on_whisper_target_updated(false);
         self.pending_kick = None;
         self.pending_join_requests.clear();
     }
@@ -823,6 +844,33 @@ impl EkipApp {
                         self.connect_form.status_error = None;
                         ctx.request_repaint();
                     }
+                    if let Some(wt) = self.whisper_target_peer_id {
+                        let still_present = self
+                            .peers
+                            .iter()
+                            .any(|p| p.peer_id == wt && p.peer_id != self.local_peer_id);
+                        if !still_present {
+                            self.whisper_target_peer_id = None;
+                            self.hooks.on_whisper_target_updated(false);
+                            self.send_cmd(UiCommand::SetWhisperTarget {
+                                target_peer_id: None,
+                            });
+                        }
+                    }
+                    if let Some(mt) = self.mouse_whisper_target {
+                        let still_present = self
+                            .peers
+                            .iter()
+                            .any(|p| p.peer_id == mt && p.peer_id != self.local_peer_id);
+                        if !still_present {
+                            self.mouse_whisper_target = None;
+                            self.send_cmd(UiCommand::SetMouseWhisperTarget {
+                                target_peer_id: None,
+                            });
+                        }
+                    }
+                    self.whispering_to_me_peers
+                        .retain(|pid| self.peers.iter().any(|p| p.peer_id == *pid));
                     self.sync_local_peer_flags();
                 }
                 AppEvent::PeerJoined(peer) => {
@@ -836,6 +884,23 @@ impl EkipApp {
                 AppEvent::PeerLeft { peer_id, .. } => {
                     let had = self.peers.iter().any(|p| p.peer_id == peer_id);
                     self.peers.retain(|p| p.peer_id != peer_id);
+                    self.whispering_to_me_peers.remove(&peer_id);
+                    if self.whisper_target_peer_id == Some(peer_id) {
+                        self.whisper_target_peer_id = None;
+                        self.hooks.on_whisper_target_updated(false);
+                        self.send_cmd(UiCommand::SetWhisperTarget {
+                            target_peer_id: None,
+                        });
+                    }
+                    if self.mouse_whisper_target == Some(peer_id) {
+                        self.mouse_whisper_target = None;
+                        self.send_cmd(UiCommand::SetMouseWhisperTarget {
+                            target_peer_id: None,
+                        });
+                    }
+                    if self.active_whisper_target == Some(peer_id) {
+                        self.active_whisper_target = None;
+                    }
                     if had && self.config.audio.sound_cues_enabled {
                         self.send_cmd(UiCommand::PlayCue(CueKind::PeerLeave));
                     }
@@ -854,6 +919,23 @@ impl EkipApp {
                     if let Some(p) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) {
                         p.speaking = speaking;
                     }
+                }
+                AppEvent::PeerWhispering {
+                    peer_id,
+                    whispering,
+                } => {
+                    if whispering {
+                        self.whispering_to_me_peers.insert(peer_id);
+                    } else {
+                        self.whispering_to_me_peers.remove(&peer_id);
+                    }
+                }
+                AppEvent::LocalWhisperState {
+                    active_target_peer_id,
+                    hotkey_down,
+                } => {
+                    self.active_whisper_target = active_target_peer_id;
+                    self.whisper_hotkey_down = hotkey_down;
                 }
                 AppEvent::LocalSpeaking {
                     speaking,
@@ -1607,6 +1689,14 @@ impl eframe::App for EkipApp {
 
             // Left Sidebar (240px fixed): MEMBERS + Bottom-Left User Bar
             self.heartbeat.set_phase(hb_phase::UI_SIDEBAR);
+            let active_whisper_tx = self
+                .mouse_whisper_target
+                .or(if self.whisper_hotkey_down {
+                    self.whisper_target_peer_id
+                } else {
+                    None
+                })
+                .or(self.active_whisper_target);
             egui::SidePanel::left("ekip_sidebar")
                 .exact_width(240.0)
                 .resizable(false)
@@ -1623,10 +1713,20 @@ impl eframe::App for EkipApp {
                         self.local_speaking,
                         self.is_local_host,
                         self.room_locked,
+                        self.config.audio.spatial_audio,
+                        self.whisper_target_peer_id,
+                        active_whisper_tx,
+                        &self.whispering_to_me_peers,
                         self.config.audio.bitrate,
                         &self.peers,
                         &self.config.peer_prefs,
                     );
+                    if self.sidebar_state.mouse_whisper_active_peer != self.mouse_whisper_target {
+                        self.mouse_whisper_target = self.sidebar_state.mouse_whisper_active_peer;
+                        self.send_cmd(UiCommand::SetMouseWhisperTarget {
+                            target_peer_id: self.mouse_whisper_target,
+                        });
+                    }
                     match act {
                         SidebarAction::None => {}
                         SidebarAction::ToggleMute => self.apply_toggle_mute(),
@@ -1654,6 +1754,18 @@ impl eframe::App for EkipApp {
                                 .unwrap_or_else(|| format!("Peer #{peer_id}"));
                             self.pending_kick = Some((peer_id, username));
                         }
+                        SidebarAction::ToggleWhisperTarget(peer_id) => {
+                            let next = if self.whisper_target_peer_id == Some(peer_id) {
+                                None
+                            } else {
+                                Some(peer_id)
+                            };
+                            self.whisper_target_peer_id = next;
+                            self.hooks.on_whisper_target_updated(next.is_some());
+                            self.send_cmd(UiCommand::SetWhisperTarget {
+                                target_peer_id: next,
+                            });
+                        }
                         SidebarAction::UpdatePeerPref { endpoint_id, pref } => {
                             self.config.set_peer_pref(endpoint_id.clone(), pref.clone());
                             self.peer_prefs_dirty_until =
@@ -1666,6 +1778,20 @@ impl eframe::App for EkipApp {
 
             // Right Main Area: GROUP TEXT CHAT
             self.heartbeat.set_phase(hb_phase::UI_CHAT_FEED);
+            let whisper_banner_target = self
+                .mouse_whisper_target
+                .or(if self.whisper_hotkey_down {
+                    self.whisper_target_peer_id
+                } else {
+                    None
+                })
+                .or(self.active_whisper_target);
+            let whisper_status_banner = whisper_banner_target.and_then(|pid| {
+                self.peers
+                    .iter()
+                    .find(|p| p.peer_id == pid)
+                    .map(|p| (p.username.clone(), self.audio_state.muted || self.audio_state.deafened))
+            });
             egui::CentralPanel::default()
                 .frame(egui::Frame::none().fill(t.bg_main))
                 .show(ctx, |ui| {
@@ -1679,6 +1805,7 @@ impl eframe::App for EkipApp {
                         &self.peers,
                         &self.chat_messages,
                         &self.attachment_cache,
+                        whisper_status_banner,
                         Some(&self.heartbeat),
                     );
                     self.heartbeat.set_phase(hb_phase::UI_SEND_ACTION);
@@ -1729,7 +1856,9 @@ impl eframe::App for EkipApp {
 
         // Settings Modal (live preview of audio + immediate hotkey hot-reload while open)
         self.heartbeat.set_phase(5);
-        let captured_ptt_bind = if self.settings_modal.open && self.settings_modal.recording_ptt_bind
+        let captured_ptt_bind = if self.settings_modal.open
+            && (self.settings_modal.recording_ptt_bind
+                || self.settings_modal.recording_whisper_bind)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
             self.hooks.poll_ptt_bind_capture()
@@ -1759,6 +1888,8 @@ impl eframe::App for EkipApp {
                 self.last_preview_audio.voice_mode,
                 &self.last_preview_audio.ptt_key,
             );
+            self.hooks
+                .on_whisper_config_updated(&self.last_preview_audio.whisper_key);
             self.send_cmd(UiCommand::UpdateAudioConfig {
                 audio: self.last_preview_audio.clone(),
             });
@@ -1819,6 +1950,7 @@ impl eframe::App for EkipApp {
                     self.send_cmd(UiCommand::SetMicTest { enabled: false });
                 }
                 self.settings_modal.recording_ptt_bind = false;
+                self.settings_modal.recording_whisper_bind = false;
                 self.settings_modal.recording_mute_bind = false;
                 self.settings_modal.recording_deafen_bind = false;
                 self.settings_modal.hotkey_warning = self.hooks.on_hotkeys_updated(&self.config);
@@ -1826,6 +1958,8 @@ impl eframe::App for EkipApp {
                     self.config.audio.voice_mode,
                     &self.config.audio.ptt_key,
                 );
+                self.hooks
+                    .on_whisper_config_updated(&self.config.audio.whisper_key);
                 self.send_cmd(UiCommand::UpdateAudioConfig {
                     audio: self.config.audio.clone(),
                 });
@@ -1890,6 +2024,7 @@ impl eframe::App for EkipApp {
                     self.send_cmd(UiCommand::SetMicTest { enabled: false });
                 }
                 self.settings_modal.recording_ptt_bind = false;
+                self.settings_modal.recording_whisper_bind = false;
                 self.settings_modal.recording_mute_bind = false;
                 self.settings_modal.recording_deafen_bind = false;
                 self.settings_modal.hotkey_warning = self.hooks.on_hotkeys_updated(&self.config);
@@ -1897,6 +2032,8 @@ impl eframe::App for EkipApp {
                     self.config.audio.voice_mode,
                     &self.config.audio.ptt_key,
                 );
+                self.hooks
+                    .on_whisper_config_updated(&self.config.audio.whisper_key);
                 self.send_cmd(UiCommand::UpdateAudioConfig {
                     audio: self.config.audio.clone(),
                 });
@@ -2470,6 +2607,6 @@ mod tests {
 
     #[test]
     fn version_string_matches_release_tag() {
-        assert_eq!(crate::ui::icons::APP_VERSION, "v1.5.1");
+        assert_eq!(crate::ui::icons::APP_VERSION, "v1.6.0");
     }
 }

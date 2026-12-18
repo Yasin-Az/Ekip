@@ -1,20 +1,24 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
-use crate::config::{BitratePreset, PeerAudioPref};
+use crate::audio::spatial::{compute_spatial_pans, spatial_position_badge};
+use crate::config::{BitratePreset, PeerAudioPref, SpatialAudioMode};
 use crate::net::events::PeerDisplay;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
     draw_audio_waves_icon, draw_chevron_icon, draw_crown_icon, draw_headphone_icon,
-    draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_users_icon, draw_volume_icon,
-    headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
+    draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_sparkle_icon, draw_users_icon,
+    draw_volume_icon, draw_whisper_icon, headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
 };
 use crate::ui::theme::active_theme;
 
 #[derive(Default)]
 pub struct SidebarState {
     pub selected_peer_endpoint_id: Option<String>,
+    pub mouse_whisper_pressed: Option<(u16, Instant)>,
+    pub mouse_whisper_active_peer: Option<u16>,
 }
 
 pub enum SidebarAction {
@@ -24,6 +28,7 @@ pub enum SidebarAction {
     OpenSettings,
     ToggleRoomLock(bool),
     KickPeer(u16),
+    ToggleWhisperTarget(u16),
     UpdatePeerPref {
         endpoint_id: String,
         pref: PeerAudioPref,
@@ -51,12 +56,31 @@ pub fn render_sidebar(
     local_speaking: bool,
     is_local_host: bool,
     room_locked: bool,
+    spatial_mode: SpatialAudioMode,
+    whisper_target_peer_id: Option<u16>,
+    active_whisper_tx_target: Option<u16>,
+    whispering_to_me_peers: &HashSet<u16>,
     _bitrate: BitratePreset,
     peers: &[PeerDisplay],
     peer_prefs: &HashMap<String, PeerAudioPref>,
 ) -> SidebarAction {
     let mut action = SidebarAction::None;
     let t = active_theme();
+
+    let mut spatial_badges: HashMap<u16, &'static str> = HashMap::new();
+    if spatial_mode != SpatialAudioMode::Off {
+        let mut remote_ids: Vec<u16> = peers
+            .iter()
+            .filter_map(|p| (p.peer_id != 0 && p.peer_id != local_peer_id).then_some(p.peer_id))
+            .collect();
+        remote_ids.sort_unstable();
+        remote_ids.dedup();
+        if remote_ids.len() >= 2 {
+            for (pid, pan) in compute_spatial_pans(&remote_ids, spatial_mode) {
+                spatial_badges.insert(pid, spatial_position_badge(pan));
+            }
+        }
+    }
 
     let rect = ui.available_rect_before_wrap();
     let panel_w = rect.width().max(180.0);
@@ -230,6 +254,7 @@ pub fn render_sidebar(
                             ui.spacing_mut().item_spacing.y = 8.0;
 
                             let scroll_w = ui.available_width().min(content_w);
+                            let mut held_mouse_whisper: Option<u16> = None;
                             for peer in peers {
                                 let is_local = peer.peer_id == local_peer_id;
                                 let pref = peer_prefs
@@ -240,20 +265,43 @@ pub fn render_sidebar(
                                     && !peer.endpoint_id.is_empty()
                                     && sidebar.selected_peer_endpoint_id.as_deref()
                                         == Some(peer.endpoint_id.as_str());
+                                let is_whisper_target =
+                                    !is_local && whisper_target_peer_id == Some(peer.peer_id);
+                                let is_active_whisper_tx =
+                                    !is_local && active_whisper_tx_target == Some(peer.peer_id);
+                                let is_whispering_to_me =
+                                    !is_local && whispering_to_me_peers.contains(&peer.peer_id);
+                                let spatial_badge = if is_local {
+                                    None
+                                } else {
+                                    spatial_badges.get(&peer.peer_id).copied()
+                                };
 
-                                let (toggle_expand, kick_clicked, updated_pref) =
-                                    render_member_card(
-                                        ui,
-                                        scroll_w,
-                                        peer,
-                                        is_local,
-                                        is_local_host && !is_local && !peer.is_host,
-                                        &pref,
-                                        expanded,
-                                    );
+                                let (
+                                    toggle_expand,
+                                    kick_clicked,
+                                    toggle_whisper_target,
+                                    updated_pref,
+                                ) = render_member_card(
+                                    ui,
+                                    scroll_w,
+                                    peer,
+                                    is_local,
+                                    is_local_host && !is_local && !peer.is_host,
+                                    &pref,
+                                    expanded,
+                                    is_whisper_target,
+                                    is_active_whisper_tx,
+                                    is_whispering_to_me,
+                                    spatial_badge,
+                                    &mut sidebar.mouse_whisper_pressed,
+                                    &mut held_mouse_whisper,
+                                );
 
                                 if kick_clicked {
                                     action = SidebarAction::KickPeer(peer.peer_id);
+                                } else if toggle_whisper_target && !is_local {
+                                    action = SidebarAction::ToggleWhisperTarget(peer.peer_id);
                                 } else if let Some(new_pref) = updated_pref {
                                     action = SidebarAction::UpdatePeerPref {
                                         endpoint_id: peer.endpoint_id.clone(),
@@ -267,6 +315,10 @@ pub fn render_sidebar(
                                             Some(peer.endpoint_id.clone());
                                     }
                                 }
+                            }
+                            sidebar.mouse_whisper_active_peer = held_mouse_whisper;
+                            if held_mouse_whisper.is_none() {
+                                sidebar.mouse_whisper_pressed = None;
                             }
                             ui.add_space(8.0);
                         });
@@ -425,6 +477,7 @@ pub fn render_sidebar(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_member_card(
     ui: &mut egui::Ui,
     scroll_avail_w: f32,
@@ -433,7 +486,13 @@ fn render_member_card(
     show_kick: bool,
     pref: &PeerAudioPref,
     expanded: bool,
-) -> (bool, bool, Option<PeerAudioPref>) {
+    is_whisper_target: bool,
+    is_active_whisper_tx: bool,
+    is_whispering_to_me: bool,
+    spatial_badge: Option<&'static str>,
+    mouse_whisper_pressed: &mut Option<(u16, Instant)>,
+    held_mouse_whisper: &mut Option<u16>,
+) -> (bool, bool, bool, Option<PeerAudioPref>) {
     let t = active_theme();
     let side_pad = 10.0_f32;
     let card_w = (scroll_avail_w - side_pad * 2.0).max(150.0);
@@ -445,8 +504,11 @@ fn render_member_card(
 
     let speaking_active = peer.speaking && !peer.muted && !peer.deafened;
     let speaking_tint = blend_color(t.bg_surface, t.accent_voice, if t.is_light { 0.10 } else { 0.09 });
+    let whisper_tint = blend_color(t.bg_surface, t.accent, if t.is_light { 0.12 } else { 0.13 });
     let card_fill = if expanded {
         t.bg_surface_hover
+    } else if is_whispering_to_me {
+        whisper_tint
     } else if speaking_active {
         speaking_tint
     } else if was_hovered && !is_local {
@@ -457,6 +519,8 @@ fn render_member_card(
 
     let card_stroke = if expanded {
         Stroke::new(1.0_f32, t.border_hover)
+    } else if is_whispering_to_me {
+        Stroke::new(1.2_f32, t.accent)
     } else if speaking_active {
         Stroke::new(1.0_f32, t.accent_voice)
     } else if was_hovered && !is_local {
@@ -469,6 +533,7 @@ fn render_member_card(
     let mut pref_changed = false;
     let mut toggle_expand = false;
     let mut kick_clicked = false;
+    let mut toggle_whisper_target = false;
 
     egui::Frame::none()
         .fill(card_fill)
@@ -505,15 +570,48 @@ fn render_member_card(
                 None
             };
 
+            let whisper_center_x = if show_kick {
+                kick_center_x - 24.0
+            } else {
+                kick_center_x
+            };
+            let whisper_rect = Rect::from_center_size(
+                Pos2::new(whisper_center_x, row_rect.center().y),
+                Vec2::new(22.0, 22.0),
+            );
+            let whisper_resp = if !is_local {
+                Some(ui.interact(
+                    whisper_rect,
+                    egui::Id::new(("whisper_peer_btn", peer.peer_id)),
+                    Sense::click(),
+                ))
+            } else {
+                None
+            };
+
             let kick_hovered = kick_resp.as_ref().is_some_and(|r| r.hovered() || r.clicked());
-            let card_hovered = band_resp.hovered() && !kick_hovered;
+            let whisper_hovered = whisper_resp
+                .as_ref()
+                .is_some_and(|r| r.hovered() || r.is_pointer_button_down_on() || r.clicked());
+            let card_hovered = band_resp.hovered() && !kick_hovered && !whisper_hovered;
             ui.memory_mut(|m| m.data.insert_temp(hov_id, card_hovered));
 
             if ui.is_rect_visible(row_rect) {
-                // Avatar with crisp speaking halo ring
+                // Avatar with crisp speaking / incoming-whisper halo ring
                 let av_center = Pos2::new(row_rect.left() + 17.0, row_rect.center().y);
                 let av_color = avatar_color(&peer.username);
-                if speaking_active {
+                if is_whispering_to_me {
+                    let halo = Color32::from_rgba_unmultiplied(
+                        t.accent.r(),
+                        t.accent.g(),
+                        t.accent.b(),
+                        68,
+                    );
+                    ui.painter()
+                        .circle_stroke(av_center, 17.2, Stroke::new(3.6_f32, halo));
+                    ui.painter()
+                        .circle_stroke(av_center, 16.0, Stroke::new(2.0_f32, t.accent));
+                } else if speaking_active {
                     let halo = Color32::from_rgba_unmultiplied(
                         t.accent_voice.r(),
                         t.accent_voice.g(),
@@ -585,7 +683,64 @@ fn render_member_card(
                 } else if !is_local && pref.local_muted {
                     draw_volume_icon(ui.painter(), right_icon_rect, true, t.danger_text);
                 } else if peer.speaking {
-                    draw_audio_waves_icon(ui.painter(), right_icon_rect, t.accent_voice);
+                    let wave_col = if is_whispering_to_me { t.accent } else { t.accent_voice };
+                    draw_audio_waves_icon(ui.painter(), right_icon_rect, wave_col);
+                }
+
+                // Remote peer Whisper quick-hold / target button
+                if let Some(w_resp) = whisper_resp {
+                    let down_now = w_resp.is_pointer_button_down_on();
+                    if down_now {
+                        *held_mouse_whisper = Some(peer.peer_id);
+                        if mouse_whisper_pressed
+                            .as_ref()
+                            .is_none_or(|(pid, _)| *pid != peer.peer_id)
+                        {
+                            *mouse_whisper_pressed = Some((peer.peer_id, Instant::now()));
+                        }
+                    }
+                    let w_fill = if is_active_whisper_tx || down_now {
+                        t.accent
+                    } else if is_whisper_target {
+                        t.accent_bg
+                    } else if w_resp.hovered() {
+                        t.bg_surface
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let w_fg = if is_active_whisper_tx || down_now {
+                        t.on_accent_text
+                    } else if is_whisper_target {
+                        t.accent_text
+                    } else if w_resp.hovered() || card_hovered {
+                        t.text_primary
+                    } else {
+                        t.text_muted
+                    };
+                    if w_fill != Color32::TRANSPARENT {
+                        ui.painter().rect(
+                            whisper_rect,
+                            Rounding::same(5.0),
+                            w_fill,
+                            Stroke::new(
+                                if is_whisper_target || down_now { 1.0_f32 } else { 0.0_f32 },
+                                t.accent,
+                            ),
+                        );
+                    }
+                    draw_whisper_icon(ui.painter(), whisper_rect.shrink(4.0), w_fg);
+                    if w_resp.clicked() {
+                        let was_quick_click = mouse_whisper_pressed
+                            .as_ref()
+                            .filter(|(pid, _)| *pid == peer.peer_id)
+                            .is_none_or(|(_, t0)| t0.elapsed().as_millis() < 260);
+                        if was_quick_click {
+                            toggle_whisper_target = true;
+                        }
+                    }
+                    let _ = w_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Hold to whisper, or click to set as hotkey target");
                 }
 
                 // Host-only Kick action on remote peers
@@ -622,11 +777,9 @@ fn render_member_card(
 
                 // Text column bounded cleanly so long names never reach right icons or clip card
                 let text_left = row_rect.left() + 40.0;
-                let text_right = if show_kick {
-                    kick_rect.left() - 5.0
-                } else if !is_local && has_secondary_cue {
-                    row_rect.right() - 35.0
-                } else if !is_local || peer.deafened || peer.muted || peer.speaking {
+                let text_right = if !is_local {
+                    whisper_rect.left() - 4.0
+                } else if peer.deafened || peer.muted || peer.speaking {
                     row_rect.right() - 22.0
                 } else {
                     row_rect.right() - 6.0
@@ -637,8 +790,10 @@ fn render_member_card(
                     Pos2::new(text_right, row_rect.bottom()),
                 );
 
-                // Row 2 metadata check (Host badge and/or non-trivial voice state; no redundant "Ready")
-                let status_info: Option<(String, Color32)> = if peer.deafened {
+                // Row 2 metadata check (Host badge, whispering, voice/volume state, spatial badge)
+                let status_info: Option<(String, Color32)> = if is_whispering_to_me {
+                    Some(("Whispering".to_string(), t.accent_text))
+                } else if peer.deafened {
                     Some(("Deafened".to_string(), t.warn_text))
                 } else if peer.muted {
                     Some(("Muted".to_string(), t.danger_text))
@@ -646,12 +801,14 @@ fn render_member_card(
                     Some(("Muted for me".to_string(), t.danger_text))
                 } else if peer.speaking {
                     Some(("Speaking".to_string(), t.accent_voice))
+                } else if is_whisper_target {
+                    Some(("Whisper Target".to_string(), t.accent_text))
                 } else if !is_local && pref.volume_pct != 100 {
                     Some((format!("Vol {}%", pref.volume_pct), t.accent_text))
                 } else {
                     None
                 };
-                let has_subrow = peer.is_host || status_info.is_some();
+                let has_subrow = peer.is_host || status_info.is_some() || spatial_badge.is_some();
 
                 // Row 1: Username (+ sleek YOU tag on self)
                 let mut name_avail_w = (text_right - text_left).max(20.0);
@@ -720,7 +877,7 @@ fn render_member_card(
                     );
                 }
 
-                // Row 2: Crown + HOST badge + live voice/volume state
+                // Row 2: Crown + HOST badge + optional L/C/R spatial badge + live state
                 if has_subrow {
                     let sub_y = row_rect.top() + 23.0;
                     let mut cur_x = text_left;
@@ -758,10 +915,37 @@ fn render_member_card(
                         );
                         cur_x += h_w + 5.0;
                     }
+                    if let Some(pos_lbl) = spatial_badge {
+                        let pos_galley = ui.painter().layout_no_wrap(
+                            pos_lbl.to_string(),
+                            egui::FontId::proportional(8.8),
+                            t.text_muted,
+                        );
+                        let pw = pos_galley.size().x + 8.0;
+                        let p_rect = Rect::from_min_size(
+                            Pos2::new(cur_x, sub_y + 0.5),
+                            Vec2::new(pw, 14.0),
+                        );
+                        ui.painter().with_clip_rect(text_clip).rect(
+                            p_rect,
+                            Rounding::same(4.0),
+                            t.bg_input,
+                            Stroke::new(1.0_f32, t.border_subtle),
+                        );
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            Pos2::new(
+                                p_rect.center().x - pos_galley.size().x * 0.5,
+                                p_rect.center().y - pos_galley.size().y * 0.5,
+                            ),
+                            pos_galley,
+                            t.text_muted,
+                        );
+                        cur_x += pw + 4.0;
+                    }
                     if let Some((status_txt, status_col)) = status_info {
                         let st_galley = ui.painter().layout_no_wrap(
                             status_txt,
-                            egui::FontId::proportional(11.0),
+                            egui::FontId::proportional(10.5),
                             status_col,
                         );
                         ui.painter().with_clip_rect(text_clip).galley(
@@ -776,8 +960,13 @@ fn render_member_card(
             if !is_local {
                 let resp = band_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Click to adjust peer volume or mute");
-                if (resp.clicked() || resp.secondary_clicked()) && !kick_clicked && !kick_hovered {
+                    .on_hover_text("Click to adjust peer volume, Enhance, or mute");
+                if (resp.clicked() || resp.secondary_clicked())
+                    && !kick_clicked
+                    && !kick_hovered
+                    && !whisper_hovered
+                    && !toggle_whisper_target
+                {
                     toggle_expand = true;
                 }
             }
@@ -857,9 +1046,21 @@ fn render_member_card(
 
                         ui.add_space(7.0);
 
-                        // Quick Mute toggle pill cleanly fitting inside `inner_w`
-                        let (mute_rect, mute_resp) =
-                            ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+                        // Row: Quick Mute toggle + Enhance toggle side-by-side cleanly inside `inner_w`
+                        let half_w = ((inner_w - 6.0) * 0.5).max(56.0);
+                        let (btn_row_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::hover());
+                        let mute_rect = Rect::from_min_size(btn_row_rect.min, Vec2::new(half_w, 26.0));
+                        let enh_rect = Rect::from_min_size(
+                            Pos2::new(btn_row_rect.left() + half_w + 6.0, btn_row_rect.top()),
+                            Vec2::new((inner_w - half_w - 6.0).max(56.0), 26.0),
+                        );
+
+                        let mute_resp = ui.interact(
+                            mute_rect,
+                            egui::Id::new(("drawer_mute_btn", peer.peer_id)),
+                            Sense::click(),
+                        );
                         #[cfg(test)]
                         ui.memory_mut(|m| {
                             m.data
@@ -899,17 +1100,17 @@ fn render_member_card(
                                 m_stroke,
                             );
                             let v_icon = Rect::from_center_size(
-                                Pos2::new(mute_rect.left() + 14.0, mute_rect.center().y),
-                                Vec2::splat(13.0),
+                                Pos2::new(mute_rect.left() + 13.0, mute_rect.center().y),
+                                Vec2::splat(12.5),
                             );
                             draw_volume_icon(ui.painter(), v_icon, updated_pref.local_muted, m_fg);
                             ui.painter().text(
-                                Pos2::new(mute_rect.left() + 26.0, mute_rect.center().y),
+                                Pos2::new(mute_rect.left() + 24.0, mute_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 if updated_pref.local_muted {
-                                    "Muted for me"
+                                    "Muted"
                                 } else {
-                                    "Mute for me"
+                                    "Mute"
                                 },
                                 egui::FontId::proportional(11.5),
                                 m_fg,
@@ -917,10 +1118,142 @@ fn render_member_card(
                         }
                         if mute_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Mute this peer locally on your end")
                             .clicked()
                         {
                             updated_pref.local_muted = !updated_pref.local_muted;
                             pref_changed = true;
+                        }
+
+                        // Enhance toggle button (RNNoise + Clarity EQ + Auto-Level)
+                        let enh_resp = ui.interact(
+                            enh_rect,
+                            egui::Id::new(("drawer_enhance_btn", peer.peer_id)),
+                            Sense::click(),
+                        );
+                        if ui.is_rect_visible(enh_rect) {
+                            let e_fill = if updated_pref.enhanced {
+                                t.accent
+                            } else if enh_resp.hovered() {
+                                t.bg_surface
+                            } else {
+                                t.bg_input
+                            };
+                            let e_stroke = Stroke::new(
+                                1.0_f32,
+                                if updated_pref.enhanced {
+                                    t.accent
+                                } else {
+                                    t.border_subtle
+                                },
+                            );
+                            let e_fg = if updated_pref.enhanced {
+                                t.on_accent_text
+                            } else if enh_resp.hovered() {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            };
+                            ui.painter()
+                                .rect(enh_rect, Rounding::same(6.0), e_fill, e_stroke);
+                            let sp_icon = Rect::from_center_size(
+                                Pos2::new(enh_rect.left() + 13.0, enh_rect.center().y),
+                                Vec2::splat(11.5),
+                            );
+                            draw_sparkle_icon(ui.painter(), sp_icon, e_fg);
+                            ui.painter().text(
+                                Pos2::new(enh_rect.left() + 23.0, enh_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "Enhance",
+                                egui::FontId::proportional(11.5),
+                                e_fg,
+                            );
+                        }
+                        if enh_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Enhance voice (RNNoise + Clarity EQ + Auto-Level)")
+                            .clicked()
+                        {
+                            updated_pref.enhanced = !updated_pref.enhanced;
+                            pref_changed = true;
+                        }
+
+                        ui.add_space(6.0);
+
+                        // Whisper Target / Hold-to-Whisper button cleanly inside `inner_w`
+                        let (dw_rect, dw_resp) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+                        let dw_down = dw_resp.is_pointer_button_down_on();
+                        if dw_down {
+                            *held_mouse_whisper = Some(peer.peer_id);
+                            if mouse_whisper_pressed
+                                .as_ref()
+                                .is_none_or(|(pid, _)| *pid != peer.peer_id)
+                            {
+                                *mouse_whisper_pressed = Some((peer.peer_id, Instant::now()));
+                            }
+                        }
+                        if ui.is_rect_visible(dw_rect) {
+                            let dw_fill = if is_active_whisper_tx || dw_down {
+                                t.accent
+                            } else if is_whisper_target {
+                                t.accent_bg
+                            } else if dw_resp.hovered() {
+                                t.bg_surface
+                            } else {
+                                t.bg_input
+                            };
+                            let dw_stroke = Stroke::new(
+                                1.0_f32,
+                                if is_active_whisper_tx || dw_down || is_whisper_target {
+                                    t.accent
+                                } else {
+                                    t.border_subtle
+                                },
+                            );
+                            let dw_fg = if is_active_whisper_tx || dw_down {
+                                t.on_accent_text
+                            } else if is_whisper_target {
+                                t.accent_text
+                            } else if dw_resp.hovered() {
+                                t.text_primary
+                            } else {
+                                t.text_secondary
+                            };
+                            ui.painter()
+                                .rect(dw_rect, Rounding::same(6.0), dw_fill, dw_stroke);
+                            let dw_icon = Rect::from_center_size(
+                                Pos2::new(dw_rect.left() + 14.0, dw_rect.center().y),
+                                Vec2::splat(13.0),
+                            );
+                            draw_whisper_icon(ui.painter(), dw_icon, dw_fg);
+                            let dw_lbl = if is_active_whisper_tx || dw_down {
+                                "Whispering (Hold)"
+                            } else if is_whisper_target {
+                                "Whisper Target ✓"
+                            } else {
+                                "Whisper (Hold / Target)"
+                            };
+                            ui.painter().text(
+                                Pos2::new(dw_rect.left() + 26.0, dw_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                dw_lbl,
+                                egui::FontId::proportional(11.5),
+                                dw_fg,
+                            );
+                        }
+                        if dw_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Hold to whisper, or click to set as hotkey target")
+                            .clicked()
+                        {
+                            let was_quick_click = mouse_whisper_pressed
+                                .as_ref()
+                                .filter(|(pid, _)| *pid == peer.peer_id)
+                                .is_none_or(|(_, t0)| t0.elapsed().as_millis() < 260);
+                            if was_quick_click {
+                                toggle_whisper_target = true;
+                            }
                         }
 
                         if show_kick {
@@ -959,7 +1292,12 @@ fn render_member_card(
             }
         });
 
-    (toggle_expand, kick_clicked, pref_changed.then_some(updated_pref))
+    (
+        toggle_expand,
+        kick_clicked,
+        toggle_whisper_target,
+        pref_changed.then_some(updated_pref),
+    )
 }
 
 pub fn avatar_color(name: &str) -> Color32 {
@@ -1134,6 +1472,7 @@ mod tests {
                     events,
                     ..Default::default()
                 };
+                let empty_whisper = HashSet::new();
                 let _ = ctx.run(raw, |ctx| {
                     egui::TopBottomPanel::top("hdr")
                         .exact_height(60.0)
@@ -1154,6 +1493,10 @@ mod tests {
                                 false,
                                 is_host,
                                 false,
+                                SpatialAudioMode::Wide,
+                                None,
+                                None,
+                                &empty_whisper,
                                 BitratePreset::High,
                                 &peers,
                                 &prefs,
@@ -1246,6 +1589,7 @@ mod tests {
                 egui::TopBottomPanel::top("hdr")
                     .exact_height(60.0)
                     .show(ctx, |_| {});
+                let empty_whisper = HashSet::new();
                 egui::SidePanel::left("ekip_sidebar")
                     .exact_width(240.0)
                     .resizable(false)
@@ -1261,6 +1605,10 @@ mod tests {
                             false,
                             true,
                             false,
+                            SpatialAudioMode::Off,
+                            None,
+                            None,
+                            &empty_whisper,
                             BitratePreset::High,
                             &peers,
                             &prefs,
@@ -1284,6 +1632,7 @@ mod tests {
         let prefs = HashMap::new();
         let mut sidebar = SidebarState {
             selected_peer_endpoint_id: Some(peers[1].endpoint_id.clone()),
+            ..Default::default()
         };
         let mut saw_lock = false;
 
@@ -1317,6 +1666,7 @@ mod tests {
                 egui::TopBottomPanel::top("hdr")
                     .exact_height(60.0)
                     .show(ctx, |_| {});
+                let empty_whisper = HashSet::new();
                 let sp = egui::SidePanel::left("ekip_sidebar")
                     .exact_width(240.0)
                     .resizable(false)
@@ -1332,6 +1682,10 @@ mod tests {
                             false,
                             true,
                             false,
+                            SpatialAudioMode::Off,
+                            None,
+                            None,
+                            &empty_whisper,
                             BitratePreset::High,
                             &peers,
                             &prefs,

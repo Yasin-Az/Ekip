@@ -23,6 +23,7 @@ pub enum JitterState {
 struct BufferedPacket {
     opus_data: Bytes,
     end_of_talkspurt: bool,
+    is_whisper: bool,
 }
 
 /// Per-peer Adaptive Jitter Buffer implementing SPEC.md Section 6:
@@ -41,6 +42,7 @@ pub struct PeerJitterBuffer {
     last_arrival: Option<Instant>,
     jitter_ms_ema: f32,
     eot_seq: Option<u32>,
+    last_was_whisper: bool,
 }
 
 impl PeerJitterBuffer {
@@ -56,6 +58,7 @@ impl PeerJitterBuffer {
             last_arrival: None,
             jitter_ms_ema: 0.0,
             eot_seq: None,
+            last_was_whisper: false,
         })
     }
 
@@ -94,6 +97,7 @@ impl PeerJitterBuffer {
                     if dg.audio_seq <= self.next_seq && self.buffer.is_empty() {
                         self.enter_idle();
                     } else {
+                        let pkt_whisper = dg.is_whisper();
                         self.eot_seq = Some(
                             self.eot_seq
                                 .map_or(dg.audio_seq, |prev| prev.min(dg.audio_seq)),
@@ -103,6 +107,7 @@ impl PeerJitterBuffer {
                             BufferedPacket {
                                 opus_data: dg.opus_data,
                                 end_of_talkspurt: true,
+                                is_whisper: pkt_whisper,
                             },
                         );
                     }
@@ -112,11 +117,13 @@ impl PeerJitterBuffer {
         }
 
         // Active voice datagram
+        let pkt_whisper = dg.is_whisper();
         match self.state {
             JitterState::Idle => {
                 self.buffer.clear();
                 self.eot_seq = None;
                 self.consecutive_plc = 0;
+                self.last_was_whisper = pkt_whisper;
                 self.next_seq = dg.audio_seq;
                 self.state = JitterState::Priming;
                 self.buffer.insert(
@@ -124,6 +131,7 @@ impl PeerJitterBuffer {
                     BufferedPacket {
                         opus_data: dg.opus_data,
                         end_of_talkspurt: false,
+                        is_whisper: pkt_whisper,
                     },
                 );
                 if self.buffer.len() >= self.target_depth {
@@ -152,11 +160,13 @@ impl PeerJitterBuffer {
     }
 
     fn insert_bounded(&mut self, dg: VoiceDatagram) {
+        let is_whisper = dg.is_whisper();
         self.buffer.insert(
             dg.audio_seq,
             BufferedPacket {
                 opus_data: dg.opus_data,
                 end_of_talkspurt: false,
+                is_whisper,
             },
         );
         while self.buffer.len() > MAX_BUFFERED_PACKETS {
@@ -189,15 +199,21 @@ impl PeerJitterBuffer {
         self.buffer.clear();
         self.consecutive_plc = 0;
         self.eot_seq = None;
+        self.last_was_whisper = false;
     }
 
     /// Ticks one 20 ms playout frame. Returns `true` if active audio was decoded into `out_960`,
     /// or `false` if output is silence (`Idle` or `Priming`).
     pub fn pop_20ms(&mut self, out_960: &mut [f32; FRAME_SAMPLES]) -> bool {
+        self.pop_20ms_with_meta(out_960).0
+    }
+
+    /// Ticks one 20 ms playout frame, returning `(active, is_whisper)`.
+    pub fn pop_20ms_with_meta(&mut self, out_960: &mut [f32; FRAME_SAMPLES]) -> (bool, bool) {
         match self.state {
             JitterState::Idle => {
                 out_960.fill(0.0);
-                false
+                (false, false)
             }
             JitterState::Priming => {
                 // If EOT already arrived while priming and no audio packets remain, go Idle
@@ -205,7 +221,7 @@ impl PeerJitterBuffer {
                     if self.buffer.keys().all(|&s| s >= eot) {
                         self.enter_idle();
                         out_960.fill(0.0);
-                        return false;
+                        return (false, false);
                     }
                 }
                 if self.buffer.len() >= self.target_depth {
@@ -213,13 +229,13 @@ impl PeerJitterBuffer {
                     return self.pop_active(out_960);
                 }
                 out_960.fill(0.0);
-                false
+                (false, false)
             }
             JitterState::Active => self.pop_active(out_960),
         }
     }
 
-    fn pop_active(&mut self, out_960: &mut [f32; FRAME_SAMPLES]) -> bool {
+    fn pop_active(&mut self, out_960: &mut [f32; FRAME_SAMPLES]) -> (bool, bool) {
         let n = self.next_seq;
 
         // Check if we reached END_OF_TALKSPURT
@@ -227,7 +243,7 @@ impl PeerJitterBuffer {
             if n >= eot {
                 self.enter_idle();
                 out_960.fill(0.0);
-                return false;
+                return (false, false);
             }
         }
 
@@ -236,9 +252,10 @@ impl PeerJitterBuffer {
             if pkt.end_of_talkspurt || pkt.opus_data.is_empty() {
                 self.enter_idle();
                 out_960.fill(0.0);
-                return false;
+                return (false, false);
             }
             self.consecutive_plc = 0;
+            self.last_was_whisper = pkt.is_whisper;
             self.next_seq = n.wrapping_add(1);
             self.stable_frames = self.stable_frames.saturating_add(1);
             if self.stable_frames >= 150 && self.target_depth > MIN_TARGET_FRAMES {
@@ -262,7 +279,7 @@ impl PeerJitterBuffer {
             {
                 out_960.fill(0.0);
             }
-            return true;
+            return (true, pkt.is_whisper);
         }
 
         // 2. Packet N is missing, AND packet N + 1 is already buffered (non-empty) -> FEC!
@@ -272,12 +289,14 @@ impl PeerJitterBuffer {
                 // N+1 was EOT and N was dropped -> end talkspurt cleanly
                 self.enter_idle();
                 out_960.fill(0.0);
-                return false;
+                return (false, false);
             }
             if !next_pkt.opus_data.is_empty() {
                 // Keep packet N+1 in buffer for the next tick!
                 let payload = next_pkt.opus_data.clone();
+                let is_w = next_pkt.is_whisper;
                 self.consecutive_plc = 0;
+                self.last_was_whisper = is_w;
                 self.next_seq = n_plus_1;
                 self.stable_frames = 0;
                 if self
@@ -287,7 +306,7 @@ impl PeerJitterBuffer {
                 {
                     out_960.fill(0.0);
                 }
-                return true;
+                return (true, is_w);
             }
         }
 
@@ -296,6 +315,7 @@ impl PeerJitterBuffer {
             self.consecutive_plc += 1;
             self.next_seq = n_plus_1;
             self.stable_frames = 0;
+            let was_w = self.last_was_whisper;
             if self.decoder.decode_frame(None, out_960, false).is_err() {
                 out_960.fill(0.0);
             } else if self.consecutive_plc == 3 {
@@ -313,13 +333,14 @@ impl PeerJitterBuffer {
                 self.buffer.clear();
                 self.consecutive_plc = 0;
                 self.eot_seq = None;
+                self.last_was_whisper = false;
             }
-            return true;
+            return (true, was_w);
         }
 
         self.enter_idle();
         out_960.fill(0.0);
-        false
+        (false, false)
     }
 }
 
@@ -354,6 +375,7 @@ mod tests {
         // Push out of order: 11 then 10 (priming reaches depth 2 -> Active)
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 11,
             flags: 0,
             opus_data: p11.clone(),
@@ -361,6 +383,7 @@ mod tests {
         assert_eq!(jb.state(), JitterState::Priming);
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 10,
             flags: 0,
             opus_data: p10.clone(),
@@ -370,6 +393,7 @@ mod tests {
         // Also push 13 (12 is missing!)
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 13,
             flags: 0,
             opus_data: p13.clone(),
@@ -392,18 +416,21 @@ mod tests {
         // Now test END_OF_TALKSPURT transition
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 20,
             flags: 0,
             opus_data: p10,
         });
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 21,
             flags: 0,
             opus_data: p11,
         });
         jb.push(VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 22,
             flags: FLAG_END_OF_TALKSPURT,
             opus_data: Bytes::new(),

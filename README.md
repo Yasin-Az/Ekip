@@ -33,7 +33,7 @@ I built Ekip because most chat apps either require accounts and central servers,
 
 ---
 
-## Engineering & Optimization Snapshot (`v1.5.1`)
+## Engineering & Optimization Snapshot (`v1.6.0`)
 
 Before dropping the `-beta` tag, Ekip went through a dedicated optimization and security-regression pass (with no features cut):
 
@@ -86,4 +86,4 @@ Ekip is a **product-led, AI-assisted engineering project**. I believe in being s
 - **Gemini (Design & Audit Collaborator):** Used as a technical thought partner for architecture reviews, security threat modeling, optimization planning, and release documentation.
 - **Antigravity (Implementation Agent):** Used to write, refactor, and compile the Rust codebase based on detailed specifications, audit prompts, and iterative bug reports.
 
-Using this workflow allowed me to take an idea from rough prototypes to a stable, security-hardened, and optimized desktop release (`v1.5.1`) while focusing heavily on product decisions, system reliability, and real-world testing.
+Using this workflow allowed me to take an idea from rough prototypes to a stable, security-hardened, and optimized desktop release (`v1.6.0`) while focusing heavily on product decisions, system reliability, and real-world testing.

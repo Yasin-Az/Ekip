@@ -117,6 +117,7 @@ pub enum CueKind {
     PttPress,
     PttRelease,
     JoinRequest,
+    WhisperStart,
 }
 
 /// Commands sent from UI to the backend supervisor/runtime.
@@ -158,6 +159,15 @@ pub enum UiCommand {
     },
     SetPushToTalkActive {
         active: bool,
+    },
+    SetWhisperTarget {
+        target_peer_id: Option<u16>,
+    },
+    SetWhisperHotkeyActive {
+        active: bool,
+    },
+    SetMouseWhisperTarget {
+        target_peer_id: Option<u16>,
     },
     SetMicTest {
         enabled: bool,
@@ -228,6 +238,14 @@ pub enum AppEvent {
     PeerSpeaking {
         peer_id: u16,
         speaking: bool,
+    },
+    PeerWhispering {
+        peer_id: u16,
+        whispering: bool,
+    },
+    LocalWhisperState {
+        active_target_peer_id: Option<u16>,
+        hotkey_down: bool,
     },
     LocalSpeaking {
         speaking: bool,

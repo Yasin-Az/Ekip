@@ -95,11 +95,17 @@ pub trait AudioBackendSink: Send + Sync {
     fn on_local_mute_state(&self, _muted: bool, _deafened: bool) {}
     fn on_peer_pref(&self, _endpoint_id: String, _pref: PeerAudioPref) {}
     fn on_ptt_active(&self, _active: bool) {}
+    fn on_whisper_target(&self, _target_peer_id: Option<u16>) {}
+    fn on_whisper_hotkey_active(&self, _active: bool) {}
+    fn on_mouse_whisper_target(&self, _target_peer_id: Option<u16>) {}
     fn on_mic_test(&self, _enabled: bool) {}
     fn on_mic_meter_active(&self, _active: bool) {}
     fn on_play_cue(&self, _cue: crate::net::events::CueKind) {}
     fn on_refresh_devices(&self) {}
-    fn on_session_peers(&self, _peers: &[(u16, String)]) {}
+    fn on_session_roster(&self, _local_peer_id: u16, _peers: &[(u16, String)]) {}
+    fn on_peer_joined(&self, _peer_id: u16, _endpoint_id: String) {}
+    fn on_peer_left(&self, _peer_id: u16) {}
+    fn on_session_disconnected(&self) {}
 }
 
 enum ActiveSession {
@@ -294,6 +300,7 @@ pub fn spawn_network_supervisor(
                 }
                 UiCommand::Disconnect => {
                     current_gen.fetch_add(1, Ordering::SeqCst);
+                    audio_sink.on_session_disconnected();
                     stop_active(&mut active, &active_voice_target).await;
                     emit(AppEvent::SessionChanged(SessionState::Disconnected));
                 }
@@ -328,6 +335,15 @@ pub fn spawn_network_supervisor(
                 }
                 UiCommand::SetPushToTalkActive { active: ptt } => {
                     audio_sink.on_ptt_active(ptt);
+                }
+                UiCommand::SetWhisperTarget { target_peer_id } => {
+                    audio_sink.on_whisper_target(target_peer_id);
+                }
+                UiCommand::SetWhisperHotkeyActive { active: w_act } => {
+                    audio_sink.on_whisper_hotkey_active(w_act);
+                }
+                UiCommand::SetMouseWhisperTarget { target_peer_id } => {
+                    audio_sink.on_mouse_whisper_target(target_peer_id);
                 }
                 UiCommand::SetMicTest { enabled } => {
                     audio_sink.on_mic_test(enabled);
@@ -428,15 +444,24 @@ pub fn spawn_network_supervisor(
 
 fn forward_roster_to_audio(ev: &AppEvent, sink: &dyn AudioBackendSink) {
     match ev {
-        AppEvent::RosterReplaced { peers, .. } => {
+        AppEvent::RosterReplaced {
+            local_peer_id,
+            peers,
+        } => {
             let list: Vec<(u16, String)> = peers
                 .iter()
                 .map(|p| (p.peer_id, p.endpoint_id.clone()))
                 .collect();
-            sink.on_session_peers(&list);
+            sink.on_session_roster(*local_peer_id, &list);
         }
         AppEvent::PeerJoined(p) => {
-            sink.on_session_peers(&[(p.peer_id, p.endpoint_id.clone())]);
+            sink.on_peer_joined(p.peer_id, p.endpoint_id.clone());
+        }
+        AppEvent::PeerLeft { peer_id, .. } => {
+            sink.on_peer_left(*peer_id);
+        }
+        AppEvent::SessionChanged(SessionState::Disconnected) => {
+            sink.on_session_disconnected();
         }
         _ => {}
     }
@@ -714,6 +739,7 @@ mod tests {
         // 4. Voice forwarding: Client 1 sends datagram -> Host receives stamped sender_id, Client 2 (deafened) does NOT!
         let dg = VoiceDatagram {
             sender_id: 0,
+            target_peer_id: 0,
             audio_seq: 99,
             flags: FLAG_END_OF_TALKSPURT,
             opus_data: Bytes::from_static(b"opus"),
@@ -765,6 +791,7 @@ mod tests {
 
         let dg2 = VoiceDatagram {
             sender_id: 0,
+            target_peer_id: 0,
             audio_seq: 100,
             flags: 0,
             opus_data: Bytes::from_static(b"opus2"),
@@ -2742,5 +2769,214 @@ mod tests {
         c2_cancel.cancel();
         o_cancel.cancel();
         ah_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn host_sfu_whisper_routing_isolates_private_voice() {
+        use std::time::Duration;
+        use crate::protocol::messages::{FLAG_WHISPER, VoiceDatagram};
+        use crate::protocol::types::HOST_PEER_ID;
+
+        let host_sk = SecretKey::generate();
+        let c1_sk = SecretKey::generate();
+        let c2_sk = SecretKey::generate();
+        let c3_sk = SecretKey::generate();
+
+        let (host_ev_tx, mut _host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (host_vout_tx, host_vout_rx) = mpsc::channel::<Bytes>(32);
+        let (host_vin_tx, mut host_vin_rx) = mpsc::channel::<Bytes>(32);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_name: "WhisperRoom".into(),
+                password: String::new(),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                require_approval: false,
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                migration_seed: None,
+                existing_endpoint: None,
+            },
+            host_act_rx,
+            host_vout_rx,
+            host_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+
+        let host_addr = tokio::time::timeout(Duration::from_secs(5), addr_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let spawn_cli = |name: &str, sk: SecretKey| {
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+            let (act_tx, act_rx) = mpsc::channel(16);
+            let (vout_tx, vout_rx) = mpsc::channel(32);
+            let (vin_tx, vin_rx) = mpsc::channel(32);
+            let cancel = CancellationToken::new();
+            let addr = host_addr.clone();
+            tokio::spawn(run_client_session(
+                ClientLaunchParams {
+                    username: name.into(),
+                    room_code: String::new(),
+                    password: None,
+                    custom_relay_url: None,
+                    initial_muted: false,
+                    initial_deafened: false,
+                    secret_key: sk,
+                    local_only: true,
+                    explicit_addr: Some(addr),
+                },
+                act_rx,
+                vout_rx,
+                vin_tx,
+                move |ev| {
+                    let _ = ev_tx.send(ev);
+                },
+                cancel.clone(),
+            ));
+            (ev_rx, act_tx, vout_tx, vin_rx, cancel)
+        };
+
+        let (mut c1_ev_rx, _c1_act_tx, c1_vout_tx, mut c1_vin_rx, c1_cancel) = spawn_cli("C1", c1_sk);
+        let (mut c2_ev_rx, _c2_act_tx, _c2_vout_tx, mut c2_vin_rx, c2_cancel) = spawn_cli("C2", c2_sk);
+        let (mut c3_ev_rx, _c3_act_tx, _c3_vout_tx, mut c3_vin_rx, c3_cancel) = spawn_cli("C3", c3_sk);
+
+        async fn wait_peer_id(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> u16 {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while let Some(ev) = rx.recv().await {
+                    if let AppEvent::RosterReplaced { local_peer_id, .. } = ev {
+                        return local_peer_id;
+                    }
+                }
+                panic!("missing roster");
+            })
+            .await
+            .unwrap()
+        }
+
+        let c1_id = wait_peer_id(&mut c1_ev_rx).await;
+        let c2_id = wait_peer_id(&mut c2_ev_rx).await;
+        let _c3_id = wait_peer_id(&mut c3_ev_rx).await;
+
+        // 1. C1 whispers specifically to C2 -> C2 receives it; Host and C3 receive NOTHING.
+        let w_c1_c2 = VoiceDatagram {
+            sender_id: 0,
+            target_peer_id: c2_id,
+            audio_seq: 1,
+            flags: FLAG_WHISPER,
+            opus_data: Bytes::from_static(b"c1-to-c2"),
+        }
+        .encode()
+        .unwrap();
+        c1_vout_tx.send(w_c1_c2).await.unwrap();
+
+        let c2_got = tokio::time::timeout(Duration::from_secs(3), c2_vin_rx.recv())
+            .await
+            .expect("c2 whisper recv timeout")
+            .unwrap();
+        let c2_dg = VoiceDatagram::decode(&c2_got).unwrap();
+        assert_eq!(c2_dg.sender_id, c1_id);
+        assert_eq!(c2_dg.target_peer_id, c2_id);
+        assert!(c2_dg.is_whisper());
+        assert_eq!(c2_dg.opus_data.as_ref(), b"c1-to-c2");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), host_vin_rx.recv())
+                .await
+                .is_err(),
+            "Host must NOT hear C1->C2 private whisper"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c3_vin_rx.recv())
+                .await
+                .is_err(),
+            "C3 must NOT hear C1->C2 private whisper"
+        );
+
+        // 2. C1 whispers specifically to Host -> Host receives it; C2 and C3 receive NOTHING.
+        let w_c1_host = VoiceDatagram {
+            sender_id: 0,
+            target_peer_id: HOST_PEER_ID,
+            audio_seq: 2,
+            flags: FLAG_WHISPER,
+            opus_data: Bytes::from_static(b"c1-to-host"),
+        }
+        .encode()
+        .unwrap();
+        c1_vout_tx.send(w_c1_host).await.unwrap();
+
+        let host_got = tokio::time::timeout(Duration::from_secs(3), host_vin_rx.recv())
+            .await
+            .expect("host whisper recv timeout")
+            .unwrap();
+        let host_dg = VoiceDatagram::decode(&host_got).unwrap();
+        assert_eq!(host_dg.sender_id, c1_id);
+        assert_eq!(host_dg.target_peer_id, HOST_PEER_ID);
+        assert!(host_dg.is_whisper());
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c2_vin_rx.recv())
+                .await
+                .is_err(),
+            "C2 must NOT hear C1->Host whisper"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c3_vin_rx.recv())
+                .await
+                .is_err(),
+            "C3 must NOT hear C1->Host whisper"
+        );
+
+        // 3. Host whispers specifically to C2 -> C2 receives it; C1 and C3 receive NOTHING.
+        let w_host_c2 = VoiceDatagram {
+            sender_id: 0,
+            target_peer_id: c2_id,
+            audio_seq: 1,
+            flags: FLAG_WHISPER,
+            opus_data: Bytes::from_static(b"host-to-c2"),
+        }
+        .encode()
+        .unwrap();
+        host_vout_tx.send(w_host_c2).await.unwrap();
+
+        let c2_got2 = tokio::time::timeout(Duration::from_secs(3), c2_vin_rx.recv())
+            .await
+            .expect("c2 from host whisper recv timeout")
+            .unwrap();
+        let c2_dg2 = VoiceDatagram::decode(&c2_got2).unwrap();
+        assert_eq!(c2_dg2.sender_id, HOST_PEER_ID);
+        assert_eq!(c2_dg2.target_peer_id, c2_id);
+        assert!(c2_dg2.is_whisper());
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c1_vin_rx.recv())
+                .await
+                .is_err(),
+            "C1 must NOT hear Host->C2 whisper"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), c3_vin_rx.recv())
+                .await
+                .is_err(),
+            "C3 must NOT hear Host->C2 whisper"
+        );
+
+        c1_cancel.cancel();
+        c2_cancel.cancel();
+        c3_cancel.cancel();
+        host_cancel.cancel();
     }
 }

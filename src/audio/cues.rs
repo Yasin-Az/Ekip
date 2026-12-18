@@ -55,6 +55,10 @@ impl CuePlayer {
                 self.push_tone(659.25, 50, 0.09);
                 self.push_tone(880.0, 75, 0.09);
             }
+            CueKind::WhisperStart => {
+                self.push_tone(620.0, 32, 0.055);
+                self.push_tone(830.0, 44, 0.055);
+            }
         }
     }
 
@@ -74,14 +78,15 @@ impl CuePlayer {
         }
     }
 
-    /// Adds queued cue samples into `mix_buf` (in-place).
-    pub fn mix_into(&mut self, mix_buf: &mut [f32]) {
+    /// Adds queued centered cue samples into stereo `mix_l` and `mix_r` buffers (in-place).
+    pub fn mix_into_stereo(&mut self, mix_l: &mut [f32], mix_r: &mut [f32]) {
         if self.queue.is_empty() {
             return;
         }
-        for s in mix_buf.iter_mut() {
+        for (l, r) in mix_l.iter_mut().zip(mix_r.iter_mut()) {
             if let Some(cue_sample) = self.queue.pop_front() {
-                *s += cue_sample;
+                *l += cue_sample;
+                *r += cue_sample;
             } else {
                 break;
             }

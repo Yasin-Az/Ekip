@@ -10,7 +10,7 @@ use crate::protocol::file_transfer::{
     format_bytes, validate_image_attachment, AttachmentCache, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
 };
 use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_editor_text};
-use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon};
+use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon, draw_whisper_icon};
 use crate::ui::sidebar::avatar_color;
 use crate::ui::theme::active_theme;
 
@@ -119,6 +119,7 @@ pub fn render_chat_area(
     peers: &[PeerDisplay],
     messages: &[ChatEntry],
     attachment_cache: &AttachmentCache,
+    whisper_status_banner: Option<(String, bool)>,
     heartbeat: Option<&UiHeartbeat>,
 ) -> ChatAction {
     let mut action = ChatAction::None;
@@ -157,9 +158,15 @@ pub fn render_chat_area(
     );
     let header_h = 34.0;
     let status_bar_h = if show_reconnect_bar { 40.0 } else { 0.0 };
+    let whisper_bar_h = if whisper_status_banner.is_some() {
+        32.0
+    } else {
+        0.0
+    };
     let staged_h = if show_staged { 66.0 } else { 0.0 };
     let input_bar_h = 62.0 + staged_h;
-    let feed_h = (ui.available_height() - header_h - status_bar_h - input_bar_h).max(80.0);
+    let feed_h =
+        (ui.available_height() - header_h - status_bar_h - whisper_bar_h - input_bar_h).max(80.0);
 
     // Top section header: GROUP TEXT CHAT
     let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
@@ -534,6 +541,44 @@ pub fn render_chat_area(
             );
         }
     });
+
+    // Active Private Whisper Status Banner (directly above chat input bar)
+    if let Some((target_name, blocked)) = whisper_status_banner {
+        let w_rect = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - input_bar_h - whisper_bar_h),
+            Pos2::new(rect.right(), rect.bottom() - input_bar_h),
+        );
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(w_rect.shrink2(Vec2::new(16.0, 3.0))),
+            |ui| {
+                let (bg, border, fg) = if blocked {
+                    (t.warn_bg, t.warn_border, t.warn_text)
+                } else {
+                    (t.accent_bg, t.accent, t.accent_text)
+                };
+                egui::Frame::none()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_centered(|ui| {
+                            let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            draw_whisper_icon(ui.painter(), ic_r, fg);
+                            ui.add_space(4.0);
+                            let formatted_target = format_display_text(&target_name);
+                            let msg = if blocked {
+                                format!("Whisper blocked — unmute or undeafen to whisper to {formatted_target}")
+                            } else {
+                                format!("Whispering to {formatted_target} — private")
+                            };
+                            ui.label(RichText::new(msg).size(12.0).strong().color(fg));
+                        });
+                    });
+            },
+        );
+    }
 
     // Bottom input bar
     if let Some(hb) = heartbeat {
@@ -1727,6 +1772,7 @@ mod tests {
                         &messages,
                         &cache,
                         None,
+                        None,
                     ) {
                         sent_text = Some(txt);
                     }
@@ -1759,6 +1805,7 @@ mod tests {
                         &peers,
                         &messages,
                         &cache,
+                        None,
                         None,
                     );
                 });
@@ -1806,6 +1853,7 @@ mod tests {
                     &messages,
                     &cache,
                     None,
+                    None,
                 );
             });
         });
@@ -1831,6 +1879,7 @@ mod tests {
                     &peers,
                     &messages,
                     &cache,
+                    None,
                     None,
                 );
                 assert!(matches!(act, ChatAction::None));

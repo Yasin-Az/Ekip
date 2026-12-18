@@ -35,7 +35,7 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    MigrationSnapshot, VoiceDatagram, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, VoiceDatagram, FLAG_WHISPER, MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::format_room_code;
 use crate::protocol::types::{
@@ -428,6 +428,7 @@ pub async fn run_host_session(
                             let rc = room_crypto.read().await;
                             rc.seal_voice_into(
                                 HOST_PEER_ID,
+                                dg.target_peer_id,
                                 dg.audio_seq,
                                 dg.flags,
                                 &dg.opus_data,
@@ -438,10 +439,19 @@ pub async fn run_host_session(
                             let sealed_bytes = Bytes::copy_from_slice(&seal_scratch);
                             let guard = state.read().await;
                             let mut sent_any = false;
-                            for peer in guard.peers.values() {
-                                if !peer.info.deafened {
-                                    let _ = peer.conn.send_datagram(sealed_bytes.clone());
-                                    sent_any = true;
+                            if dg.target_peer_id == 0 {
+                                for peer in guard.peers.values() {
+                                    if !peer.info.deafened {
+                                        let _ = peer.conn.send_datagram(sealed_bytes.clone());
+                                        sent_any = true;
+                                    }
+                                }
+                            } else if dg.target_peer_id != HOST_PEER_ID {
+                                if let Some(peer) = guard.peers.get(&dg.target_peer_id) {
+                                    if !peer.info.deafened {
+                                        let _ = peer.conn.send_datagram(sealed_bytes);
+                                        sent_any = true;
+                                    }
                                 }
                             }
                             if sent_any {
@@ -1786,27 +1796,60 @@ async fn handle_incoming_peer(
                                     let rc = room_crypto.read().await;
                                     rc.open_voice_into(&raw, &mut open_scratch)
                                 };
-                                let Ok((sid, seq, flags, plain_len)) = opened else {
+                                let Ok((sid, target_peer_id, seq, flags, plain_len)) = opened else {
                                     continue;
                                 };
-                                voice_pkts_sec.fetch_add(1, Ordering::Relaxed);
-                                if !host_deafened.load(Ordering::Relaxed) {
-                                    if let Ok(local_dg) = VoiceDatagram::encode_parts_into(
-                                        sid,
-                                        seq,
-                                        flags,
-                                        &open_scratch[..plain_len],
-                                        &mut dgram_scratch,
-                                    ) {
-                                        let _ = voice_in_tx.try_send(local_dg);
-                                    }
+                                if target_peer_id == 0 && (flags & FLAG_WHISPER) != 0 {
+                                    open_scratch.zeroize();
+                                    open_scratch.clear();
+                                    continue;
                                 }
-                                open_scratch.zeroize();
-                                open_scratch.clear();
-                                let guard = state.read().await;
-                                for (other_id, other) in &guard.peers {
-                                    if *other_id != peer_id && !other.info.deafened {
-                                        let _ = other.conn.send_datagram(raw.clone());
+                                voice_pkts_sec.fetch_add(1, Ordering::Relaxed);
+                                if target_peer_id == 0 {
+                                    if !host_deafened.load(Ordering::Relaxed) {
+                                        if let Ok(local_dg) = VoiceDatagram::encode_parts_into(
+                                            sid,
+                                            0,
+                                            seq,
+                                            flags,
+                                            &open_scratch[..plain_len],
+                                            &mut dgram_scratch,
+                                        ) {
+                                            let _ = voice_in_tx.try_send(local_dg);
+                                        }
+                                    }
+                                    open_scratch.zeroize();
+                                    open_scratch.clear();
+                                    let guard = state.read().await;
+                                    for (other_id, other) in &guard.peers {
+                                        if *other_id != peer_id && !other.info.deafened {
+                                            let _ = other.conn.send_datagram(raw.clone());
+                                        }
+                                    }
+                                } else if target_peer_id == HOST_PEER_ID {
+                                    if !host_deafened.load(Ordering::Relaxed) {
+                                        if let Ok(local_dg) = VoiceDatagram::encode_parts_into(
+                                            sid,
+                                            HOST_PEER_ID,
+                                            seq,
+                                            flags,
+                                            &open_scratch[..plain_len],
+                                            &mut dgram_scratch,
+                                        ) {
+                                            let _ = voice_in_tx.try_send(local_dg);
+                                        }
+                                    }
+                                    open_scratch.zeroize();
+                                    open_scratch.clear();
+                                } else {
+                                    // Private peer-to-peer whisper: forward ONLY to target_peer_id; never deliver to Host audio or other peers.
+                                    open_scratch.zeroize();
+                                    open_scratch.clear();
+                                    let guard = state.read().await;
+                                    if let Some(target_peer) = guard.peers.get(&target_peer_id) {
+                                        if target_peer_id != peer_id && !target_peer.info.deafened {
+                                            let _ = target_peer.conn.send_datagram(raw);
+                                        }
                                     }
                                 }
                             }

@@ -251,6 +251,14 @@ impl CapturePipeline {
         }
     }
 
+    /// Clears pre-roll and gate hangover state when switching between room broadcast and private whisper.
+    pub fn flush_silence_state(&mut self) {
+        self.pre_roll.clear();
+        self.hangover_left = 0;
+        self.was_active = false;
+        self.pending_eot_packets = 0;
+    }
+
     pub fn process_20ms(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
@@ -260,8 +268,15 @@ impl CapturePipeline {
         ptt_active: bool,
     ) -> CaptureOutput {
         let mut packets = Vec::new();
-        let (speaking, mic_level_db) =
-            self.process_20ms_into(frame, muted, deafened, cfg, ptt_active, &mut packets);
+        let (speaking, mic_level_db) = self.process_20ms_into(
+            frame,
+            muted,
+            deafened,
+            cfg,
+            ptt_active,
+            false,
+            &mut packets,
+        );
         CaptureOutput {
             packets,
             speaking,
@@ -276,6 +291,7 @@ impl CapturePipeline {
         deafened: bool,
         cfg: &AudioConfig,
         ptt_active: bool,
+        whisper_hold: bool,
         packets: &mut Vec<CaptureTxPacket>,
     ) -> (bool, f32) {
         self.set_noise_suppression(cfg.noise_suppression);
@@ -309,11 +325,15 @@ impl CapturePipeline {
         let vad_prob = vad0.max(vad1);
 
         // 3. Apply Mic Input Gain (-6..+24 dB) + Per-Sample AGC (+12 dB max, -18 dBFS target) + Soft Limiter (-1 dBFS)
-        let speech_hint = match cfg.voice_mode {
-            VoiceMode::AlwaysOpen => true,
-            VoiceMode::PushToTalk => ptt_active || self.hangover_left > 0,
-            VoiceMode::VoiceActivation => {
-                vad_prob > 0.25 || compute_rms_db(&buf) + cfg.mic_gain_db >= cfg.vad_threshold_db
+        let speech_hint = if whisper_hold {
+            true
+        } else {
+            match cfg.voice_mode {
+                VoiceMode::AlwaysOpen => true,
+                VoiceMode::PushToTalk => ptt_active || self.hangover_left > 0,
+                VoiceMode::VoiceActivation => {
+                    vad_prob > 0.25 || compute_rms_db(&buf) + cfg.mic_gain_db >= cfg.vad_threshold_db
+                }
             }
         };
         self.agc.process_in_place(
@@ -326,26 +346,34 @@ impl CapturePipeline {
         // 4. Measure RMS dBFS after processing for VAD & live Settings meter
         let rms_db = compute_rms_db(&buf);
 
-        // 5. Voice Gate (VAD with 500ms hangover, Push-to-Talk with 200ms release delay, or Always Open)
-        let gate_open_now = match cfg.voice_mode {
-            VoiceMode::AlwaysOpen => true,
-            VoiceMode::PushToTalk => ptt_active,
-            VoiceMode::VoiceActivation => {
-                let rnnoise_ok = match self.suppressor_mode {
-                    NoiseSuppressionMode::Light | NoiseSuppressionMode::Strong => vad_prob > 0.30,
-                    NoiseSuppressionMode::Off => true,
-                };
-                rms_db >= cfg.vad_threshold_db && rnnoise_ok
+        // 5. Voice Gate (Whisper hold, VAD with 500ms hangover, Push-to-Talk with 200ms release delay, or Always Open)
+        let gate_open_now = if whisper_hold {
+            true
+        } else {
+            match cfg.voice_mode {
+                VoiceMode::AlwaysOpen => true,
+                VoiceMode::PushToTalk => ptt_active,
+                VoiceMode::VoiceActivation => {
+                    let rnnoise_ok = match self.suppressor_mode {
+                        NoiseSuppressionMode::Light | NoiseSuppressionMode::Strong => vad_prob > 0.30,
+                        NoiseSuppressionMode::Off => true,
+                    };
+                    rms_db >= cfg.vad_threshold_db && rnnoise_ok
+                }
             }
         };
 
         let just_triggered = !self.was_active && gate_open_now;
 
         let transmit_audio = if gate_open_now {
-            self.hangover_left = match cfg.voice_mode {
-                VoiceMode::VoiceActivation => HANGOVER_FRAMES,
-                VoiceMode::PushToTalk => PTT_RELEASE_DELAY_FRAMES,
-                VoiceMode::AlwaysOpen => 0,
+            self.hangover_left = if whisper_hold {
+                0
+            } else {
+                match cfg.voice_mode {
+                    VoiceMode::VoiceActivation => HANGOVER_FRAMES,
+                    VoiceMode::PushToTalk => PTT_RELEASE_DELAY_FRAMES,
+                    VoiceMode::AlwaysOpen => 0,
+                }
             };
             self.was_active = true;
             self.pending_eot_packets = 0;

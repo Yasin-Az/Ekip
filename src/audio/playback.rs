@@ -13,7 +13,7 @@ use rubato::{
 
 use crate::audio::codec::{FRAME_SAMPLES, SAMPLE_RATE_HZ};
 
-const RING_CAPACITY_SAMPLES: usize = SAMPLE_RATE_HZ; // 1 second mono buffer
+const RING_CAPACITY_SAMPLES: usize = SAMPLE_RATE_HZ * 2; // 1 second interleaved stereo buffer (L, R)
 
 pub struct PlaybackStreamHandle {
     pub _stream: Stream,
@@ -104,8 +104,8 @@ fn try_open_playback_with_config(
 
     let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
     let (mut producer, mut consumer) = rb.split();
-    // Pre-prime 40ms of silence so hardware callback never starts on an empty ringbuf.
-    let prime_samples = ((sample_rate as usize) / 25).min(RING_CAPACITY_SAMPLES / 4);
+    // Pre-prime 40ms of interleaved stereo silence so hardware callback never starts on an empty ringbuf.
+    let prime_samples = (((sample_rate as usize) / 25) * 2).min(RING_CAPACITY_SAMPLES / 4);
     for _ in 0..prime_samples {
         let _ = producer.try_push(0.0);
     }
@@ -117,12 +117,12 @@ fn try_open_playback_with_config(
         err_cb_flag.store(true, Ordering::Release);
     };
 
-    // Real-time cpal callback: strictly lock-free ringbuf pops only, duplicating mono into all channels.
+    // Real-time cpal callback: strictly lock-free ringbuf pops only (stereo L/R or mono downmix).
     let stream = match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             &config,
             move |data: &mut [f32], _| {
-                pop_upmixed_f32(data, channels, &mut consumer);
+                pop_stereo_f32(data, channels, &mut consumer);
             },
             err_fn,
             None,
@@ -130,7 +130,7 @@ fn try_open_playback_with_config(
         SampleFormat::I16 => device.build_output_stream(
             &config,
             move |data: &mut [i16], _| {
-                pop_upmixed_i16(data, channels, &mut consumer);
+                pop_stereo_i16(data, channels, &mut consumer);
             },
             err_fn,
             None,
@@ -138,7 +138,7 @@ fn try_open_playback_with_config(
         SampleFormat::U16 => device.build_output_stream(
             &config,
             move |data: &mut [u16], _| {
-                pop_upmixed_u16(data, channels, &mut consumer);
+                pop_stereo_u16(data, channels, &mut consumer);
             },
             err_fn,
             None,
@@ -170,40 +170,66 @@ fn select_output_device(host: &cpal::Host, preferred_name: Option<&str>) -> Resu
 }
 
 #[inline]
-fn pop_upmixed_f32(data: &mut [f32], channels: usize, cons: &mut HeapCons<f32>) {
+fn pop_stereo_f32(data: &mut [f32], channels: usize, cons: &mut HeapCons<f32>) {
     if channels == 1 {
-        let popped = cons.pop_slice(data);
-        if popped < data.len() {
-            data[popped..].fill(0.0);
+        for sample in data.iter_mut() {
+            let l = cons.try_pop().unwrap_or(0.0);
+            let r = cons.try_pop().unwrap_or(0.0);
+            *sample = 0.5 * (l + r);
         }
         return;
     }
     for frame in data.chunks_exact_mut(channels) {
-        let s = cons.try_pop().unwrap_or(0.0);
-        for ch in frame.iter_mut() {
-            *ch = s;
+        let l = cons.try_pop().unwrap_or(0.0);
+        let r = cons.try_pop().unwrap_or(0.0);
+        frame[0] = l;
+        frame[1] = r;
+        for ch in frame[2..].iter_mut() {
+            *ch = 0.0;
         }
     }
 }
 
 #[inline]
-fn pop_upmixed_i16(data: &mut [i16], channels: usize, cons: &mut HeapCons<f32>) {
+fn pop_stereo_i16(data: &mut [i16], channels: usize, cons: &mut HeapCons<f32>) {
+    if channels == 1 {
+        for sample in data.iter_mut() {
+            let l = cons.try_pop().unwrap_or(0.0);
+            let r = cons.try_pop().unwrap_or(0.0);
+            let s = (0.5 * (l + r)).clamp(-1.0, 1.0);
+            *sample = (s * 32767.0) as i16;
+        }
+        return;
+    }
     for frame in data.chunks_exact_mut(channels) {
-        let s = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        let q = (s * 32767.0) as i16;
-        for ch in frame.iter_mut() {
-            *ch = q;
+        let l = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
+        let r = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
+        frame[0] = (l * 32767.0) as i16;
+        frame[1] = (r * 32767.0) as i16;
+        for ch in frame[2..].iter_mut() {
+            *ch = 0;
         }
     }
 }
 
 #[inline]
-fn pop_upmixed_u16(data: &mut [u16], channels: usize, cons: &mut HeapCons<f32>) {
+fn pop_stereo_u16(data: &mut [u16], channels: usize, cons: &mut HeapCons<f32>) {
+    if channels == 1 {
+        for sample in data.iter_mut() {
+            let l = cons.try_pop().unwrap_or(0.0);
+            let r = cons.try_pop().unwrap_or(0.0);
+            let s = (0.5 * (l + r)).clamp(-1.0, 1.0);
+            *sample = ((s * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+        }
+        return;
+    }
     for frame in data.chunks_exact_mut(channels) {
-        let s = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
-        let q = ((s * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
-        for ch in frame.iter_mut() {
-            *ch = q;
+        let l = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
+        let r = cons.try_pop().unwrap_or(0.0).clamp(-1.0, 1.0);
+        frame[0] = ((l * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+        frame[1] = ((r * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+        for ch in frame[2..].iter_mut() {
+            *ch = 32768;
         }
     }
 }
@@ -237,13 +263,14 @@ impl PlaybackBackendResampler {
     }
 }
 
-/// Persistent anti-aliased FFT / Sinc resampler converting 48 kHz mono 960-sample frames
-/// cleanly to the OS playback device sample rate outside the real-time cpal callback.
+/// Persistent anti-aliased FFT / Sinc resampler converting 48 kHz stereo 960-sample frames
+/// cleanly to the OS playback device sample rate as interleaved stereo samples outside the cpal callback.
 pub struct PlaybackResampler {
     dst_rate: u32,
     resampler: Option<PlaybackBackendResampler>,
     in_buf: Vec<Vec<f32>>,
     out_buf: Vec<Vec<f32>>,
+    interleaved_scratch: Vec<f32>,
 }
 
 impl PlaybackResampler {
@@ -251,8 +278,8 @@ impl PlaybackResampler {
         let (resampler, out_cap) = if dst_rate == SAMPLE_RATE_HZ as u32 {
             (None, FRAME_SAMPLES)
         } else if (dst_rate as usize) % 100 == 0 {
-            let fft = FftFixedIn::<f32>::new(SAMPLE_RATE_HZ, dst_rate as usize, FRAME_SAMPLES, 2, 1)
-                .context("construct playback FftFixedIn resampler")?;
+            let fft = FftFixedIn::<f32>::new(SAMPLE_RATE_HZ, dst_rate as usize, FRAME_SAMPLES, 2, 2)
+                .context("construct playback FftFixedIn stereo resampler")?;
             let max_out = fft.output_frames_max();
             (Some(PlaybackBackendResampler::Fft(fft)), max_out)
         } else {
@@ -264,37 +291,66 @@ impl PlaybackResampler {
                 interpolation: SincInterpolationType::Cubic,
                 window: WindowFunction::BlackmanHarris2,
             };
-            let sinc = SincFixedIn::<f32>::new(ratio, 1.05, params, FRAME_SAMPLES, 1)
-                .context("construct playback SincFixedIn resampler")?;
+            let sinc = SincFixedIn::<f32>::new(ratio, 1.05, params, FRAME_SAMPLES, 2)
+                .context("construct playback SincFixedIn stereo resampler")?;
             let max_out = sinc.output_frames_max();
             (Some(PlaybackBackendResampler::Sinc(sinc)), max_out)
         };
+        let buf_frames = out_cap.max(FRAME_SAMPLES) + 64;
         Ok(Self {
             dst_rate,
             resampler,
-            in_buf: vec![vec![0.0; FRAME_SAMPLES]],
-            out_buf: vec![vec![0.0; out_cap.max(FRAME_SAMPLES) + 64]],
+            in_buf: vec![vec![0.0; FRAME_SAMPLES]; 2],
+            out_buf: vec![vec![0.0; buf_frames]; 2],
+            interleaved_scratch: vec![0.0; buf_frames * 2],
         })
     }
 
+    /// Total interleaved stereo samples (`L + R`) produced per 20 ms tick.
     pub fn nominal_frame_samples(&self) -> usize {
-        ((FRAME_SAMPLES as u64 * self.dst_rate as u64) / SAMPLE_RATE_HZ as u64).max(1) as usize
+        (((FRAME_SAMPLES as u64 * self.dst_rate as u64) / SAMPLE_RATE_HZ as u64).max(1) as usize)
+            * 2
     }
 
-    pub fn push_frame(&mut self, frame_960: &[f32; FRAME_SAMPLES], prod: &mut HeapProd<f32>) {
+    pub fn push_stereo_frame(
+        &mut self,
+        left_960: &[f32; FRAME_SAMPLES],
+        right_960: &[f32; FRAME_SAMPLES],
+        prod: &mut HeapProd<f32>,
+    ) {
         match &mut self.resampler {
             None => {
-                let _ = prod.push_slice(frame_960);
+                let total = FRAME_SAMPLES * 2;
+                if self.interleaved_scratch.len() < total {
+                    self.interleaved_scratch.resize(total, 0.0);
+                }
+                for i in 0..FRAME_SAMPLES {
+                    self.interleaved_scratch[i * 2] = left_960[i];
+                    self.interleaved_scratch[i * 2 + 1] = right_960[i];
+                }
+                let _ = prod.push_slice(&self.interleaved_scratch[..total]);
             }
             Some(rs) => {
-                self.in_buf[0].copy_from_slice(frame_960);
+                self.in_buf[0].copy_from_slice(left_960);
+                self.in_buf[1].copy_from_slice(right_960);
                 let needed_out = rs.output_frames_max();
                 if self.out_buf[0].len() < needed_out {
                     self.out_buf[0].resize(needed_out, 0.0);
                 }
+                if self.out_buf[1].len() < needed_out {
+                    self.out_buf[1].resize(needed_out, 0.0);
+                }
                 if let Ok((_, out_len)) = rs.process_into_buffer(&self.in_buf, &mut self.out_buf) {
                     if out_len > 0 {
-                        let _ = prod.push_slice(&self.out_buf[0][..out_len]);
+                        let total = out_len * 2;
+                        if self.interleaved_scratch.len() < total {
+                            self.interleaved_scratch.resize(total, 0.0);
+                        }
+                        for i in 0..out_len {
+                            self.interleaved_scratch[i * 2] = self.out_buf[0][i];
+                            self.interleaved_scratch[i * 2 + 1] = self.out_buf[1][i];
+                        }
+                        let _ = prod.push_slice(&self.interleaved_scratch[..total]);
                     }
                 }
             }
@@ -307,24 +363,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stereo_upmix_duplicates_mono_and_fft_48000_to_44100() {
+    fn stereo_output_preserves_lr_downmixes_mono_and_resamples_48k_to_44100() {
         let rb = HeapRb::<f32>::new(4096);
         let (mut prod, mut cons) = rb.split();
-        prod.push_slice(&[0.25_f32, -0.5_f32]);
+        prod.push_slice(&[0.25_f32, -0.5_f32, 0.8_f32, 0.2_f32]);
         let mut stereo_out = [0.0_f32; 4];
-        pop_upmixed_f32(&mut stereo_out, 2, &mut cons);
-        assert_eq!(stereo_out, [0.25, 0.25, -0.5, -0.5]);
+        pop_stereo_f32(&mut stereo_out, 2, &mut cons);
+        assert_eq!(stereo_out, [0.25, -0.5, 0.8, 0.2]);
 
-        let rb2 = HeapRb::<f32>::new(16384);
+        // Mono device downmixes (L + R) * 0.5 cleanly
+        prod.push_slice(&[0.8_f32, -0.2_f32]);
+        let mut mono_out = [0.0_f32; 1];
+        pop_stereo_f32(&mut mono_out, 1, &mut cons);
+        assert!((mono_out[0] - 0.3).abs() < 1e-6);
+
+        let rb2 = HeapRb::<f32>::new(32768);
         let (mut p2, mut c2) = rb2.split();
         let mut rs = PlaybackResampler::new(44_100).unwrap();
-        let frame = [0.1_f32; FRAME_SAMPLES];
+        let left = [0.1_f32; FRAME_SAMPLES];
+        let right = [-0.2_f32; FRAME_SAMPLES];
         for _ in 0..5 {
-            rs.push_frame(&frame, &mut p2);
+            rs.push_stereo_frame(&left, &right, &mut p2);
         }
-        let mut out = vec![0.0_f32; 8192];
+        let mut out = vec![0.0_f32; 16384];
         let popped = c2.pop_slice(&mut out);
-        assert!(popped >= 4000);
+        assert!(popped >= 8000);
         assert!(out[..popped].iter().all(|x| x.is_finite()));
     }
 }

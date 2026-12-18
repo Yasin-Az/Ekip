@@ -9,8 +9,9 @@ use crate::protocol::types::{LeaveReason, PeerId, PeerInfo, MAX_ROOM_PEERS};
 
 pub const MAX_CONTROL_FRAME_BYTES: usize = 32 * 1024; // 32 KiB hard cap checked before allocation
 pub const MAX_VOICE_DATAGRAM_BYTES: usize = 1200; // Fits single QUIC datagram MTU including 96kbps Studio VBR peaks + AEAD tag
-pub const VOICE_HEADER_LEN: usize = 7;
+pub const VOICE_HEADER_LEN: usize = 9;
 pub const FLAG_END_OF_TALKSPURT: u8 = 0x01;
+pub const FLAG_WHISPER: u8 = 0x02;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct MigrationSnapshot {
@@ -159,6 +160,8 @@ pub enum ControlMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceDatagram {
     pub sender_id: PeerId,
+    /// `0` = broadcast to room, `> 0` = private whisper to that exact `PeerId`.
+    pub target_peer_id: PeerId,
     pub audio_seq: u32,
     pub flags: u8,
     pub opus_data: Bytes,
@@ -169,10 +172,15 @@ impl VoiceDatagram {
         (self.flags & FLAG_END_OF_TALKSPURT) != 0
     }
 
+    pub fn is_whisper(&self) -> bool {
+        (self.flags & FLAG_WHISPER) != 0 || self.target_peer_id != 0
+    }
+
     pub fn encode(&self) -> Result<Bytes> {
         let mut scratch = BytesMut::with_capacity(VOICE_HEADER_LEN + self.opus_data.len());
         Self::encode_parts_into(
             self.sender_id,
+            self.target_peer_id,
             self.audio_seq,
             self.flags,
             &self.opus_data,
@@ -182,6 +190,7 @@ impl VoiceDatagram {
 
     pub fn encode_parts_into(
         sender_id: u16,
+        target_peer_id: u16,
         audio_seq: u32,
         flags: u8,
         opus_data: &[u8],
@@ -198,6 +207,7 @@ impl VoiceDatagram {
         scratch.clear();
         scratch.reserve(total);
         scratch.put_u16(sender_id);
+        scratch.put_u16(target_peer_id);
         scratch.put_u32(audio_seq);
         scratch.put_u8(flags);
         scratch.extend_from_slice(opus_data);
@@ -209,11 +219,13 @@ impl VoiceDatagram {
             bail!("invalid voice datagram length: {}", raw.len());
         }
         let sender_id = u16::from_be_bytes([raw[0], raw[1]]);
-        let audio_seq = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
-        let flags = raw[6];
+        let target_peer_id = u16::from_be_bytes([raw[2], raw[3]]);
+        let audio_seq = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let flags = raw[8];
         let opus_data = Bytes::copy_from_slice(&raw[VOICE_HEADER_LEN..]);
         Ok(Self {
             sender_id,
+            target_peer_id,
             audio_seq,
             flags,
             opus_data,
@@ -297,6 +309,7 @@ mod tests {
     fn voice_datagram_roundtrip_and_flags() {
         let dg = VoiceDatagram {
             sender_id: 2,
+            target_peer_id: 0,
             audio_seq: 42,
             flags: FLAG_END_OF_TALKSPURT,
             opus_data: Bytes::from_static(b"abc"),
@@ -306,18 +319,38 @@ mod tests {
 
         let decoded = VoiceDatagram::decode(&encoded).unwrap();
         assert_eq!(decoded.sender_id, 2);
+        assert_eq!(decoded.target_peer_id, 0);
         assert_eq!(decoded.audio_seq, 42);
         assert!(decoded.is_end_of_talkspurt());
+        assert!(!decoded.is_whisper());
         assert_eq!(decoded.opus_data.as_ref(), b"abc");
+
+        let whisper = VoiceDatagram {
+            sender_id: 3,
+            target_peer_id: 1,
+            audio_seq: 77,
+            flags: FLAG_WHISPER,
+            opus_data: Bytes::from_static(b"wsp"),
+        };
+        let w_enc = whisper.encode().unwrap();
+        assert_eq!(w_enc.len(), VOICE_HEADER_LEN + 3);
+        let w_dec = VoiceDatagram::decode(&w_enc).unwrap();
+        assert_eq!(w_dec.sender_id, 3);
+        assert_eq!(w_dec.target_peer_id, 1);
+        assert_eq!(w_dec.audio_seq, 77);
+        assert!(w_dec.is_whisper());
+        assert!(!w_dec.is_end_of_talkspurt());
+        assert_eq!(w_dec.opus_data.as_ref(), b"wsp");
     }
 
     #[test]
     fn voice_datagram_rejects_oversized_and_undersized() {
-        assert!(VoiceDatagram::decode(&[0u8; 6]).is_err());
+        assert!(VoiceDatagram::decode(&[0u8; 8]).is_err());
         assert!(VoiceDatagram::decode(&[0u8; MAX_VOICE_DATAGRAM_BYTES + 1]).is_err());
 
         let big = VoiceDatagram {
             sender_id: 1,
+            target_peer_id: 0,
             audio_seq: 1,
             flags: 0,
             opus_data: Bytes::from(vec![0u8; MAX_VOICE_DATAGRAM_BYTES]),

@@ -1349,6 +1349,7 @@ async fn run_connected_loop_inner(
                             .and_then(|c| {
                                 c.seal_voice_into(
                                     my_peer_id,
+                                    dg.target_peer_id,
                                     dg.audio_seq,
                                     dg.flags,
                                     &dg.opus_data,
@@ -1371,10 +1372,13 @@ async fn run_connected_loop_inner(
                                 .read()
                                 .ok()
                                 .and_then(|c| c.open_voice_into(&raw, &mut open_scratch).ok());
-                            if let Some((sender_id, audio_seq, flags, plain_len)) = opened {
-                                if sender_id != my_peer_id {
+                            if let Some((sender_id, target_peer_id, audio_seq, flags, plain_len)) = opened {
+                                if sender_id != my_peer_id
+                                    && (target_peer_id == 0 || target_peer_id == my_peer_id)
+                                {
                                     if let Ok(plain_dg) = VoiceDatagram::encode_parts_into(
                                         sender_id,
+                                        target_peer_id,
                                         audio_seq,
                                         flags,
                                         &open_scratch[..plain_len],
