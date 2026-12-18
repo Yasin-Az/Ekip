@@ -885,14 +885,22 @@ fn run_playback_loop(
 
             // Compute smooth per-sample ducking curve for non-whispering peers (~15ms attack, ~200ms release)
             let target_duck = if any_whispering { DUCK_TARGET_GAIN } else { 1.0 };
-            let alpha = if target_duck < duck_gain {
-                DUCK_ATTACK_ALPHA
+            let duck_active_this_tick = any_whispering || (1.0 - duck_gain).abs() > 1e-3;
+            if duck_active_this_tick {
+                let alpha = if target_duck < duck_gain {
+                    DUCK_ATTACK_ALPHA
+                } else {
+                    DUCK_RELEASE_ALPHA
+                };
+                for d in duck_curve.iter_mut() {
+                    duck_gain += alpha * (target_duck - duck_gain);
+                    *d = duck_gain;
+                }
+                if !any_whispering && (1.0 - duck_gain).abs() <= 1e-3 {
+                    duck_gain = 1.0;
+                }
             } else {
-                DUCK_RELEASE_ALPHA
-            };
-            for d in duck_curve.iter_mut() {
-                duck_gain += alpha * (target_duck - duck_gain);
-                *d = duck_gain;
+                duck_gain = 1.0;
             }
 
             // Pass 2: Apply lazy RX Enhance, per-peer volume/mute, spatial panning, and auto-ducking
@@ -930,7 +938,7 @@ fn run_playback_loop(
                         enh.process_20ms(&mut entry.scratch_mono);
                     }
 
-                    let duck = if any_whispering && !entry.whisper_this_tick {
+                    let duck = if duck_active_this_tick && !entry.whisper_this_tick {
                         Some(&duck_curve)
                     } else {
                         None

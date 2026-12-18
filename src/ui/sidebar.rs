@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const MOUSE_WHISPER_HOLD_MS: u128 = 220;
 
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
@@ -255,6 +257,7 @@ pub fn render_sidebar(
 
                             let scroll_w = ui.available_width().min(content_w);
                             let mut held_mouse_whisper: Option<u16> = None;
+                            let mut any_mouse_whisper_down = false;
                             for peer in peers {
                                 let is_local = peer.peer_id == local_peer_id;
                                 let pref = peer_prefs
@@ -296,6 +299,7 @@ pub fn render_sidebar(
                                     spatial_badge,
                                     &mut sidebar.mouse_whisper_pressed,
                                     &mut held_mouse_whisper,
+                                    &mut any_mouse_whisper_down,
                                 );
 
                                 if kick_clicked {
@@ -317,7 +321,7 @@ pub fn render_sidebar(
                                 }
                             }
                             sidebar.mouse_whisper_active_peer = held_mouse_whisper;
-                            if held_mouse_whisper.is_none() {
+                            if !any_mouse_whisper_down {
                                 sidebar.mouse_whisper_pressed = None;
                             }
                             ui.add_space(8.0);
@@ -492,6 +496,7 @@ fn render_member_card(
     spatial_badge: Option<&'static str>,
     mouse_whisper_pressed: &mut Option<(u16, Instant)>,
     held_mouse_whisper: &mut Option<u16>,
+    any_mouse_whisper_down: &mut bool,
 ) -> (bool, bool, bool, Option<PeerAudioPref>) {
     let t = active_theme();
     let side_pad = 10.0_f32;
@@ -690,29 +695,47 @@ fn render_member_card(
                 // Remote peer Whisper quick-hold / target button
                 if let Some(w_resp) = whisper_resp {
                     let down_now = w_resp.is_pointer_button_down_on();
+                    let mut hold_active_now = false;
                     if down_now {
-                        *held_mouse_whisper = Some(peer.peer_id);
-                        if mouse_whisper_pressed
-                            .as_ref()
-                            .is_none_or(|(pid, _)| *pid != peer.peer_id)
-                        {
-                            *mouse_whisper_pressed = Some((peer.peer_id, Instant::now()));
+                        *any_mouse_whisper_down = true;
+                        let started_at = if let Some((pid, t0)) = *mouse_whisper_pressed {
+                            if pid == peer.peer_id {
+                                t0
+                            } else {
+                                let now = Instant::now();
+                                *mouse_whisper_pressed = Some((peer.peer_id, now));
+                                now
+                            }
+                        } else {
+                            let now = Instant::now();
+                            *mouse_whisper_pressed = Some((peer.peer_id, now));
+                            now
+                        };
+                        let elapsed_ms = started_at.elapsed().as_millis();
+                        if elapsed_ms >= MOUSE_WHISPER_HOLD_MS {
+                            *held_mouse_whisper = Some(peer.peer_id);
+                            hold_active_now = true;
+                        } else {
+                            let wait_ms = (MOUSE_WHISPER_HOLD_MS - elapsed_ms).min(40) as u64;
+                            ui.ctx()
+                                .request_repaint_after(Duration::from_millis(wait_ms.max(10)));
                         }
                     }
-                    let w_fill = if is_active_whisper_tx || down_now {
+                    let tx_highlight = is_active_whisper_tx || hold_active_now;
+                    let w_fill = if tx_highlight {
                         t.accent
                     } else if is_whisper_target {
                         t.accent_bg
-                    } else if w_resp.hovered() {
+                    } else if w_resp.hovered() || down_now {
                         t.bg_surface
                     } else {
                         Color32::TRANSPARENT
                     };
-                    let w_fg = if is_active_whisper_tx || down_now {
+                    let w_fg = if tx_highlight {
                         t.on_accent_text
                     } else if is_whisper_target {
                         t.accent_text
-                    } else if w_resp.hovered() || card_hovered {
+                    } else if w_resp.hovered() || down_now || card_hovered {
                         t.text_primary
                     } else {
                         t.text_muted
@@ -723,7 +746,11 @@ fn render_member_card(
                             Rounding::same(5.0),
                             w_fill,
                             Stroke::new(
-                                if is_whisper_target || down_now { 1.0_f32 } else { 0.0_f32 },
+                                if is_whisper_target || tx_highlight {
+                                    1.0_f32
+                                } else {
+                                    0.0_f32
+                                },
                                 t.accent,
                             ),
                         );
@@ -733,7 +760,9 @@ fn render_member_card(
                         let was_quick_click = mouse_whisper_pressed
                             .as_ref()
                             .filter(|(pid, _)| *pid == peer.peer_id)
-                            .is_none_or(|(_, t0)| t0.elapsed().as_millis() < 260);
+                            .is_none_or(|(_, t0)| {
+                                t0.elapsed().as_millis() < MOUSE_WHISPER_HOLD_MS
+                            });
                         if was_quick_click {
                             toggle_whisper_target = true;
                         }
@@ -1184,38 +1213,56 @@ fn render_member_card(
                         let (dw_rect, dw_resp) =
                             ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
                         let dw_down = dw_resp.is_pointer_button_down_on();
+                        let mut dw_hold_active = false;
                         if dw_down {
-                            *held_mouse_whisper = Some(peer.peer_id);
-                            if mouse_whisper_pressed
-                                .as_ref()
-                                .is_none_or(|(pid, _)| *pid != peer.peer_id)
-                            {
-                                *mouse_whisper_pressed = Some((peer.peer_id, Instant::now()));
+                            *any_mouse_whisper_down = true;
+                            let started_at = if let Some((pid, t0)) = *mouse_whisper_pressed {
+                                if pid == peer.peer_id {
+                                    t0
+                                } else {
+                                    let now = Instant::now();
+                                    *mouse_whisper_pressed = Some((peer.peer_id, now));
+                                    now
+                                }
+                            } else {
+                                let now = Instant::now();
+                                *mouse_whisper_pressed = Some((peer.peer_id, now));
+                                now
+                            };
+                            let elapsed_ms = started_at.elapsed().as_millis();
+                            if elapsed_ms >= MOUSE_WHISPER_HOLD_MS {
+                                *held_mouse_whisper = Some(peer.peer_id);
+                                dw_hold_active = true;
+                            } else {
+                                let wait_ms = (MOUSE_WHISPER_HOLD_MS - elapsed_ms).min(40) as u64;
+                                ui.ctx()
+                                    .request_repaint_after(Duration::from_millis(wait_ms.max(10)));
                             }
                         }
                         if ui.is_rect_visible(dw_rect) {
-                            let dw_fill = if is_active_whisper_tx || dw_down {
+                            let dw_tx_highlight = is_active_whisper_tx || dw_hold_active;
+                            let dw_fill = if dw_tx_highlight {
                                 t.accent
                             } else if is_whisper_target {
                                 t.accent_bg
-                            } else if dw_resp.hovered() {
+                            } else if dw_resp.hovered() || dw_down {
                                 t.bg_surface
                             } else {
                                 t.bg_input
                             };
                             let dw_stroke = Stroke::new(
                                 1.0_f32,
-                                if is_active_whisper_tx || dw_down || is_whisper_target {
+                                if dw_tx_highlight || is_whisper_target {
                                     t.accent
                                 } else {
                                     t.border_subtle
                                 },
                             );
-                            let dw_fg = if is_active_whisper_tx || dw_down {
+                            let dw_fg = if dw_tx_highlight {
                                 t.on_accent_text
                             } else if is_whisper_target {
                                 t.accent_text
-                            } else if dw_resp.hovered() {
+                            } else if dw_resp.hovered() || dw_down {
                                 t.text_primary
                             } else {
                                 t.text_secondary
@@ -1227,7 +1274,7 @@ fn render_member_card(
                                 Vec2::splat(13.0),
                             );
                             draw_whisper_icon(ui.painter(), dw_icon, dw_fg);
-                            let dw_lbl = if is_active_whisper_tx || dw_down {
+                            let dw_lbl = if dw_tx_highlight {
                                 "Whispering (Hold)"
                             } else if is_whisper_target {
                                 "Whisper Target ✓"
@@ -1250,7 +1297,9 @@ fn render_member_card(
                             let was_quick_click = mouse_whisper_pressed
                                 .as_ref()
                                 .filter(|(pid, _)| *pid == peer.peer_id)
-                                .is_none_or(|(_, t0)| t0.elapsed().as_millis() < 260);
+                                .is_none_or(|(_, t0)| {
+                                    t0.elapsed().as_millis() < MOUSE_WHISPER_HOLD_MS
+                                });
                             if was_quick_click {
                                 toggle_whisper_target = true;
                             }

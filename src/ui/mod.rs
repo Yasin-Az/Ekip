@@ -2607,6 +2607,6 @@ mod tests {
 
     #[test]
     fn version_string_matches_release_tag() {
-        assert_eq!(crate::ui::icons::APP_VERSION, "v1.6.0");
+        assert_eq!(crate::ui::icons::APP_VERSION, "v1.6.1");
     }
 }
