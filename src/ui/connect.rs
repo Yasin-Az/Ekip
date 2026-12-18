@@ -458,7 +458,7 @@ pub fn render_connect_screen(
     );
 
     // Minimal understated bottom footer cleanly aligned & centered at the bottom:
-    // v1.5.0  •  [↻] Check for updates  •  Built by Yasin
+    // v1.5.1  •  [↻] Check for updates  •  Built by Yasin
     let footer_rect = Rect::from_min_max(
         Pos2::new(available.left(), (available.bottom() - 30.0).max(available.top())),
         available.right_bottom(),

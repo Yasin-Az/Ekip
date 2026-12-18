@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use reqwest::{redirect, Client, StatusCode, Url};
-use ring::digest::{digest, Context, SHA256};
+use ring::digest::{Context, SHA256};
 use semver::Version;
 use serde::Deserialize;
 use tokio::runtime::Handle;
@@ -850,6 +850,7 @@ fn swap_and_launch_updated_exe(current_exe: &Path, tmp_path: &Path) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::digest::digest;
 
     #[test]
     fn semver_prerelease_comparison_accuracy() {

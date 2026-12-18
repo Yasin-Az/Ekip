@@ -176,16 +176,17 @@ pub fn render_settings_modal(
     }
 
     let header_h = 42.0_f32;
-    let footer_h = 92.0_f32;
-    let scroll_h = (inner_h - header_h - footer_h).max(120.0);
+    let footer_h = 98.0_f32;
+    let scroll_h = (inner_h - header_h - footer_h - 12.0).max(120.0);
 
-    egui::Window::new("Settings")
+    let win_resp = egui::Window::new("Settings")
         .id(egui::Id::new("ekip_settings_modal"))
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_size(Vec2::new(inner_w, inner_h))
         .fixed_size(Vec2::new(inner_w, inner_h))
         .max_size(Vec2::new(inner_w, inner_h))
         .frame(
@@ -197,10 +198,14 @@ pub fn render_settings_modal(
         )
         .show(ctx, |ui| {
             ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.set_height(inner_h);
+            let is_narrow = inner_w < 420.0;
+            let scroll_w = (inner_w - 22.0).max(240.0);
 
             // 1. Fixed Header
             ui.allocate_ui(Vec2::new(inner_w, header_h), |ui| {
+                ui.set_max_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Settings")
@@ -231,11 +236,16 @@ pub fn render_settings_modal(
 
             // 2. Bounded Scrollable Content Area
             ui.allocate_ui(Vec2::new(inner_w, scroll_h), |ui| {
+                ui.set_max_width(inner_w);
                 egui::ScrollArea::vertical()
                     .id_salt("ekip_settings_scroll")
+                    .max_width(inner_w)
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                    ui.set_max_width(scroll_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
                     // Appearance / Theme Switcher
                     section_heading(ui, "Theme");
                     for row in ThemeId::ALL.chunks(2) {
@@ -270,19 +280,21 @@ pub fn render_settings_modal(
 
                                 // 3-color preview swatches: bg_main, accent, bubble_own_bg
                                 let cy = rect.center().y;
-                                let s1 = Pos2::new(rect.left() + 14.0, cy);
-                                let s2 = Pos2::new(rect.left() + 26.0, cy);
-                                let s3 = Pos2::new(rect.left() + 38.0, cy);
+                                let compact_tile = w < 185.0;
+                                let r_dot = if compact_tile { 4.8 } else { 5.5 };
+                                let s1 = Pos2::new(rect.left() + if compact_tile { 11.0 } else { 14.0 }, cy);
+                                let s2 = Pos2::new(rect.left() + if compact_tile { 21.0 } else { 26.0 }, cy);
+                                let s3 = Pos2::new(rect.left() + if compact_tile { 31.0 } else { 38.0 }, cy);
                                 col_ui.painter().circle(
                                     s1,
-                                    5.5,
+                                    r_dot,
                                     preview.bg_main,
                                     Stroke::new(1.0_f32, t.border_hover),
                                 );
-                                col_ui.painter().circle_filled(s2, 5.5, preview.accent);
+                                col_ui.painter().circle_filled(s2, r_dot, preview.accent);
                                 col_ui.painter().circle(
                                     s3,
-                                    5.5,
+                                    r_dot,
                                     preview.bubble_own_bg,
                                     Stroke::new(1.0_f32, preview.bubble_own_border),
                                 );
@@ -293,16 +305,16 @@ pub fn render_settings_modal(
                                     t.text_secondary
                                 };
                                 col_ui.painter().text(
-                                    Pos2::new(rect.left() + 52.0, cy),
+                                    Pos2::new(rect.left() + if compact_tile { 42.0 } else { 52.0 }, cy),
                                     egui::Align2::LEFT_CENTER,
                                     preview.name,
-                                    egui::FontId::proportional(12.0),
+                                    egui::FontId::proportional(if compact_tile { 11.5 } else { 12.0 }),
                                     label_col,
                                 );
 
                                 if selected {
                                     col_ui.painter().text(
-                                        Pos2::new(rect.right() - 12.0, cy),
+                                        Pos2::new(rect.right() - if compact_tile { 9.0 } else { 12.0 }, cy),
                                         egui::Align2::RIGHT_CENTER,
                                         "✓",
                                         egui::FontId::proportional(12.0),
@@ -398,10 +410,11 @@ pub fn render_settings_modal(
                             }
                         });
 
+                    // Voice Processing & Mic Gain
                     ui.add_space(14.0);
                     section_heading(ui, "Voice Processing & Mic Gain");
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Noise Suppression:").color(t.text_secondary));
                         ui.radio_value(
                             &mut state.draft_config.audio.noise_suppression,
@@ -421,8 +434,8 @@ pub fn render_settings_modal(
                     });
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Mic Input Gain:").color(t.text_secondary));
+                    let render_gain_slider = |ui: &mut egui::Ui, state: &mut SettingsModalState, width_avail: f32| {
+                        ui.spacing_mut().slider_width = (width_avail - 88.0).clamp(110.0, 210.0);
                         ui.add(
                             egui::Slider::new(
                                 &mut state.draft_config.audio.mic_gain_db,
@@ -431,7 +444,20 @@ pub fn render_settings_modal(
                             .suffix(" dB")
                             .step_by(0.5),
                         );
-                    });
+                    };
+                    if is_narrow {
+                        ui.label(RichText::new("Mic Input Gain:").color(t.text_secondary));
+                        let avail = ui.available_width();
+                        ui.horizontal(|ui| {
+                            render_gain_slider(ui, state, avail);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mic Input Gain:").color(t.text_secondary));
+                            let avail = ui.available_width();
+                            render_gain_slider(ui, state, avail);
+                        });
+                    }
 
                     ui.checkbox(
                         &mut state.draft_config.audio.agc_enabled,
@@ -439,10 +465,9 @@ pub fn render_settings_modal(
                     );
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Audio Quality:").color(t.text_secondary));
+                    let render_bitrate_combo = |ui: &mut egui::Ui, state: &mut SettingsModalState, combo_w: f32| {
                         egui::ComboBox::from_id_salt("settings_bitrate")
-                            .width(240.0)
+                            .width(combo_w)
                             .selected_text(state.draft_config.audio.bitrate.label())
                             .show_ui(ui, |ui| {
                                 for preset in [
@@ -457,16 +482,25 @@ pub fn render_settings_modal(
                                     );
                                 }
                             });
-                    });
+                    };
+                    if is_narrow {
+                        ui.label(RichText::new("Audio Quality:").color(t.text_secondary));
+                        let combo_w = ui.available_width().clamp(160.0, 260.0);
+                        render_bitrate_combo(ui, state, combo_w);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Audio Quality:").color(t.text_secondary));
+                            let combo_w = (ui.available_width() - 8.0).clamp(160.0, 240.0);
+                            render_bitrate_combo(ui, state, combo_w);
+                        });
+                    }
 
                     ui.add_space(8.0);
                     // Live mic level meter WITH overlaid VAD threshold marker
                     let norm_level = ((mic_level_db + 65.0) / 65.0).clamp(0.0, 1.0);
                     let norm_thresh =
                         ((state.draft_config.audio.vad_threshold_db + 65.0) / 65.0).clamp(0.0, 1.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Mic Level:").color(t.text_secondary));
-                        let bar_w = 240.0;
+                    let paint_mic_bar = |ui: &mut egui::Ui, bar_w: f32| {
                         let (bar_rect, _) =
                             ui.allocate_exact_size(Vec2::new(bar_w, 14.0), egui::Sense::hover());
                         ui.painter().rect(
@@ -501,20 +535,41 @@ pub fn render_settings_modal(
                                 Stroke::new(2.0_f32, t.warn_text),
                             );
                         }
-                        ui.label(
-                            RichText::new(format!("{mic_level_db:.0} dB"))
-                                .size(11.5)
-                                .color(t.text_secondary),
-                        );
-                    });
+                    };
+                    if is_narrow {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mic Level:").color(t.text_secondary));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{mic_level_db:.0} dB"))
+                                        .size(11.5)
+                                        .color(t.text_secondary),
+                                );
+                            });
+                        });
+                        let bar_w = ui.available_width().max(120.0);
+                        paint_mic_bar(ui, bar_w);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mic Level:").color(t.text_secondary));
+                            let bar_w = (ui.available_width() - 52.0).clamp(120.0, 240.0);
+                            paint_mic_bar(ui, bar_w);
+                            ui.label(
+                                RichText::new(format!("{mic_level_db:.0} dB"))
+                                    .size(11.5)
+                                    .color(t.text_secondary),
+                            );
+                        });
+                    }
 
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let btn_label = if state.mic_test_enabled {
                             "Stop Microphone Test"
                         } else {
                             "Test Microphone (Hear Yourself)"
                         };
+                        let btn_w = ui.available_width().min(210.0);
                         let test_btn = egui::Button::new(
                             RichText::new(btn_label)
                                 .size(12.0)
@@ -539,7 +594,7 @@ pub fn render_settings_modal(
                             },
                         ))
                         .rounding(Rounding::same(6.0))
-                        .min_size(Vec2::new(210.0, 26.0));
+                        .min_size(Vec2::new(btn_w, 26.0));
                         if ui.add(test_btn).clicked() {
                             state.mic_test_enabled = !state.mic_test_enabled;
                             action = SettingsAction::SetMicTest(state.mic_test_enabled);
@@ -554,7 +609,7 @@ pub fn render_settings_modal(
                     });
 
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Voice Mode:").color(t.text_secondary));
                         ui.radio_value(
                             &mut state.draft_config.audio.voice_mode,
@@ -575,11 +630,8 @@ pub fn render_settings_modal(
 
                     match state.draft_config.audio.voice_mode {
                         VoiceMode::VoiceActivation => {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("VAD Sensitivity / Threshold:")
-                                        .color(t.text_secondary),
-                                );
+                            let render_vad_slider = |ui: &mut egui::Ui, state: &mut SettingsModalState, width_avail: f32| {
+                                ui.spacing_mut().slider_width = (width_avail - 88.0).clamp(110.0, 210.0);
                                 ui.add(
                                     egui::Slider::new(
                                         &mut state.draft_config.audio.vad_threshold_db,
@@ -588,17 +640,42 @@ pub fn render_settings_modal(
                                     .suffix(" dB")
                                     .step_by(1.0),
                                 );
-                            });
+                            };
+                            if is_narrow {
+                                ui.label(
+                                    RichText::new("VAD Sensitivity / Threshold:")
+                                        .color(t.text_secondary),
+                                );
+                                let avail = ui.available_width();
+                                ui.horizontal(|ui| {
+                                    render_vad_slider(ui, state, avail);
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("VAD Sensitivity / Threshold:")
+                                            .color(t.text_secondary),
+                                    );
+                                    let avail = ui.available_width();
+                                    render_vad_slider(ui, state, avail);
+                                });
+                            }
                         }
                         VoiceMode::PushToTalk => {
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            if is_narrow {
                                 ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if !is_narrow {
+                                    ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
+                                }
                                 let rec_text = if state.recording_ptt_bind {
-                                    "Press any key or Mouse4/5 (Esc cancels)...".to_string()
+                                    "Press key / Mouse4/5 (Esc)...".to_string()
                                 } else {
                                     format!("Bind: [ {} ]", state.draft_config.audio.ptt_key)
                                 };
+                                let bind_w = (scroll_w - 115.0).clamp(130.0, 170.0);
                                 let rec_btn = egui::Button::new(
                                     RichText::new(rec_text)
                                         .size(12.0)
@@ -623,13 +700,14 @@ pub fn render_settings_modal(
                                     },
                                 ))
                                 .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(170.0, 26.0));
+                                .min_size(Vec2::new(bind_w, 26.0));
                                 if ui.add(rec_btn).clicked() {
                                     state.recording_ptt_bind = !state.recording_ptt_bind;
                                 }
 
+                                let preset_w = (scroll_w * 0.28).clamp(86.0, 102.0);
                                 egui::ComboBox::from_id_salt("settings_ptt_preset")
-                                    .width(105.0)
+                                    .width(preset_w)
                                     .selected_text("Presets")
                                     .show_ui(ui, |ui| {
                                         for key in [
@@ -714,18 +792,18 @@ pub fn render_settings_modal(
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format_display_text(&tp.display_name))
-                                                .size(12.0)
-                                                .strong()
+                                        ui.set_max_width(ui.available_width());
+                                        let short_id: String = tp.node_id.chars().take(10).collect();
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} ({short_id}...)",
+                                                    format_display_text(&tp.display_name)
+                                                ))
+                                                .size(11.5)
                                                 .color(t.text_primary),
-                                        );
-                                        let short_id: String = tp.node_id.chars().take(12).collect();
-                                        ui.label(
-                                            RichText::new(format!("({short_id}...)"))
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(t.text_secondary),
+                                            )
+                                            .truncate(),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -775,18 +853,18 @@ pub fn render_settings_modal(
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format_display_text(&bp.display_name))
-                                                .size(12.0)
-                                                .strong()
+                                        ui.set_max_width(ui.available_width());
+                                        let short_id: String = bp.node_id.chars().take(10).collect();
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{} ({short_id}...)",
+                                                    format_display_text(&bp.display_name)
+                                                ))
+                                                .size(11.5)
                                                 .color(t.text_primary),
-                                        );
-                                        let short_id: String = bp.node_id.chars().take(12).collect();
-                                        ui.label(
-                                            RichText::new(format!("({short_id}...)"))
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(t.text_secondary),
+                                            )
+                                            .truncate(),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -820,73 +898,76 @@ pub fn render_settings_modal(
                         ui.label(RichText::new(warn).size(11.5).color(t.warn_text));
                         ui.add_space(4.0);
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Toggle Mute:").color(t.text_secondary));
-                        ui.add_sized(
-                            [165.0, 26.0],
-                            egui::TextEdit::singleline(&mut state.draft_config.hotkeys.toggle_mute)
-                                .hint_text("Ctrl+Shift+M or +"),
-                        );
-                        let lbl = if state.recording_mute_bind {
-                            "Press keys..."
-                        } else {
-                            "Bind"
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(lbl).size(11.5).color(if state.recording_mute_bind {
-                                t.warn_text
-                            } else {
-                                t.text_primary
-                            }),
-                        )
-                        .fill(if state.recording_mute_bind {
-                            t.warn_bg
-                        } else {
-                            t.bg_sidebar
-                        })
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(72.0, 26.0));
-                        if ui.add(btn).clicked() {
-                            state.recording_mute_bind = !state.recording_mute_bind;
-                            state.recording_deafen_bind = false;
-                            state.recording_ptt_bind = false;
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Toggle Deafen:").color(t.text_secondary));
-                        ui.add_sized(
-                            [165.0, 26.0],
-                            egui::TextEdit::singleline(
-                                &mut state.draft_config.hotkeys.toggle_deafen,
+                    let render_hotkey_row =
+                        |ui: &mut egui::Ui,
+                         label: &str,
+                         val: &mut String,
+                         hint: &str,
+                         recording: &mut bool,
+                         other1: &mut bool,
+                         other2: &mut bool| {
+                            let lbl_text = if *recording { "Press keys..." } else { "Bind" };
+                            let btn = egui::Button::new(
+                                RichText::new(lbl_text).size(11.5).color(if *recording {
+                                    t.warn_text
+                                } else {
+                                    t.text_primary
+                                }),
                             )
-                            .hint_text("Ctrl+Shift+D or Numpad+"),
-                        );
-                        let lbl = if state.recording_deafen_bind {
-                            "Press keys..."
-                        } else {
-                            "Bind"
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(lbl).size(11.5).color(if state.recording_deafen_bind {
-                                t.warn_text
+                            .fill(if *recording { t.warn_bg } else { t.bg_sidebar })
+                            .rounding(Rounding::same(5.0))
+                            .min_size(Vec2::new(72.0, 26.0));
+
+                            if is_narrow {
+                                ui.label(RichText::new(label).color(t.text_secondary));
+                                ui.horizontal(|ui| {
+                                    let edit_w = (ui.available_width() - 80.0).clamp(120.0, 260.0);
+                                    ui.add_sized(
+                                        [edit_w, 26.0],
+                                        egui::TextEdit::singleline(val).hint_text(hint),
+                                    );
+                                    if ui.add(btn).clicked() {
+                                        *recording = !*recording;
+                                        *other1 = false;
+                                        *other2 = false;
+                                    }
+                                });
                             } else {
-                                t.text_primary
-                            }),
-                        )
-                        .fill(if state.recording_deafen_bind {
-                            t.warn_bg
-                        } else {
-                            t.bg_sidebar
-                        })
-                        .rounding(Rounding::same(5.0))
-                        .min_size(Vec2::new(72.0, 26.0));
-                        if ui.add(btn).clicked() {
-                            state.recording_deafen_bind = !state.recording_deafen_bind;
-                            state.recording_mute_bind = false;
-                            state.recording_ptt_bind = false;
-                        }
-                    });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).color(t.text_secondary));
+                                    let edit_w = (ui.available_width() - 80.0).clamp(120.0, 180.0);
+                                    ui.add_sized(
+                                        [edit_w, 26.0],
+                                        egui::TextEdit::singleline(val).hint_text(hint),
+                                    );
+                                    if ui.add(btn).clicked() {
+                                        *recording = !*recording;
+                                        *other1 = false;
+                                        *other2 = false;
+                                    }
+                                });
+                            }
+                        };
+
+                    render_hotkey_row(
+                        ui,
+                        "Toggle Mute:",
+                        &mut state.draft_config.hotkeys.toggle_mute,
+                        "Ctrl+Shift+M or +",
+                        &mut state.recording_mute_bind,
+                        &mut state.recording_deafen_bind,
+                        &mut state.recording_ptt_bind,
+                    );
+                    ui.add_space(4.0);
+                    render_hotkey_row(
+                        ui,
+                        "Toggle Deafen:",
+                        &mut state.draft_config.hotkeys.toggle_deafen,
+                        "Ctrl+Shift+D or Numpad+",
+                        &mut state.recording_deafen_bind,
+                        &mut state.recording_mute_bind,
+                        &mut state.recording_ptt_bind,
+                    );
 
                     ui.add_space(14.0);
                     section_heading(ui, "Network (Advanced)");
@@ -1001,6 +1082,15 @@ pub fn render_settings_modal(
                 });
             });
         });
+
+    #[cfg(test)]
+    if let Some(ref wr) = win_resp {
+        ctx.memory_mut(|m| {
+            m.data
+                .insert_temp(egui::Id::new("test_settings_modal_rect"), wr.response.rect);
+        });
+    }
+    let _ = win_resp;
 
     action
 }
@@ -1277,7 +1367,7 @@ fn render_update_status_body(
                 });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if rel.exe_asset.is_some() {
                     let dl_btn = egui::Button::new(
                         RichText::new("Download & Update")
@@ -1660,6 +1750,58 @@ mod tests {
                         let _ = render_login_update_modal(ctx, status);
                     }
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn settings_modal_fits_inside_narrow_login_window_without_overflow() {
+        for mode in [
+            VoiceMode::VoiceActivation,
+            VoiceMode::PushToTalk,
+            VoiceMode::AlwaysOpen,
+        ] {
+            for is_host in [false, true] {
+                let ctx = egui::Context::default();
+                crate::ui::theme::set_active_theme(ThemeId::NordicFrost);
+                crate::ui::theme::apply_theme(&ctx, theme_for_id(ThemeId::NordicFrost));
+                let mut cfg = AppConfig::default();
+                cfg.audio.voice_mode = mode;
+                cfg.trusted_peers.push(crate::config::TrustedPeer {
+                    node_id: "abcdef1234567890abcdef1234567890".into(),
+                    display_name: "VeryLongPeerDisplayNameForWrappingTest".into(),
+                    added_at: 1,
+                });
+                cfg.banned_peers.push(crate::config::BannedPeer {
+                    node_id: "1234567890abcdef1234567890abcdef".into(),
+                    display_name: "BannedUserExampleName".into(),
+                });
+                let mut state = SettingsModalState::new(cfg);
+                state.open = true;
+                state.is_local_host = is_host;
+                state.mic_test_enabled = true;
+
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 540.0))),
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    let _ = ctx.run(raw.clone(), |ctx| {
+                        let _ = render_settings_modal(ctx, &mut state, -32.0, true, None, None);
+                    });
+                }
+
+                let rect = ctx
+                    .memory(|m| m.data.get_temp::<Rect>(egui::Id::new("test_settings_modal_rect")))
+                    .expect("settings modal rect recorded");
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= 420.0 && rect.width() <= 398.0,
+                    "Settings modal overflowed 420px Login window (mode={mode:?}, is_host={is_host}): rect={rect:?}"
+                );
+                assert!(
+                    rect.top() >= 0.0 && rect.bottom() <= 540.0,
+                    "Settings modal overflowed 540px Login height: rect={rect:?}"
+                );
             }
         }
     }
