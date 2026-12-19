@@ -4,17 +4,18 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke
 
 use crate::config::BitratePreset;
 use crate::net::events::{NetworkMetrics, PathKind, SessionState};
+use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_approval_icon, draw_copy_icon, draw_disconnect_icon, draw_lock_icon, draw_qr_icon,
-    draw_shield_icon, draw_win_close_icon, draw_win_maximize_icon, draw_win_minimize_icon,
+    draw_approval_icon, draw_check_icon, draw_copy_icon, draw_disconnect_icon, draw_lock_icon,
+    draw_qr_icon, draw_win_close_icon, draw_win_maximize_icon, draw_win_minimize_icon,
     render_brand_logo,
 };
+use crate::ui::semibold_font;
 use crate::ui::theme::active_theme;
 
 pub enum HeaderAction {
     None,
     CopyRoomCode(String),
-    CopySafetyCode(String),
     ShowQrCode,
     ToggleRequireApproval(bool),
     LeaveRoom,
@@ -29,7 +30,6 @@ pub fn render_top_header(
     session: &SessionState,
     metrics: &NetworkMetrics,
     active_room_code: &str,
-    safety_code: Option<&str>,
     room_locked: bool,
     require_approval: bool,
     is_local_host: bool,
@@ -59,54 +59,99 @@ pub fn render_top_header(
 
         ui.label(
             RichText::new("Ekip")
-                .size(16.5)
-                .strong()
+                .font(semibold_font(ui.ctx(), 17.5))
                 .color(t.text_primary),
         );
-        ui.add_space(4.0);
 
-        let (pill_text, pill_fg, pill_bg, pill_border) = match session {
-            SessionState::Hosting { .. } | SessionState::Connected { .. } => (
-                "VOICE LIVE",
-                t.accent_voice,
-                t.live_pill_bg,
-                t.live_pill_border,
-            ),
-            SessionState::WaitingForApproval => (
-                "WAITING FOR APPROVAL...",
-                t.warn_text,
-                t.warn_bg,
-                t.warn_border,
-            ),
-            SessionState::Migrating { .. } => (
-                "MIGRATING HOST...",
-                t.warn_text,
-                t.warn_bg,
-                t.warn_border,
-            ),
-            SessionState::WaitingForHost { .. } => (
-                "RECONNECTING...",
-                t.warn_text,
-                t.warn_bg,
-                t.warn_border,
-            ),
-            SessionState::ReconnectPaused { .. } => (
-                "DISCONNECTED",
-                t.danger_pill_text,
-                t.danger_pill_bg,
-                t.danger_text,
-            ),
-            SessionState::Connecting
-            | SessionState::Authenticating
-            | SessionState::Disconnected => (
-                "CONNECTING...",
-                t.accent_text,
-                t.accent_bg,
-                t.border_subtle,
-            ),
-        };
+        match session {
+            SessionState::Hosting { room_name, .. } | SessionState::Connected { room_name } => {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("/")
+                        .size(15.5)
+                        .color(t.border_hover),
+                );
+                ui.add_space(4.0);
 
-        render_compact_pill(ui, pill_text, pill_fg, pill_bg, pill_border, None);
+                let raw_name = if room_name.trim().is_empty() {
+                    "Room"
+                } else {
+                    room_name.trim()
+                };
+                let mut disp_room = format_display_text(raw_name);
+                if disp_room.chars().count() > 22 {
+                    disp_room = disp_room.chars().take(21).collect::<String>() + "…";
+                }
+                let room_font = semibold_font(ui.ctx(), 14.0);
+                let room_galley = ui
+                    .painter()
+                    .layout_no_wrap(disp_room, room_font, t.text_primary);
+                let dot_space = 15.0_f32;
+                let badge_w = (dot_space + room_galley.size().x + 2.0).ceil();
+                let (rm_rect, rm_resp) =
+                    ui.allocate_exact_size(Vec2::new(badge_w, 24.0), Sense::hover());
+                if ui.is_rect_visible(rm_rect) {
+                    let dot_center = Pos2::new(rm_rect.left() + 5.0, rm_rect.center().y + 0.5);
+                    let halo = Color32::from_rgba_unmultiplied(
+                        t.accent_voice.r(),
+                        t.accent_voice.g(),
+                        t.accent_voice.b(),
+                        52,
+                    );
+                    ui.painter().circle_filled(dot_center, 6.0, halo);
+                    ui.painter().circle_filled(dot_center, 3.6, t.accent_voice);
+                    ui.painter().galley(
+                        Pos2::new(
+                            rm_rect.left() + dot_space,
+                            rm_rect.center().y - room_galley.size().y * 0.5,
+                        ),
+                        room_galley,
+                        t.text_primary,
+                    );
+                }
+                rm_resp.on_hover_text(format!("Voice live in {raw_name}"));
+            }
+            other => {
+                ui.add_space(6.0);
+                let (pill_text, pill_fg, pill_bg, pill_border) = match other {
+                    SessionState::WaitingForApproval => (
+                        "WAITING FOR APPROVAL...",
+                        t.warn_text,
+                        t.warn_bg,
+                        t.warn_border,
+                    ),
+                    SessionState::Migrating { .. } => (
+                        "MIGRATING HOST...",
+                        t.warn_text,
+                        t.warn_bg,
+                        t.warn_border,
+                    ),
+                    SessionState::WaitingForHost { .. } => (
+                        "RECONNECTING...",
+                        t.warn_text,
+                        t.warn_bg,
+                        t.warn_border,
+                    ),
+                    SessionState::ReconnectPaused { .. } => (
+                        "DISCONNECTED",
+                        t.danger_pill_text,
+                        t.danger_pill_bg,
+                        t.danger_text,
+                    ),
+                    SessionState::Connecting
+                    | SessionState::Authenticating
+                    | SessionState::Disconnected
+                    | SessionState::Hosting { .. }
+                    | SessionState::Connected { .. } => (
+                        "CONNECTING...",
+                        t.accent_text,
+                        t.accent_bg,
+                        t.border_subtle,
+                    ),
+                };
+                render_compact_pill(ui, pill_text, pill_fg, pill_bg, pill_border, None);
+            }
+        }
 
         // Compact Live Telemetry Pill: colored dot + ping + mode
         let rtt_part = metrics
@@ -188,16 +233,6 @@ pub fn render_top_header(
 
         if is_local_host {
             ui.add_space(6.0);
-            render_compact_pill(
-                ui,
-                "HOST",
-                t.host_badge_text,
-                t.host_badge_bg,
-                t.host_badge_border,
-                None,
-            );
-
-            ui.add_space(6.0);
             let app_lbl = if require_approval {
                 "Approval: On"
             } else {
@@ -251,50 +286,6 @@ pub fn render_top_header(
             lock_resp.on_hover_text(
                 "Room is locked by the host. New peers cannot join until unlocked.",
             );
-        }
-
-        if let Some(code) = safety_code {
-            ui.add_space(6.0);
-            let copied_id = egui::Id::new("ekip_safety_copied_until");
-            let sc_copied_until: Option<Instant> = ui.ctx().memory(|m| m.data.get_temp(copied_id));
-            let is_copied = sc_copied_until.is_some_and(|u| Instant::now() < u);
-            let pill_label = if is_copied {
-                "Verified ✓".to_string()
-            } else {
-                code.to_string()
-            };
-            let sc_resp = render_icon_pill(
-                ui,
-                &pill_label,
-                if is_copied {
-                    t.accent_voice
-                } else {
-                    t.text_secondary
-                },
-                if is_copied { t.live_pill_bg } else { t.bg_surface },
-                if is_copied {
-                    t.live_pill_border
-                } else {
-                    t.border_subtle
-                },
-                true,
-                |painter, rect, col| draw_shield_icon(painter, rect, col),
-            );
-            let clicked = sc_resp.clicked();
-            sc_resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "Session Safety Code: {code}\n\nMatching this code with peers in the room confirms your voice, chat, and files are end-to-end encrypted without interception.\n\nClick to copy"
-                ));
-            if clicked {
-                ui.ctx().memory_mut(|m| {
-                    m.data.insert_temp(
-                        copied_id,
-                        Instant::now() + std::time::Duration::from_secs(2),
-                    );
-                });
-                action = HeaderAction::CopySafetyCode(code.to_string());
-            }
         }
 
         // Right side: EkipID pill, Leave Room, divider, Minimize / Maximize / Close window controls
@@ -424,7 +415,7 @@ pub fn render_top_header(
 
             ui.add_space(10.0);
 
-            // Unified clickable EkipID pill: EkipID: ekip1:88cad... [Copy] | [QR] -> Copied ✓
+            // Unified clickable EkipID pill: EkipID: ekip1:88cad... [Copy] | [QR] -> Copied [check]
             let display_code = match session {
                 SessionState::Hosting { room_code, .. } => room_code.as_str(),
                 _ => {
@@ -513,13 +504,26 @@ pub fn render_top_header(
             }
 
             if copied {
-                ui.painter().text(
-                    id_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Copied ✓",
-                    egui::FontId::proportional(12.5),
+                let txt_galley = ui.painter().layout_no_wrap(
+                    "Copied".to_string(),
+                    semibold_font(ui.ctx(), 12.5),
                     t.accent_voice,
                 );
+                let icon_w = 12.5_f32;
+                let gap = 5.5_f32;
+                let total_w = txt_galley.size().x + gap + icon_w;
+                let start_x = id_rect.center().x - total_w * 0.5;
+                let text_w = txt_galley.size().x;
+                ui.painter().galley(
+                    Pos2::new(start_x, id_rect.center().y - txt_galley.size().y * 0.5),
+                    txt_galley,
+                    t.accent_voice,
+                );
+                let chk_rect = Rect::from_center_size(
+                    Pos2::new(start_x + text_w + gap + icon_w * 0.5, id_rect.center().y),
+                    Vec2::splat(icon_w),
+                );
+                draw_check_icon(ui.painter(), chk_rect, t.accent_voice);
             } else {
                 let mut x = id_rect.left() + 11.0;
                 let lbl_galley = ui.painter().layout_no_wrap(
@@ -868,21 +872,52 @@ pub fn render_ekip_qr_modal(
                     .ctx()
                     .memory(|m| m.data.get_temp::<Instant>(copy_id))
                     .is_some_and(|u| Instant::now() < u);
-                let btn = egui::Button::new(
-                    RichText::new(if is_copied {
-                        "Copied ✓"
+                let (btn_rect, btn_resp) =
+                    ui.allocate_exact_size(Vec2::new(inner_w, 32.0), Sense::click());
+                if ui.is_rect_visible(btn_rect) {
+                    let fill = if is_copied {
+                        t.accent_voice
+                    } else if btn_resp.hovered() {
+                        t.accent_hover
                     } else {
-                        "Copy EkipID"
-                    })
-                    .size(12.5)
-                    .strong()
-                    .color(t.on_accent_text),
-                )
-                .fill(t.accent)
-                .rounding(Rounding::same(7.0))
-                .min_size(Vec2::new(inner_w, 32.0));
-                if ui
-                    .add(btn)
+                        t.accent
+                    };
+                    ui.painter()
+                        .rect_filled(btn_rect, Rounding::same(7.0), fill);
+                    let lbl = if is_copied { "Copied" } else { "Copy EkipID" };
+                    let g = ui.painter().layout_no_wrap(
+                        lbl.to_string(),
+                        semibold_font(ui.ctx(), 12.5),
+                        t.on_accent_text,
+                    );
+                    if is_copied {
+                        let icon_w = 12.5_f32;
+                        let gap = 5.5_f32;
+                        let total_w = g.size().x + gap + icon_w;
+                        let start_x = btn_rect.center().x - total_w * 0.5;
+                        let tw = g.size().x;
+                        ui.painter().galley(
+                            Pos2::new(start_x, btn_rect.center().y - g.size().y * 0.5),
+                            g,
+                            t.on_accent_text,
+                        );
+                        let chk_rect = Rect::from_center_size(
+                            Pos2::new(start_x + tw + gap + icon_w * 0.5, btn_rect.center().y),
+                            Vec2::splat(icon_w),
+                        );
+                        draw_check_icon(ui.painter(), chk_rect, t.on_accent_text);
+                    } else {
+                        ui.painter().galley(
+                            Pos2::new(
+                                btn_rect.center().x - g.size().x * 0.5,
+                                btn_rect.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            t.on_accent_text,
+                        );
+                    }
+                }
+                if btn_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {

@@ -36,6 +36,7 @@ struct SharedAudioState {
     whisper_target_peer_id: AtomicU16,
     whisper_hotkey_active: AtomicBool,
     mouse_whisper_target: AtomicU16,
+    session_active: AtomicBool,
     mic_test_enabled: AtomicBool,
     mic_meter_active: AtomicBool,
     shutdown: Arc<AtomicBool>,
@@ -75,6 +76,7 @@ impl AudioSupervisor {
             whisper_target_peer_id: AtomicU16::new(0),
             whisper_hotkey_active: AtomicBool::new(false),
             mouse_whisper_target: AtomicU16::new(0),
+            session_active: AtomicBool::new(false),
             mic_test_enabled: AtomicBool::new(false),
             mic_meter_active: AtomicBool::new(false),
             shutdown,
@@ -257,6 +259,7 @@ impl AudioBackendSink for AudioSupervisor {
     }
 
     fn on_session_roster(&self, local_peer_id: u16, peers: &[(u16, String)]) {
+        self.shared.session_active.store(true, Ordering::Release);
         {
             let mut map = self.shared.peer_id_to_endpoint.write().unwrap();
             map.clear();
@@ -338,6 +341,7 @@ impl AudioBackendSink for AudioSupervisor {
     }
 
     fn on_session_disconnected(&self) {
+        self.shared.session_active.store(false, Ordering::Release);
         self.shared.peer_id_to_endpoint.write().unwrap().clear();
         self.shared.active_peers_sorted.write().unwrap().clear();
         self.shared.spatial_dirty.store(true, Ordering::Release);
@@ -402,6 +406,14 @@ fn run_capture_loop(
         if shared.shutdown.load(Ordering::Acquire) {
             return;
         }
+        // Keep microphone completely closed on the Login screen unless inside a room or testing in Settings.
+        let capture_needed = shared.session_active.load(Ordering::Acquire)
+            || shared.mic_meter_active.load(Ordering::Acquire)
+            || shared.mic_test_enabled.load(Ordering::Acquire);
+        if !capture_needed {
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        }
         let dev_pref = if fallback_to_default {
             None
         } else {
@@ -446,6 +458,25 @@ fn run_capture_loop(
         loop {
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
+            }
+            let capture_needed = shared.session_active.load(Ordering::Acquire)
+                || shared.mic_meter_active.load(Ordering::Acquire)
+                || shared.mic_test_enabled.load(Ordering::Acquire);
+            if !capture_needed {
+                info!("Pausing audio capture stream (idle outside room & settings)");
+                pipeline.flush_silence_state();
+                last_tx_target = 0;
+                was_mic_test = false;
+                backoff = Duration::from_millis(500);
+                if last_speaking {
+                    last_speaking = false;
+                    let _ = app_tx.send(AppEvent::LocalSpeaking {
+                        speaking: false,
+                        mic_level_db: -65.0,
+                    });
+                    egui_ctx.request_repaint();
+                }
+                break;
             }
             if handle.error_flag.load(Ordering::Acquire) {
                 warn!("Capture stream disconnected; recovering...");

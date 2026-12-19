@@ -10,10 +10,12 @@ use crate::config::{BitratePreset, PeerAudioPref, SpatialAudioMode};
 use crate::net::events::PeerDisplay;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_audio_waves_icon, draw_chevron_icon, draw_crown_icon, draw_headphone_icon,
-    draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_sparkle_icon, draw_users_icon,
-    draw_volume_icon, draw_whisper_icon, headphone_toggle_button, mic_toggle_button, CROWN_GOLD,
+    draw_audio_waves_icon, draw_check_icon, draw_chevron_icon, draw_crown_icon,
+    draw_headphone_icon, draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_sparkle_icon,
+    draw_users_icon, draw_volume_icon, draw_whisper_icon, headphone_toggle_button,
+    mic_toggle_button, CROWN_GOLD,
 };
+use crate::ui::semibold_font;
 use crate::ui::theme::active_theme;
 
 #[derive(Default)]
@@ -839,15 +841,15 @@ fn render_member_card(
                 };
                 let has_subrow = peer.is_host || status_info.is_some() || spatial_badge.is_some();
 
-                // Row 1: Username (+ sleek YOU tag on self)
+                // Row 1: Username (+ sleek You pill on self)
                 let mut name_avail_w = (text_right - text_left).max(20.0);
-                let you_tag_w = if is_local { 31.0 } else { 0.0 };
+                let you_tag_w = if is_local { 36.0 } else { 0.0 };
                 if is_local && name_avail_w > you_tag_w + 24.0 {
-                    name_avail_w -= you_tag_w + 5.0;
+                    name_avail_w -= you_tag_w + 8.0;
                 }
 
                 let mut clean_name = format_display_text(&peer.username);
-                let name_font = egui::FontId::proportional(13.0);
+                let name_font = semibold_font(ui.ctx(), 13.0);
                 let mut name_galley =
                     ui.painter()
                         .layout_no_wrap(clean_name.clone(), name_font.clone(), t.text_primary);
@@ -866,71 +868,89 @@ fn render_member_card(
                         }
                     }
                 }
+                let name_h = name_galley.size().y;
                 let name_y = if has_subrow {
-                    row_rect.top() + 3.0
+                    row_rect.top() + 2.5
                 } else {
-                    row_rect.center().y - name_galley.size().y * 0.5
+                    row_rect.center().y - name_h * 0.5
                 };
                 let name_end_x = text_left + name_galley.size().x;
+                let name_center_y = name_y + name_h * 0.5;
                 ui.painter().with_clip_rect(text_clip).galley(
                     Pos2::new(text_left, name_y),
                     name_galley,
                     t.text_primary,
                 );
 
-                if is_local && name_end_x + 5.0 + 28.0 <= text_right + 2.0 {
+                if is_local {
                     let you_galley = ui.painter().layout_no_wrap(
-                        "YOU".to_string(),
-                        egui::FontId::proportional(8.8),
+                        "You".to_string(),
+                        semibold_font(ui.ctx(), 9.5),
                         t.accent_text,
                     );
-                    let badge_w = you_galley.size().x + 8.0;
-                    let badge_h = 14.5;
-                    let badge_rect = Rect::from_min_size(
-                        Pos2::new(name_end_x + 5.0, name_y + 1.0),
-                        Vec2::new(badge_w, badge_h),
-                    );
-                    ui.painter().with_clip_rect(text_clip).rect(
-                        badge_rect,
-                        Rounding::same(4.0),
-                        t.accent_bg,
-                        Stroke::new(1.0_f32, t.live_pill_border),
-                    );
-                    ui.painter().with_clip_rect(text_clip).galley(
-                        Pos2::new(
-                            badge_rect.center().x - you_galley.size().x * 0.5,
-                            badge_rect.center().y - you_galley.size().y * 0.5,
-                        ),
-                        you_galley,
-                        t.accent_text,
-                    );
+                    let badge_w = you_galley.size().x + 12.0;
+                    let badge_h = 16.0;
+                    let badge_left = name_end_x + 8.0;
+                    if badge_left + badge_w <= text_right + 2.0 {
+                        let badge_rect = Rect::from_center_size(
+                            Pos2::new(badge_left + badge_w * 0.5, name_center_y + 0.5),
+                            Vec2::new(badge_w, badge_h),
+                        );
+                        let you_border = Color32::from_rgba_unmultiplied(
+                            t.accent.r(),
+                            t.accent.g(),
+                            t.accent.b(),
+                            if t.is_light { 90 } else { 58 },
+                        );
+                        ui.painter().with_clip_rect(text_clip).rect(
+                            badge_rect,
+                            Rounding::same(8.0),
+                            t.accent_bg,
+                            Stroke::new(1.0_f32, you_border),
+                        );
+                        ui.painter().with_clip_rect(text_clip).galley(
+                            Pos2::new(
+                                badge_rect.center().x - you_galley.size().x * 0.5,
+                                badge_rect.center().y - you_galley.size().y * 0.5 - 0.5,
+                            ),
+                            you_galley,
+                            t.accent_text,
+                        );
+                    }
                 }
 
                 // Row 2: Crown + HOST badge + optional L/C/R spatial badge + live state
                 if has_subrow {
-                    let sub_y = row_rect.top() + 23.0;
+                    let sub_y = row_rect.top() + 24.0;
+                    let badge_h = 15.5_f32;
+                    let row2_cy = sub_y + badge_h * 0.5;
                     let mut cur_x = text_left;
                     if peer.is_host {
-                        let crown_rect = Rect::from_min_size(
-                            Pos2::new(cur_x, sub_y + 2.0),
-                            Vec2::splat(10.5),
+                        let crown_size = 11.0_f32;
+                        let crown_rect = Rect::from_center_size(
+                            Pos2::new(cur_x + crown_size * 0.5, row2_cy),
+                            Vec2::splat(crown_size),
                         );
-                        draw_crown_icon(&ui.painter().with_clip_rect(text_clip), crown_rect, CROWN_GOLD);
-                        cur_x += 13.0;
+                        draw_crown_icon(
+                            &ui.painter().with_clip_rect(text_clip),
+                            crown_rect,
+                            CROWN_GOLD,
+                        );
+                        cur_x += crown_size + 6.5;
 
                         let host_galley = ui.painter().layout_no_wrap(
                             "HOST".to_string(),
-                            egui::FontId::proportional(8.8),
+                            semibold_font(ui.ctx(), 9.0),
                             t.host_badge_text,
                         );
-                        let h_w = host_galley.size().x + 8.0;
-                        let h_rect = Rect::from_min_size(
-                            Pos2::new(cur_x, sub_y + 0.5),
-                            Vec2::new(h_w, 14.0),
+                        let h_w = host_galley.size().x + 10.0;
+                        let h_rect = Rect::from_center_size(
+                            Pos2::new(cur_x + h_w * 0.5, row2_cy),
+                            Vec2::new(h_w, badge_h),
                         );
                         ui.painter().with_clip_rect(text_clip).rect(
                             h_rect,
-                            Rounding::same(4.0),
+                            Rounding::same(4.5),
                             t.host_badge_bg,
                             Stroke::new(1.0_f32, t.host_badge_border),
                         );
@@ -942,22 +962,22 @@ fn render_member_card(
                             host_galley,
                             t.host_badge_text,
                         );
-                        cur_x += h_w + 5.0;
+                        cur_x += h_w + 6.0;
                     }
                     if let Some(pos_lbl) = spatial_badge {
                         let pos_galley = ui.painter().layout_no_wrap(
                             pos_lbl.to_string(),
-                            egui::FontId::proportional(8.8),
+                            semibold_font(ui.ctx(), 9.0),
                             t.text_muted,
                         );
-                        let pw = pos_galley.size().x + 8.0;
-                        let p_rect = Rect::from_min_size(
-                            Pos2::new(cur_x, sub_y + 0.5),
-                            Vec2::new(pw, 14.0),
+                        let pw = pos_galley.size().x + 9.0;
+                        let p_rect = Rect::from_center_size(
+                            Pos2::new(cur_x + pw * 0.5, row2_cy),
+                            Vec2::new(pw, badge_h),
                         );
                         ui.painter().with_clip_rect(text_clip).rect(
                             p_rect,
-                            Rounding::same(4.0),
+                            Rounding::same(4.5),
                             t.bg_input,
                             Stroke::new(1.0_f32, t.border_subtle),
                         );
@@ -969,7 +989,7 @@ fn render_member_card(
                             pos_galley,
                             t.text_muted,
                         );
-                        cur_x += pw + 4.0;
+                        cur_x += pw + 5.0;
                     }
                     if let Some((status_txt, status_col)) = status_info {
                         let st_galley = ui.painter().layout_no_wrap(
@@ -978,7 +998,7 @@ fn render_member_card(
                             status_col,
                         );
                         ui.painter().with_clip_rect(text_clip).galley(
-                            Pos2::new(cur_x, sub_y + 0.5),
+                            Pos2::new(cur_x, row2_cy - st_galley.size().y * 0.5),
                             st_galley,
                             status_col,
                         );
@@ -1277,7 +1297,7 @@ fn render_member_card(
                             let dw_lbl = if dw_tx_highlight {
                                 "Whispering (Hold)"
                             } else if is_whisper_target {
-                                "Whisper Target ✓"
+                                "Whisper Target"
                             } else {
                                 "Whisper (Hold / Target)"
                             };
@@ -1288,6 +1308,13 @@ fn render_member_card(
                                 egui::FontId::proportional(11.5),
                                 dw_fg,
                             );
+                            if is_whisper_target && !dw_tx_highlight {
+                                let chk_rect = Rect::from_center_size(
+                                    Pos2::new(dw_rect.right() - 13.0, dw_rect.center().y),
+                                    Vec2::splat(11.5),
+                                );
+                                draw_check_icon(ui.painter(), chk_rect, dw_fg);
+                            }
                         }
                         if dw_resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)

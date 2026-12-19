@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::time::Instant;
 
-use egui::{Align, Color32, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use image::ImageEncoder;
 
 use crate::diagnostics::{phase as hb_phase, UiHeartbeat};
@@ -10,7 +11,11 @@ use crate::protocol::file_transfer::{
     format_bytes, validate_image_attachment, AttachmentCache, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
 };
 use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_editor_text};
-use crate::ui::icons::{draw_file_icon, draw_paperclip_icon, draw_trash_icon, draw_whisper_icon};
+use crate::ui::icons::{
+    draw_check_icon, draw_file_icon, draw_paperclip_icon, draw_shield_icon, draw_trash_icon,
+    draw_whisper_icon,
+};
+use crate::ui::semibold_font;
 use crate::ui::sidebar::avatar_color;
 use crate::ui::theme::active_theme;
 
@@ -106,6 +111,7 @@ pub enum ChatAction {
     CancelPendingJoin,
     RetryReconnect,
     LeaveRoom,
+    CopySafetyCode(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -119,6 +125,7 @@ pub fn render_chat_area(
     peers: &[PeerDisplay],
     messages: &[ChatEntry],
     attachment_cache: &AttachmentCache,
+    safety_code: Option<&str>,
     whisper_status_banner: Option<(String, bool)>,
     heartbeat: Option<&UiHeartbeat>,
 ) -> ChatAction {
@@ -168,20 +175,117 @@ pub fn render_chat_area(
     let feed_h =
         (ui.available_height() - header_h - status_bar_h - whisper_bar_h - input_bar_h).max(80.0);
 
-    // Top section header: GROUP TEXT CHAT
+    // Top section header: GROUP TEXT CHAT (left) + Session Safety Code pill (right)
     let hdr_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hdr_rect), |ui| {
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(18.0);
-            ui.label(
-                RichText::new("GROUP TEXT CHAT")
-                    .size(11.0)
-                    .strong()
-                    .color(t.text_secondary),
-            );
-        });
-    });
+    ui.allocate_new_ui(
+        egui::UiBuilder::new().max_rect(hdr_rect.shrink2(Vec2::new(18.0, 0.0))),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(
+                    RichText::new("GROUP TEXT CHAT")
+                        .font(semibold_font(ui.ctx(), 11.0))
+                        .color(t.text_secondary),
+                );
+                if let Some(code) = safety_code {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copied_id = egui::Id::new("ekip_safety_copied_until");
+                        let sc_copied_until: Option<Instant> =
+                            ui.ctx().memory(|m| m.data.get_temp(copied_id));
+                        let is_copied = sc_copied_until.is_some_and(|u| Instant::now() < u);
+                        if is_copied {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        let pill_label = if is_copied {
+                            "Verified".to_string()
+                        } else {
+                            code.to_string()
+                        };
+                        let font = if is_copied {
+                            semibold_font(ui.ctx(), 10.5)
+                        } else {
+                            egui::FontId::monospace(10.5)
+                        };
+                        let fg_base = if is_copied {
+                            t.accent_voice
+                        } else {
+                            t.text_secondary
+                        };
+                        let bg_base = if is_copied {
+                            t.live_pill_bg
+                        } else {
+                            t.bg_surface
+                        };
+                        let border = if is_copied {
+                            t.live_pill_border
+                        } else {
+                            t.border_subtle
+                        };
+                        let galley = ui
+                            .painter()
+                            .layout_no_wrap(pill_label, font, fg_base);
+                        let pad_x = 9.0_f32;
+                        let icon_w = 11.0_f32;
+                        let icon_gap = 5.5_f32;
+                        let pill_w = (pad_x * 2.0 + icon_w + icon_gap + galley.size().x).ceil();
+                        let pill_h = 22.0_f32;
+                        let (sc_rect, sc_resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::click());
+                        if ui.is_rect_visible(sc_rect) {
+                            let draw_bg = if sc_resp.hovered() && !is_copied {
+                                t.bg_surface_hover
+                            } else {
+                                bg_base
+                            };
+                            let draw_fg = if sc_resp.hovered() && !is_copied {
+                                t.text_primary
+                            } else {
+                                fg_base
+                            };
+                            ui.painter().rect(
+                                sc_rect,
+                                Rounding::same(11.0),
+                                draw_bg,
+                                Stroke::new(1.0_f32, border),
+                            );
+                            let icon_rect = Rect::from_center_size(
+                                Pos2::new(sc_rect.left() + pad_x + icon_w * 0.5, sc_rect.center().y),
+                                Vec2::splat(icon_w),
+                            );
+                            if is_copied {
+                                draw_check_icon(ui.painter(), icon_rect, draw_fg);
+                            } else {
+                                draw_shield_icon(ui.painter(), icon_rect, draw_fg);
+                            }
+                            ui.painter().galley(
+                                Pos2::new(
+                                    sc_rect.left() + pad_x + icon_w + icon_gap,
+                                    sc_rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                draw_fg,
+                            );
+                        }
+                        let clicked = sc_resp.clicked();
+                        sc_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Session Safety Code: {code}\n\nMatching this code with peers in the room confirms your voice, chat, and files are end-to-end encrypted without interception.\n\nClick to copy"
+                            ));
+                        if clicked {
+                            ui.ctx().memory_mut(|m| {
+                                m.data.insert_temp(
+                                    copied_id,
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                            });
+                            action = ChatAction::CopySafetyCode(code.to_string());
+                        }
+                    });
+                }
+            });
+        },
+    );
 
     if show_reconnect_bar {
         let status_rect = Rect::from_min_size(
@@ -1771,6 +1875,7 @@ mod tests {
                         &peers,
                         &messages,
                         &cache,
+                        Some("F2D8-15D0-F77F-FAFD"),
                         None,
                         None,
                     ) {
@@ -1805,6 +1910,7 @@ mod tests {
                         &peers,
                         &messages,
                         &cache,
+                        Some("F2D8-15D0-F77F-FAFD"),
                         None,
                         None,
                     );
@@ -1854,6 +1960,7 @@ mod tests {
                     &cache,
                     None,
                     None,
+                    None,
                 );
             });
         });
@@ -1879,6 +1986,7 @@ mod tests {
                     &peers,
                     &messages,
                     &cache,
+                    None,
                     None,
                     None,
                 );

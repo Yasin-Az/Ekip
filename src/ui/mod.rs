@@ -87,6 +87,26 @@ impl LocalAudioState {
     }
 }
 
+const SEMIBOLD_FONT_FAMILY: &str = "semibold";
+const SEMIBOLD_READY_KEY: &str = "ekip_has_semibold_font";
+
+/// Returns Segoe UI Semibold when loaded (with graceful fallback to Proportional in headless tests).
+pub fn semibold_font(ctx: &egui::Context, size: f32) -> egui::FontId {
+    let has_sb = ctx.memory(|m| {
+        m.data
+            .get_temp::<bool>(egui::Id::new(SEMIBOLD_READY_KEY))
+            .unwrap_or(false)
+    });
+    if has_sb {
+        egui::FontId::new(
+            size,
+            egui::FontFamily::Name(std::sync::Arc::from(SEMIBOLD_FONT_FAMILY)),
+        )
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut loaded_names: Vec<String> = Vec::new();
@@ -127,7 +147,32 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
+    let mut has_semibold = false;
+    match std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
+        Ok(bytes) => {
+            fonts
+                .font_data
+                .insert("segoeui_sb".to_owned(), egui::FontData::from_owned(bytes));
+            let mut sb_chain = vec!["segoeui_sb".to_owned()];
+            if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+                sb_chain.extend(prop.iter().cloned());
+            }
+            fonts.families.insert(
+                egui::FontFamily::Name(std::sync::Arc::from(SEMIBOLD_FONT_FAMILY)),
+                sb_chain,
+            );
+            has_semibold = true;
+        }
+        Err(err) => {
+            warn!("Could not load Windows font seguisb.ttf: {}", err);
+        }
+    }
+
     ctx.set_fonts(fonts);
+    ctx.memory_mut(|m| {
+        m.data
+            .insert_temp(egui::Id::new(SEMIBOLD_READY_KEY), has_semibold);
+    });
 }
 
 pub fn apply_dark_theme(ctx: &egui::Context) {
@@ -1641,7 +1686,6 @@ impl eframe::App for EkipApp {
                         &self.session,
                         &self.metrics,
                         &self.active_room_code,
-                        self.safety_code.as_deref(),
                         self.room_locked,
                         self.require_approval,
                         self.is_local_host,
@@ -1651,9 +1695,6 @@ impl eframe::App for EkipApp {
                     ) {
                         HeaderAction::None => {}
                         HeaderAction::CopyRoomCode(code) => {
-                            ctx.copy_text(code);
-                        }
-                        HeaderAction::CopySafetyCode(code) => {
                             ctx.copy_text(code);
                         }
                         HeaderAction::ShowQrCode => {
@@ -1805,6 +1846,7 @@ impl eframe::App for EkipApp {
                         &self.peers,
                         &self.chat_messages,
                         &self.attachment_cache,
+                        self.safety_code.as_deref(),
                         whisper_status_banner,
                         Some(&self.heartbeat),
                     );
@@ -1849,6 +1891,9 @@ impl eframe::App for EkipApp {
                         }
                         ChatAction::RetryReconnect => {
                             self.send_cmd(UiCommand::RetryReconnect);
+                        }
+                        ChatAction::CopySafetyCode(code) => {
+                            ctx.copy_text(code);
                         }
                     }
                 });
@@ -2607,6 +2652,6 @@ mod tests {
 
     #[test]
     fn version_string_matches_release_tag() {
-        assert_eq!(crate::ui::icons::APP_VERSION, "v1.6.1");
+        assert_eq!(crate::ui::icons::APP_VERSION, concat!("v", env!("CARGO_PKG_VERSION")));
     }
 }

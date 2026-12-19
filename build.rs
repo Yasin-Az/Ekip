@@ -7,12 +7,12 @@ fn main() {
         res.set_icon("assets/icon.ico")
             .set("ProductName", "Ekip")
             .set("FileDescription", "Ekip — Private P2P Voice & Text Chat")
-            .set("ProductVersion", "1.6.1")
-            .set("FileVersion", "1.6.1.0")
-            .set_version_info(winresource::VersionInfo::FILEVERSION, 0x0001_0006_0001_0000)
+            .set("ProductVersion", "1.6.2")
+            .set("FileVersion", "1.6.2.0")
+            .set_version_info(winresource::VersionInfo::FILEVERSION, 0x0001_0006_0002_0000)
             .set_version_info(
                 winresource::VersionInfo::PRODUCTVERSION,
-                0x0001_0006_0001_0000,
+                0x0001_0006_0002_0000,
             );
         if let Err(err) = res.compile() {
             panic!("winresource failed: {err}");

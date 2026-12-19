@@ -4,9 +4,10 @@ use crate::config::SavedRoom;
 use crate::net::events::SessionState;
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_gear_icon, draw_refresh_icon, draw_win_close_icon, draw_win_minimize_icon,
-    render_brand_logo, APP_VERSION, DEVELOPER_URL,
+    draw_check_icon, draw_gear_icon, draw_refresh_icon, draw_win_close_icon,
+    draw_win_minimize_icon, render_brand_logo, APP_VERSION, DEVELOPER_URL,
 };
+use crate::ui::semibold_font;
 use crate::ui::settings::SettingsUpdateStatus;
 use crate::ui::theme::active_theme;
 
@@ -132,8 +133,7 @@ pub fn render_connect_screen(
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
                         RichText::new("Ekip")
-                            .size(19.0)
-                            .strong()
+                            .font(semibold_font(ui.ctx(), 19.5))
                             .color(t.text_primary),
                     );
                     ui.label(
@@ -458,7 +458,7 @@ pub fn render_connect_screen(
     );
 
     // Minimal understated bottom footer cleanly aligned & centered at the bottom:
-    // v1.5.1  •  [↻] Check for updates  •  Built by Yasin
+    // v1.6.x  •  [↻] Check for updates  •  Built by Yasin
     let footer_rect = Rect::from_min_max(
         Pos2::new(available.left(), (available.bottom() - 30.0).max(available.top())),
         available.right_bottom(),
@@ -520,7 +520,7 @@ fn render_login_footer(
     let (upd_text, has_icon_or_spinner) = match &upd_vis {
         FooterUpdateVisual::Idle => ("Check for updates".to_string(), true),
         FooterUpdateVisual::Checking => ("Checking...".to_string(), true),
-        FooterUpdateVisual::UpToDate => ("✓ Up to date".to_string(), false),
+        FooterUpdateVisual::UpToDate => ("Up to date".to_string(), true),
         FooterUpdateVisual::Available(lbl) => (lbl.clone(), true),
         FooterUpdateVisual::Downloading => ("Updating...".to_string(), true),
         FooterUpdateVisual::Error(short, _) => (short.clone(), true),
@@ -633,6 +633,9 @@ fn render_login_footer(
         let _ = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(spin_rect), |ui| {
             ui.add(egui::Spinner::new().size(10.5).color(upd_col));
         });
+    } else if matches!(upd_vis, FooterUpdateVisual::UpToDate) {
+        let icon_rect = Rect::from_center_size(Pos2::new(x + 5.5, cy + 0.5), Vec2::splat(11.0));
+        draw_check_icon(ui.painter(), icon_rect, upd_col);
     } else if has_icon_or_spinner {
         let icon_rect = Rect::from_center_size(Pos2::new(x + 5.5, cy + 0.5), Vec2::splat(11.0));
         draw_refresh_icon(ui.painter(), icon_rect, upd_col);

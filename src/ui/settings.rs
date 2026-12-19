@@ -6,7 +6,7 @@ use crate::config::{
 use crate::net::events::AudioDeviceStatus;
 use crate::protocol::file_transfer::format_bytes;
 use crate::ui::bidi::format_display_text;
-use crate::ui::icons::{draw_github_icon, APP_VERSION, DEVELOPER_URL};
+use crate::ui::icons::{draw_check_icon, draw_github_icon, APP_VERSION, DEVELOPER_URL};
 use crate::ui::theme::{active_theme, theme_for_id};
 use crate::updater::{releases_page_url, ReleaseInfo};
 
@@ -326,13 +326,12 @@ pub fn render_settings_modal(
                                 );
 
                                 if selected {
-                                    col_ui.painter().text(
-                                        Pos2::new(rect.right() - if compact_tile { 9.0 } else { 12.0 }, cy),
-                                        egui::Align2::RIGHT_CENTER,
-                                        "✓",
-                                        egui::FontId::proportional(12.0),
-                                        preview.accent_text,
+                                    let chk_center_x = rect.right() - if compact_tile { 14.0 } else { 17.0 };
+                                    let chk_rect = Rect::from_center_size(
+                                        Pos2::new(chk_center_x, cy),
+                                        Vec2::splat(12.0),
                                     );
+                                    draw_check_icon(col_ui.painter(), chk_rect, preview.accent_text);
                                 }
 
                                 if resp

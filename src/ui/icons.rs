@@ -843,3 +843,16 @@ pub fn draw_whisper_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         painter.add(egui::Shape::line(pts, stroke));
     }
 }
+
+/// Crisp vector checkmark icon (replaces Unicode `✓` which renders as `□` in missing font glyphs).
+pub fn draw_check_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let stroke = Stroke::new((w.min(h) * 0.17).max(1.5), color);
+    let pts = vec![
+        Pos2::new(rect.left() + w * 0.16, rect.top() + h * 0.54),
+        Pos2::new(rect.left() + w * 0.41, rect.top() + h * 0.78),
+        Pos2::new(rect.left() + w * 0.86, rect.top() + h * 0.24),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+}
