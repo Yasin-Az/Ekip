@@ -269,25 +269,28 @@ fn expand_32(prk: &Prk, info: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
-pub fn random_bytes_12() -> [u8; NONCE_LEN] {
+pub fn random_bytes_12() -> Result<[u8; NONCE_LEN]> {
     let rng = SystemRandom::new();
     let mut out = [0u8; NONCE_LEN];
-    let _ = rng.fill(&mut out);
-    out
+    rng.fill(&mut out)
+        .map_err(|_| anyhow!("OS CSPRNG failed generating 12-byte nonce"))?;
+    Ok(out)
 }
 
-pub fn random_bytes_16() -> [u8; 16] {
+pub fn random_bytes_16() -> Result<[u8; 16]> {
     let rng = SystemRandom::new();
     let mut out = [0u8; 16];
-    let _ = rng.fill(&mut out);
-    out
+    rng.fill(&mut out)
+        .map_err(|_| anyhow!("OS CSPRNG failed generating 16-byte random value"))?;
+    Ok(out)
 }
 
-pub fn random_bytes_32() -> Zeroizing<[u8; 32]> {
+pub fn random_bytes_32() -> Result<Zeroizing<[u8; 32]>> {
     let rng = SystemRandom::new();
     let mut out = Zeroizing::new([0u8; 32]);
-    let _ = rng.fill(&mut *out);
-    out
+    rng.fill(&mut *out)
+        .map_err(|_| anyhow!("OS CSPRNG failed generating 32-byte key"))?;
+    Ok(out)
 }
 
 /// Runs the ephemeral X25519 key exchange and binary `protocol_version` check right after QUIC connect.
@@ -310,7 +313,7 @@ pub async fn perform_link_handshake(
     let local_hello = WireHello {
         protocol_version: PROTOCOL_VERSION,
         eph_pub: pub_bytes,
-        nonce: random_bytes_16(),
+        nonce: random_bytes_16()?,
     };
     let encoded = local_hello.encode();
 
@@ -410,8 +413,8 @@ impl Drop for RoomSessionCrypto {
 
 impl RoomSessionCrypto {
     pub fn generate_new(host_endpoint_bytes: [u8; 32]) -> Result<Self> {
-        let master = random_bytes_32();
-        let salt = random_bytes_16();
+        let master = random_bytes_32()?;
+        let salt = random_bytes_16()?;
         Self::from_material(1, master, salt, host_endpoint_bytes, None)
     }
 
@@ -476,8 +479,8 @@ impl RoomSessionCrypto {
 
     pub fn rekey_next_epoch(&self) -> Result<Self> {
         let next_epoch = self.epoch.wrapping_add(1).max(1);
-        let next_master = random_bytes_32();
-        let next_salt = random_bytes_16();
+        let next_master = random_bytes_32()?;
+        let next_salt = random_bytes_16()?;
         Self::from_material(
             next_epoch,
             next_master,
@@ -518,6 +521,7 @@ impl RoomSessionCrypto {
         &self.safety_code
     }
 
+    #[cfg(test)]
     pub fn seal_voice(
         &self,
         sender_id: u16,
@@ -572,6 +576,7 @@ impl RoomSessionCrypto {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn open_voice(&self, raw: &[u8]) -> Result<(u16, u16, u32, u8, Vec<u8>)> {
         let mut buf = Vec::with_capacity(raw.len());
         let (sender_id, target_peer_id, audio_seq, flags, plain_len) =
@@ -625,7 +630,7 @@ impl RoomSessionCrypto {
     }
 
     pub fn seal_chat_tx(&self, sender_id: u16, text: &str) -> Result<SealedPayload> {
-        let nonce = random_bytes_12();
+        let nonce = random_bytes_12()?;
         let aad = make_chat_tx_aad(self.epoch, sender_id);
         let mut buf = text.as_bytes().to_vec();
         self.chat_key
@@ -665,7 +670,7 @@ impl RoomSessionCrypto {
         sender_node_id: &str,
         text: &str,
     ) -> Result<SealedPayload> {
-        let nonce = random_bytes_12();
+        let nonce = random_bytes_12()?;
         let aad = make_chat_bcast_aad(self.epoch, msg_id, sender_id, sent_at_unix_ms, sender_node_id);
         let mut buf = text.as_bytes().to_vec();
         self.chat_key
@@ -851,12 +856,12 @@ mod tests {
         let host_hello = WireHello {
             protocol_version: PROTOCOL_VERSION,
             eph_pub: host_pub,
-            nonce: random_bytes_16(),
+            nonce: random_bytes_16().unwrap(),
         };
         let cli_hello = WireHello {
             protocol_version: PROTOCOL_VERSION,
             eph_pub: cli_pub,
-            nonce: random_bytes_16(),
+            nonce: random_bytes_16().unwrap(),
         };
 
         let mut host_cipher = agree_ephemeral(

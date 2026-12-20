@@ -9,10 +9,13 @@ const HANGOVER_FRAMES: u8 = 25; // 25 * 20 ms = 500 ms hangover
 const PREROLL_FRAMES: usize = 10; // 10 * 20 ms = 200 ms lookback buffer
 const PTT_RELEASE_DELAY_FRAMES: u8 = 10; // 10 * 20 ms = 200 ms PTT release delay
 
-// -18 dBFS target RMS (10^(-18/20)), +12 dB max AGC boost (10^(12/20)), -1 dBFS limiter ceiling
+// -18 dBFS target RMS (10^(-18/20)), +20 dB max AGC boost (10^(20/20)), -62 dBFS AGC floor, -1 dBFS limiter ceiling
 const AGC_TARGET_RMS: f32 = 0.12589;
-const AGC_MAX_BOOST: f32 = 3.98107; // +12 dB max boost
+const AGC_MAX_BOOST: f32 = 10.0; // +20 dB max boost
 const AGC_MIN_GAIN: f32 = 0.35;
+const AGC_NOISE_FLOOR_RMS: f32 = 0.0008; // -62 dBFS activation floor
+const MIN_MIC_GAIN_DB: f32 = -6.0;
+const MAX_MIC_GAIN_DB: f32 = 30.0;
 const LIMITER_THRESHOLD: f32 = 0.78; // ~ -2.15 dBFS soft knee start
 const LIMITER_CEILING: f32 = 0.89125; // -1 dBFS ceiling
 
@@ -140,7 +143,7 @@ impl HighPass80Hz {
     }
 }
 
-/// Smooth per-sample Auto Gain Control (max +12 dB boost, -18 dBFS target) + -1 dBFS tanh limiter.
+/// Smooth per-sample Auto Gain Control (max +20 dB boost, -18 dBFS target) + -1 dBFS tanh limiter.
 pub struct AgcAndLimiter {
     input_gain_smoothed: f32,
     agc_gain: f32,
@@ -161,11 +164,12 @@ impl AgcAndLimiter {
         agc_enabled: bool,
         speech_present: bool,
     ) {
-        let target_input_lin = 10.0_f32.powf(target_input_gain_db.clamp(-6.0, 24.0) / 20.0);
+        let target_input_lin =
+            10.0_f32.powf(target_input_gain_db.clamp(MIN_MIC_GAIN_DB, MAX_MIC_GAIN_DB) / 20.0);
 
         let target_agc_gain = if agc_enabled {
             let rms_after_input = compute_rms_linear(samples) * target_input_lin;
-            if rms_after_input > 0.0025 {
+            if rms_after_input > AGC_NOISE_FLOOR_RMS {
                 let desired = (AGC_TARGET_RMS / rms_after_input).clamp(AGC_MIN_GAIN, AGC_MAX_BOOST);
                 if desired < self.agc_gain || speech_present {
                     desired
@@ -192,16 +196,36 @@ impl AgcAndLimiter {
             };
             self.agc_gain += alpha * (target_agc_gain - self.agc_gain);
 
-            let x = *s * self.input_gain_smoothed * self.agc_gain;
-            // Transparent soft limiter only near -1 dBFS (~0.89125)
-            if x.abs() > LIMITER_THRESHOLD {
-                let sign = x.signum();
-                let excess = (x.abs() - LIMITER_THRESHOLD) / (LIMITER_CEILING - LIMITER_THRESHOLD);
-                *s = sign * (LIMITER_THRESHOLD + (LIMITER_CEILING - LIMITER_THRESHOLD) * excess.tanh());
-            } else {
-                *s = x;
-            }
+            *s = soft_limit(*s * self.input_gain_smoothed * self.agc_gain);
         }
+    }
+
+    /// Raw boost path: bypasses AGC completely, applies smooth linear gain (up to +30 dB),
+    /// and protects output with the -1 dBFS soft tanh limiter.
+    pub fn process_raw_boost_in_place(&mut self, samples: &mut [f32], target_input_gain_db: f32) {
+        let target_input_lin =
+            10.0_f32.powf(target_input_gain_db.clamp(MIN_MIC_GAIN_DB, MAX_MIC_GAIN_DB) / 20.0);
+        self.agc_gain = 1.0;
+
+        for s in samples.iter_mut() {
+            self.input_gain_smoothed +=
+                INPUT_GAIN_SLEW_ALPHA * (target_input_lin - self.input_gain_smoothed);
+            *s = soft_limit(*s * self.input_gain_smoothed);
+        }
+    }
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    if x.abs() > LIMITER_THRESHOLD {
+        let sign = x.signum();
+        let excess = (x.abs() - LIMITER_THRESHOLD) / (LIMITER_CEILING - LIMITER_THRESHOLD);
+        sign * (LIMITER_THRESHOLD + (LIMITER_CEILING - LIMITER_THRESHOLD) * excess.tanh())
+    } else {
+        x
     }
 }
 
@@ -213,9 +237,11 @@ pub enum CaptureTxPacket {
     EndOfTalkspurt,
 }
 
+#[cfg(test)]
 pub struct CaptureOutput {
     pub packets: Vec<CaptureTxPacket>,
     pub speaking: bool,
+    #[allow(dead_code)]
     pub mic_level_db: f32,
 }
 
@@ -223,6 +249,8 @@ pub struct CapturePipeline {
     hpf: HighPass80Hz,
     suppressor: Box<dyn NoiseSuppressor>,
     suppressor_mode: NoiseSuppressionMode,
+    pre_gain_smoothed: f32,
+    was_raw_boost: bool,
     agc: AgcAndLimiter,
     pre_roll: VecDeque<[f32; FRAME_SAMPLES]>,
     hangover_left: u8,
@@ -236,6 +264,8 @@ impl CapturePipeline {
             hpf: HighPass80Hz::new(),
             suppressor: make_suppressor(mode),
             suppressor_mode: mode,
+            pre_gain_smoothed: 1.0,
+            was_raw_boost: false,
             agc: AgcAndLimiter::new(),
             pre_roll: VecDeque::with_capacity(PREROLL_FRAMES + 1),
             hangover_left: 0,
@@ -259,6 +289,7 @@ impl CapturePipeline {
         self.pending_eot_packets = 0;
     }
 
+    #[cfg(test)]
     pub fn process_20ms(
         &mut self,
         frame: &[f32; FRAME_SAMPLES],
@@ -316,38 +347,96 @@ impl CapturePipeline {
         // 1. 80 Hz High-Pass Filter removes sub-bass thumps & DC offset
         self.hpf.process_in_place(&mut buf);
 
-        // 2. Persistent Noise Suppression in-place (two 10 ms 480-sample chunks) BEFORE gain boost
-        let (left, right) = buf.split_at_mut(RNNOISE_CHUNK);
-        let c0: &mut [f32; RNNOISE_CHUNK] = left.try_into().unwrap();
-        let c1: &mut [f32; RNNOISE_CHUNK] = right.try_into().unwrap();
-        let vad0 = self.suppressor.process_480(c0);
-        let vad1 = self.suppressor.process_480(c1);
-        let vad_prob = vad0.max(vad1);
-
-        // 3. Apply Mic Input Gain (-6..+24 dB) + Per-Sample AGC (+12 dB max, -18 dBFS target) + Soft Limiter (-1 dBFS)
-        let speech_hint = if whisper_hold {
-            true
-        } else {
-            match cfg.voice_mode {
-                VoiceMode::AlwaysOpen => true,
-                VoiceMode::PushToTalk => ptt_active || self.hangover_left > 0,
-                VoiceMode::VoiceActivation => {
-                    vad_prob > 0.25 || compute_rms_db(&buf) + cfg.mic_gain_db >= cfg.vad_threshold_db
-                }
+        let (vad_prob, agc_gain_db, speech_hint_pre_applied) = if cfg.quiet_mic_boost {
+            // Raw Boost mode: transfer any prior pre-gain smoothly so toggling never clicks,
+            // bypass RNNoise & AGC completely, and apply up to +30 dB linear gain + soft limiter.
+            if !self.was_raw_boost {
+                self.agc.input_gain_smoothed = self.pre_gain_smoothed;
+                self.pre_gain_smoothed = 1.0;
+                self.was_raw_boost = true;
             }
+            self.agc.process_raw_boost_in_place(&mut buf, cfg.mic_gain_db);
+            (1.0, 0.0, true)
+        } else {
+            if self.was_raw_boost {
+                self.pre_gain_smoothed = if cfg.mic_gain_db > 0.0 {
+                    self.agc.input_gain_smoothed
+                } else {
+                    1.0
+                };
+                self.agc.input_gain_smoothed = if cfg.mic_gain_db > 0.0 {
+                    1.0
+                } else {
+                    self.agc.input_gain_smoothed
+                };
+                self.was_raw_boost = false;
+            }
+
+            // Apply positive manual pre-gain BEFORE RNNoise so quiet speech is not misclassified as noise.
+            let has_pos_pre_gain = cfg.mic_gain_db > 0.0;
+            if has_pos_pre_gain || (self.pre_gain_smoothed - 1.0).abs() > 1e-4 {
+                let target_pre_lin = if has_pos_pre_gain {
+                    10.0_f32.powf(cfg.mic_gain_db.clamp(0.0, MAX_MIC_GAIN_DB) / 20.0)
+                } else {
+                    1.0
+                };
+                for s in buf.iter_mut() {
+                    self.pre_gain_smoothed +=
+                        INPUT_GAIN_SLEW_ALPHA * (target_pre_lin - self.pre_gain_smoothed);
+                    *s = (*s * self.pre_gain_smoothed).clamp(-1.0, 1.0);
+                }
+            } else {
+                self.pre_gain_smoothed = 1.0;
+            }
+
+            // 2. Persistent Noise Suppression in-place (two 10 ms 480-sample chunks)
+            let (left, right) = buf.split_at_mut(RNNOISE_CHUNK);
+            let c0: &mut [f32; RNNOISE_CHUNK] = left.try_into().unwrap();
+            let c1: &mut [f32; RNNOISE_CHUNK] = right.try_into().unwrap();
+            let vad0 = self.suppressor.process_480(c0);
+            let vad1 = self.suppressor.process_480(c1);
+            let vad_prob = vad0.max(vad1);
+
+            // Avoid double-applying positive manual gain inside AgcAndLimiter.
+            let remaining_gain_db = if has_pos_pre_gain {
+                0.0
+            } else {
+                cfg.mic_gain_db
+            };
+            (vad_prob, remaining_gain_db, has_pos_pre_gain)
         };
-        self.agc.process_in_place(
-            &mut buf,
-            cfg.mic_gain_db,
-            cfg.agc_enabled,
-            speech_hint,
-        );
+
+        // 3. Apply remaining Mic Input Gain + Per-Sample AGC (+20 dB max, -18 dBFS target) + Soft Limiter (-1 dBFS)
+        if !cfg.quiet_mic_boost {
+            let speech_hint = if whisper_hold {
+                true
+            } else {
+                match cfg.voice_mode {
+                    VoiceMode::AlwaysOpen => true,
+                    VoiceMode::PushToTalk => ptt_active || self.hangover_left > 0,
+                    VoiceMode::VoiceActivation => {
+                        let est_db = if speech_hint_pre_applied {
+                            compute_rms_db(&buf)
+                        } else {
+                            compute_rms_db(&buf) + agc_gain_db
+                        };
+                        vad_prob > 0.25 || est_db >= cfg.vad_threshold_db
+                    }
+                }
+            };
+            self.agc.process_in_place(
+                &mut buf,
+                agc_gain_db,
+                cfg.agc_enabled,
+                speech_hint,
+            );
+        }
 
         // 4. Measure RMS dBFS after processing for VAD & live Settings meter
         let rms_db = compute_rms_db(&buf);
 
-        // 5. Voice Gate (Whisper hold, VAD with 500ms hangover, Push-to-Talk with 200ms release delay, or Always Open)
-        let gate_open_now = if whisper_hold {
+        // 5. Voice Gate (Raw Boost forces AlwaysOpen; otherwise Whisper hold, VAD, PTT, or AlwaysOpen)
+        let gate_open_now = if cfg.quiet_mic_boost || whisper_hold {
             true
         } else {
             match cfg.voice_mode {
@@ -366,7 +455,7 @@ impl CapturePipeline {
         let just_triggered = !self.was_active && gate_open_now;
 
         let transmit_audio = if gate_open_now {
-            self.hangover_left = if whisper_hold {
+            self.hangover_left = if cfg.quiet_mic_boost || whisper_hold {
                 0
             } else {
                 match cfg.voice_mode {
@@ -556,5 +645,59 @@ mod tests {
             e1.packets.as_slice(),
             [CaptureTxPacket::EndOfTalkspurt]
         ));
+    }
+
+    #[test]
+    fn quiet_mic_boost_bypasses_rnnoise_and_vad_and_limits_safely() {
+        // Set Strong RNNoise + strict VAD (-20 dBFS) + VoiceActivation: Raw Boost must override all three.
+        let mut pipe = CapturePipeline::new(NoiseSuppressionMode::Strong);
+        let mut cfg = AudioConfig::default();
+        cfg.quiet_mic_boost = true;
+        cfg.noise_suppression = NoiseSuppressionMode::Strong;
+        cfg.voice_mode = VoiceMode::VoiceActivation;
+        cfg.vad_threshold_db = -20.0;
+        cfg.agc_enabled = true;
+        cfg.mic_gain_db = 30.0; // ~31.62x linear gain
+
+        // -52 dBFS quiet speech sine wave (RMS ≈ 0.00251 -> peak ≈ 0.00355)
+        let amp = 0.00251 * std::f32::consts::SQRT_2;
+        let mut quiet_speech = [0.0_f32; FRAME_SAMPLES];
+        for (i, s) in quiet_speech.iter_mut().enumerate() {
+            *s = amp * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin();
+        }
+        let in_rms = compute_rms_linear(&quiet_speech);
+
+        // Run 3 frames so smoothed gain reaches full +30 dB
+        let mut last_out = None;
+        for _ in 0..3 {
+            let out = pipe.process_20ms(&quiet_speech, false, false, &cfg, false);
+            assert!(out.speaking, "quiet_mic_boost must force AlwaysOpen");
+            assert_eq!(out.packets.len(), 1);
+            last_out = Some(out);
+        }
+        let out = last_out.unwrap();
+        let CaptureTxPacket::Audio(pcm) = out.packets[0] else {
+            panic!("expected Audio packet");
+        };
+        let out_rms = compute_rms_linear(&pcm);
+        assert!(
+            out_rms > in_rms * 25.0,
+            "expected ~+30 dB boost: in_rms={in_rms:.5}, out_rms={out_rms:.5}"
+        );
+        assert!(out.mic_level_db > -25.0, "mic meter db={}", out.mic_level_db);
+        assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= LIMITER_CEILING + 1e-4));
+
+        // Feed a hot loud spike -> must stay strictly bounded by -1 dBFS soft limiter (no NaN/Inf/clipping)
+        let mut spike = [0.0_f32; FRAME_SAMPLES];
+        for (i, s) in spike.iter_mut().enumerate() {
+            *s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin();
+        }
+        let spike_out = pipe.process_20ms(&spike, false, false, &cfg, false);
+        assert!(spike_out.speaking);
+        if let CaptureTxPacket::Audio(pcm) = spike_out.packets[0] {
+            assert!(pcm.iter().all(|x| x.is_finite() && x.abs() <= LIMITER_CEILING + 1e-4));
+        } else {
+            panic!("expected Audio packet");
+        }
     }
 }

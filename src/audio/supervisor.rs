@@ -37,6 +37,7 @@ struct SharedAudioState {
     whisper_hotkey_active: AtomicBool,
     mouse_whisper_target: AtomicU16,
     session_active: AtomicBool,
+    session_reset_gen: AtomicU64,
     mic_test_enabled: AtomicBool,
     mic_meter_active: AtomicBool,
     shutdown: Arc<AtomicBool>,
@@ -77,6 +78,7 @@ impl AudioSupervisor {
             whisper_hotkey_active: AtomicBool::new(false),
             mouse_whisper_target: AtomicU16::new(0),
             session_active: AtomicBool::new(false),
+            session_reset_gen: AtomicU64::new(0),
             mic_test_enabled: AtomicBool::new(false),
             mic_meter_active: AtomicBool::new(false),
             shutdown,
@@ -342,6 +344,7 @@ impl AudioBackendSink for AudioSupervisor {
 
     fn on_session_disconnected(&self) {
         self.shared.session_active.store(false, Ordering::Release);
+        self.shared.session_reset_gen.fetch_add(1, Ordering::AcqRel);
         self.shared.peer_id_to_endpoint.write().unwrap().clear();
         self.shared.active_peers_sorted.write().unwrap().clear();
         self.shared.spatial_dirty.store(true, Ordering::Release);
@@ -363,6 +366,30 @@ fn emit_device_statuses(
     let output = shared.output_status.lock().unwrap().clone();
     let _ = app_tx.send(AppEvent::AudioDeviceStatusChanged { input, output });
     egui_ctx.request_repaint();
+}
+
+/// Advances the monotonic per-session voice sequence number without ever wrapping under a key epoch.
+/// Stops at `u32::MAX` (returning `None`) to prevent theoretical AEAD voice nonce reuse.
+#[inline]
+fn next_audio_seq(seq: &mut u32) -> Option<u32> {
+    let cur = *seq;
+    let next = cur.checked_add(1)?;
+    *seq = next;
+    Some(cur)
+}
+
+#[inline]
+fn alloc_audio_seq(seq: &mut u32, warned: &mut bool) -> Option<u32> {
+    match next_audio_seq(seq) {
+        Some(s) => Some(s),
+        None => {
+            if !*warned {
+                *warned = true;
+                warn!("Audio sequence number reached u32::MAX; pausing TX until session reconnect/rekey");
+            }
+            None
+        }
+    }
 }
 
 fn run_capture_loop(
@@ -391,6 +418,8 @@ fn run_capture_loop(
     let mut mic_test_decoder = OpusDecoder::new().ok();
     let mut decoded_loopback = [0.0_f32; FRAME_SAMPLES];
     let mut audio_seq: u32 = 1;
+    let mut last_session_reset_gen = shared.session_reset_gen.load(Ordering::Acquire);
+    let mut seq_exhausted_warned = false;
     let mut last_speaking = false;
     let mut last_tx_target: u16 = 0;
     let mut was_mic_test = false;
@@ -513,38 +542,45 @@ fn run_capture_loop(
                 }
             }
 
+            let reset_gen = shared.session_reset_gen.load(Ordering::Acquire);
+            if reset_gen != last_session_reset_gen {
+                last_session_reset_gen = reset_gen;
+                audio_seq = 1;
+                seq_exhausted_warned = false;
+            }
+
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
             if mic_test && !was_mic_test {
                 if last_tx_target > 0 {
                     for _ in 0..2 {
-                        let seq = audio_seq;
-                        audio_seq = audio_seq.wrapping_add(1);
-                        if let Ok(encoded) = VoiceDatagram::encode_parts_into(
-                            0,
-                            last_tx_target,
-                            seq,
-                            FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
-                            &[],
-                            &mut voice_scratch,
-                        ) {
-                            let _ = voice_out_tx.try_send(encoded);
+                        if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
+                            if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                0,
+                                last_tx_target,
+                                seq,
+                                FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
+                                &[],
+                                &mut voice_scratch,
+                            ) {
+                                let _ = voice_out_tx.try_send(encoded);
+                            }
                         }
                     }
                     last_tx_target = 0;
                     pipeline.flush_silence_state();
                 } else if last_speaking {
                     // Cleanly end remote talkspurt before entering local mic loopback test.
-                    let seq = audio_seq;
-                    audio_seq = audio_seq.wrapping_add(1);
-                    if let Ok(encoded) = VoiceDatagram::encode_parts_into(
-                        0,
-                        0,
-                        seq,
-                        FLAG_END_OF_TALKSPURT,
-                        &[],
-                        &mut voice_scratch,
-                    ) {
-                        let _ = voice_out_tx.try_send(encoded);
+                    if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
+                        if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                            0,
+                            0,
+                            seq,
+                            FLAG_END_OF_TALKSPURT,
+                            &[],
+                            &mut voice_scratch,
+                        ) {
+                            let _ = voice_out_tx.try_send(encoded);
+                        }
                     }
                     pipeline.flush_silence_state();
                 }
@@ -579,32 +615,32 @@ fn run_capture_loop(
                 if effective_whisper_target != last_tx_target {
                     if last_tx_target > 0 {
                         for _ in 0..2 {
-                            let seq = audio_seq;
-                            audio_seq = audio_seq.wrapping_add(1);
+                            if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
+                                if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                    0,
+                                    last_tx_target,
+                                    seq,
+                                    FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
+                                    &[],
+                                    &mut voice_scratch,
+                                ) {
+                                    let _ = voice_out_tx.try_send(encoded);
+                                }
+                            }
+                        }
+                        pipeline.flush_silence_state();
+                    } else if last_speaking && !mic_test {
+                        if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
                             if let Ok(encoded) = VoiceDatagram::encode_parts_into(
                                 0,
-                                last_tx_target,
+                                0,
                                 seq,
-                                FLAG_END_OF_TALKSPURT | FLAG_WHISPER,
+                                FLAG_END_OF_TALKSPURT,
                                 &[],
                                 &mut voice_scratch,
                             ) {
                                 let _ = voice_out_tx.try_send(encoded);
                             }
-                        }
-                        pipeline.flush_silence_state();
-                    } else if last_speaking && !mic_test {
-                        let seq = audio_seq;
-                        audio_seq = audio_seq.wrapping_add(1);
-                        if let Ok(encoded) = VoiceDatagram::encode_parts_into(
-                            0,
-                            0,
-                            seq,
-                            FLAG_END_OF_TALKSPURT,
-                            &[],
-                            &mut voice_scratch,
-                        ) {
-                            let _ = voice_out_tx.try_send(encoded);
                         }
                         pipeline.flush_silence_state();
                     }
@@ -643,9 +679,7 @@ fn run_capture_loop(
                                             let _ = loopback_prod.push_slice(&decoded_loopback);
                                         }
                                     }
-                                } else {
-                                    let seq = audio_seq;
-                                    audio_seq = audio_seq.wrapping_add(1);
+                                } else if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
                                     if let Ok(encoded) = VoiceDatagram::encode_parts_into(
                                         0,
                                         tx_target,
@@ -661,17 +695,17 @@ fn run_capture_loop(
                         }
                         CaptureTxPacket::EndOfTalkspurt => {
                             if !mic_test {
-                                let seq = audio_seq;
-                                audio_seq = audio_seq.wrapping_add(1);
-                                if let Ok(encoded) = VoiceDatagram::encode_parts_into(
-                                    0,
-                                    tx_target,
-                                    seq,
-                                    base_flags | FLAG_END_OF_TALKSPURT,
-                                    &[],
-                                    &mut voice_scratch,
-                                ) {
-                                    let _ = voice_out_tx.try_send(encoded);
+                                if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
+                                    if let Ok(encoded) = VoiceDatagram::encode_parts_into(
+                                        0,
+                                        tx_target,
+                                        seq,
+                                        base_flags | FLAG_END_OF_TALKSPURT,
+                                        &[],
+                                        &mut voice_scratch,
+                                    ) {
+                                        let _ = voice_out_tx.try_send(encoded);
+                                    }
                                 }
                             }
                         }
@@ -700,6 +734,24 @@ fn run_capture_loop(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_audio_seq_stops_at_u32_max_without_wrapping() {
+        let mut seq = u32::MAX - 2;
+        assert_eq!(next_audio_seq(&mut seq), Some(u32::MAX - 2));
+        assert_eq!(seq, u32::MAX - 1);
+        assert_eq!(next_audio_seq(&mut seq), Some(u32::MAX - 1));
+        assert_eq!(seq, u32::MAX);
+        assert_eq!(next_audio_seq(&mut seq), None);
+        assert_eq!(seq, u32::MAX);
+        assert_eq!(next_audio_seq(&mut seq), None);
+        assert_eq!(seq, u32::MAX);
+    }
+}
+
 struct PeerPlaybackEntry {
     jb: PeerJitterBuffer,
     was_speaking: bool,
@@ -725,6 +777,7 @@ fn run_playback_loop(
     let mut loopback_buf = [0.0_f32; FRAME_SAMPLES];
     let mut mix_l = [0.0_f32; FRAME_SAMPLES];
     let mut mix_r = [0.0_f32; FRAME_SAMPLES];
+    let mut mix_dirty = false;
     let mut duck_curve = [1.0_f32; FRAME_SAMPLES];
     let mut duck_gain: f32 = 1.0;
     let mut spatial_targets: HashMap<u16, f32> = HashMap::with_capacity(16);
@@ -829,9 +882,9 @@ fn run_playback_loop(
                 }
             }
 
-            // Drain incoming voice datagrams
+            // Drain incoming voice datagrams (zero-copy payload slice)
             while let Ok(raw) = voice_in_rx.try_recv() {
-                if let Ok(dg) = VoiceDatagram::decode(&raw) {
+                if let Ok(dg) = VoiceDatagram::decode_bytes(raw) {
                     let sid = dg.sender_id;
                     if let Some(entry) = peers.get_mut(&sid) {
                         entry.jb.push(dg);
@@ -863,16 +916,23 @@ fn run_playback_loop(
                 }
             }
 
-            mix_l.fill(0.0);
-            mix_r.fill(0.0);
+            if mix_dirty {
+                mix_l.fill(0.0);
+                mix_r.fill(0.0);
+                mix_dirty = false;
+            }
             let deafened = shared.deafened.load(Ordering::Acquire);
 
             // Pass 1: Tick jitter buffers, update speaking/whisper UI badges & cue, detect active whisper
+            let mut any_active_peer = false;
             let mut any_whispering = false;
             for (&pid, entry) in peers.iter_mut() {
                 let (active, is_whisper) = entry.jb.pop_20ms_with_meta(&mut entry.scratch_mono);
                 entry.active_this_tick = active;
                 entry.whisper_this_tick = active && is_whisper;
+                if active {
+                    any_active_peer = true;
+                }
 
                 if active != entry.was_speaking {
                     entry.was_speaking = active;
@@ -934,8 +994,10 @@ fn run_playback_loop(
                 duck_gain = 1.0;
             }
 
-            // Pass 2: Apply lazy RX Enhance, per-peer volume/mute, spatial panning, and auto-ducking
-            if !deafened {
+            // Pass 2: Apply lazy RX Enhance, per-peer volume/mute, spatial panning, and auto-ducking.
+            // Skip lock acquisitions completely on silent ticks.
+            let mut has_audio = false;
+            if !deafened && any_active_peer {
                 let id_map = shared.peer_id_to_endpoint.read().unwrap();
                 let prefs_map = shared.peer_prefs.read().unwrap();
 
@@ -981,28 +1043,35 @@ fn run_playback_loop(
                         &mut mix_l,
                         &mut mix_r,
                     );
+                    has_audio = true;
                 }
             }
 
             // Drain loopback mic test samples every tick so buffer never backs up (centered L/R)
             let mic_test = shared.mic_test_enabled.load(Ordering::Acquire);
-            loopback_buf.fill(0.0);
             let popped = loopback_cons.pop_slice(&mut loopback_buf);
             if mic_test && popped > 0 && !deafened {
                 for i in 0..popped {
                     mix_l[i] += loopback_buf[i];
                     mix_r[i] += loopback_buf[i];
                 }
+                has_audio = true;
             }
 
             // Mix synthesized sound cues centered (plays even when muted/deafened)
-            cues.mix_into_stereo(&mut mix_l, &mut mix_r);
+            if !cues.is_empty() {
+                cues.mix_into_stereo(&mut mix_l, &mut mix_r);
+                has_audio = true;
+            }
 
-            // Soft safety limiter applied independently to both stereo channels
-            for s in mix_l.iter_mut().chain(mix_r.iter_mut()) {
-                if s.abs() > 0.9 {
-                    *s = s.tanh();
+            // Skip soft-limiter pass completely on silent ticks.
+            if has_audio {
+                for s in mix_l.iter_mut().chain(mix_r.iter_mut()) {
+                    if s.abs() > 0.9 {
+                        *s = s.tanh();
+                    }
                 }
+                mix_dirty = true;
             }
 
             resampler.push_stereo_frame(&mix_l, &mix_r, &mut handle.producer);

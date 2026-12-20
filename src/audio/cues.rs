@@ -15,6 +15,11 @@ impl CuePlayer {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub fn enqueue(&mut self, kind: CueKind) {
         // Keep queue bounded so rapid toggling never builds lag
         if self.queue.len() > SAMPLE_RATE_HZ / 2 {

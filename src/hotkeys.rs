@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, RwLock};
 use std::time::Duration;
 
@@ -12,11 +12,11 @@ use crate::net::events::UiCommand;
 use crate::secrets;
 use crate::ui::{AppHooks, HotkeyTrigger};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct PttMonitorState {
     mode: VoiceMode,
-    ptt_key: String,
-    whisper_key: String,
+    ptt_vks: &'static [i32],
+    whisper_vks: &'static [i32],
     has_whisper_target: bool,
 }
 
@@ -26,6 +26,7 @@ pub struct DesktopHooks {
     deafen_hotkeys: Vec<HotKey>,
     rx: std_mpsc::Receiver<GlobalHotKeyEvent>,
     ptt_state: Arc<RwLock<PttMonitorState>>,
+    ptt_gen: Arc<AtomicU64>,
 }
 
 impl DesktopHooks {
@@ -44,11 +45,12 @@ impl DesktopHooks {
 
         let ptt_state = Arc::new(RwLock::new(PttMonitorState {
             mode: config.audio.voice_mode,
-            ptt_key: config.audio.ptt_key.clone(),
-            whisper_key: config.audio.whisper_key.clone(),
+            ptt_vks: key_name_to_vks(&config.audio.ptt_key),
+            whisper_vks: key_name_to_vks(&config.audio.whisper_key),
             has_whisper_target: false,
         }));
-        spawn_ptt_poll_thread(ptt_state.clone(), ui_tx, egui_ctx, shutdown);
+        let ptt_gen = Arc::new(AtomicU64::new(1));
+        spawn_ptt_poll_thread(ptt_state.clone(), ptt_gen.clone(), ui_tx, egui_ctx, shutdown);
 
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => Some(m),
@@ -61,6 +63,7 @@ impl DesktopHooks {
                         deafen_hotkeys: Vec::new(),
                         rx,
                         ptt_state,
+                        ptt_gen,
                     },
                     Some("Global hotkeys unavailable on this system.".into()),
                 );
@@ -73,6 +76,7 @@ impl DesktopHooks {
             deafen_hotkeys: Vec::new(),
             rx,
             ptt_state,
+            ptt_gen,
         };
         let warn = hooks.register_from_config(config);
         (hooks, warn)
@@ -178,29 +182,33 @@ impl AppHooks for DesktopHooks {
     fn on_hotkeys_updated(&mut self, config: &AppConfig) -> Option<String> {
         if let Ok(mut guard) = self.ptt_state.write() {
             guard.mode = config.audio.voice_mode;
-            guard.ptt_key = config.audio.ptt_key.clone();
-            guard.whisper_key = config.audio.whisper_key.clone();
+            guard.ptt_vks = key_name_to_vks(&config.audio.ptt_key);
+            guard.whisper_vks = key_name_to_vks(&config.audio.whisper_key);
         }
+        self.ptt_gen.fetch_add(1, Ordering::Release);
         self.register_from_config(config)
     }
 
     fn on_ptt_config_updated(&mut self, mode: VoiceMode, ptt_key: &str) {
         if let Ok(mut guard) = self.ptt_state.write() {
             guard.mode = mode;
-            guard.ptt_key = ptt_key.to_string();
+            guard.ptt_vks = key_name_to_vks(ptt_key);
         }
+        self.ptt_gen.fetch_add(1, Ordering::Release);
     }
 
     fn on_whisper_config_updated(&mut self, whisper_key: &str) {
         if let Ok(mut guard) = self.ptt_state.write() {
-            guard.whisper_key = whisper_key.to_string();
+            guard.whisper_vks = key_name_to_vks(whisper_key);
         }
+        self.ptt_gen.fetch_add(1, Ordering::Release);
     }
 
     fn on_whisper_target_updated(&mut self, has_target: bool) {
         if let Ok(mut guard) = self.ptt_state.write() {
             guard.has_whisper_target = has_target;
         }
+        self.ptt_gen.fetch_add(1, Ordering::Release);
     }
 
     fn poll_hotkey_events(&mut self) -> Vec<HotkeyTrigger> {
@@ -215,10 +223,6 @@ impl AppHooks for DesktopHooks {
             }
         }
         triggers
-    }
-
-    fn is_ptt_key_down(&self, ptt_key: &str) -> bool {
-        is_windows_vk_down(ptt_key)
     }
 
     fn poll_ptt_bind_capture(&mut self) -> Option<Option<String>> {
@@ -422,6 +426,7 @@ fn parse_key_codes(tok: &str) -> Result<(&'static str, Vec<Code>), String> {
 
 fn spawn_ptt_poll_thread(
     state: Arc<RwLock<PttMonitorState>>,
+    state_gen: Arc<AtomicU64>,
     ui_tx: mpsc::Sender<UiCommand>,
     egui_ctx: egui::Context,
     shutdown: Arc<AtomicBool>,
@@ -431,24 +436,30 @@ fn spawn_ptt_poll_thread(
         .spawn(move || {
             let mut last_active = false;
             let mut last_whisper_active = false;
+            let mut local_gen = 0u64;
+            let mut cached = PttMonitorState {
+                mode: VoiceMode::VoiceActivation,
+                ptt_vks: &[],
+                whisper_vks: &[],
+                has_whisper_target: false,
+            };
             loop {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let (mode, key, whisper_key, has_whisper_target) = {
-                    let guard = state.read().unwrap();
-                    (
-                        guard.mode,
-                        guard.ptt_key.clone(),
-                        guard.whisper_key.clone(),
-                        guard.has_whisper_target,
-                    )
-                };
+                // Lock-free generation check: zero RwLock reads, String clones, or parsing on steady ticks.
+                let gen_now = state_gen.load(Ordering::Acquire);
+                if gen_now != local_gen {
+                    if let Ok(guard) = state.read() {
+                        cached = *guard;
+                        local_gen = gen_now;
+                    }
+                }
 
                 let mut fast_poll = false;
-                if mode == VoiceMode::PushToTalk {
+                if cached.mode == VoiceMode::PushToTalk {
                     fast_poll = true;
-                    let active = is_windows_vk_down(&key);
+                    let active = is_vk_slice_down(cached.ptt_vks);
                     if active != last_active {
                         last_active = active;
                         let _ = ui_tx.try_send(UiCommand::SetPushToTalkActive { active });
@@ -460,9 +471,9 @@ fn spawn_ptt_poll_thread(
                     egui_ctx.request_repaint();
                 }
 
-                if has_whisper_target {
+                if cached.has_whisper_target {
                     fast_poll = true;
-                    let w_active = is_windows_vk_down(&whisper_key);
+                    let w_active = is_vk_slice_down(cached.whisper_vks);
                     if w_active != last_whisper_active {
                         last_whisper_active = w_active;
                         let _ = ui_tx.try_send(UiCommand::SetWhisperHotkeyActive { active: w_active });
@@ -595,20 +606,26 @@ fn key_name_to_vks(ptt_key: &str) -> &'static [i32] {
     }
 }
 
+#[cfg(not(windows))]
+fn key_name_to_vks(_ptt_key: &str) -> &'static [i32] {
+    &[]
+}
+
 #[cfg(windows)]
 fn is_vk_down(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-pub fn is_windows_vk_down(ptt_key: &str) -> bool {
+#[inline]
+fn is_vk_slice_down(vks: &[i32]) -> bool {
     #[cfg(windows)]
     {
-        key_name_to_vks(ptt_key).iter().any(|&vk| is_vk_down(vk))
+        vks.iter().any(|&vk| is_vk_down(vk))
     }
     #[cfg(not(windows))]
     {
-        let _ = ptt_key;
+        let _ = vks;
         false
     }
 }

@@ -176,6 +176,7 @@ impl VoiceDatagram {
         (self.flags & FLAG_WHISPER) != 0 || self.target_peer_id != 0
     }
 
+    #[cfg(test)]
     pub fn encode(&self) -> Result<Bytes> {
         let mut scratch = BytesMut::with_capacity(VOICE_HEADER_LEN + self.opus_data.len());
         Self::encode_parts_into(
@@ -214,6 +215,7 @@ impl VoiceDatagram {
         Ok(scratch.split().freeze())
     }
 
+    #[cfg(test)]
     pub fn decode(raw: &[u8]) -> Result<Self> {
         if raw.len() < VOICE_HEADER_LEN || raw.len() > MAX_VOICE_DATAGRAM_BYTES {
             bail!("invalid voice datagram length: {}", raw.len());
@@ -223,6 +225,25 @@ impl VoiceDatagram {
         let audio_seq = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let flags = raw[8];
         let opus_data = Bytes::copy_from_slice(&raw[VOICE_HEADER_LEN..]);
+        Ok(Self {
+            sender_id,
+            target_peer_id,
+            audio_seq,
+            flags,
+            opus_data,
+        })
+    }
+
+    /// Zero-copy decoder that slices the Opus payload directly out of an owned `Bytes` buffer.
+    pub fn decode_bytes(raw: Bytes) -> Result<Self> {
+        if raw.len() < VOICE_HEADER_LEN || raw.len() > MAX_VOICE_DATAGRAM_BYTES {
+            bail!("invalid voice datagram length: {}", raw.len());
+        }
+        let sender_id = u16::from_be_bytes([raw[0], raw[1]]);
+        let target_peer_id = u16::from_be_bytes([raw[2], raw[3]]);
+        let audio_seq = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let flags = raw[8];
+        let opus_data = raw.slice(VOICE_HEADER_LEN..);
         Ok(Self {
             sender_id,
             target_peer_id,
@@ -341,6 +362,30 @@ mod tests {
         assert!(w_dec.is_whisper());
         assert!(!w_dec.is_end_of_talkspurt());
         assert_eq!(w_dec.opus_data.as_ref(), b"wsp");
+    }
+
+    #[test]
+    fn voice_datagram_decode_bytes_zero_copy_matches_decode() {
+        let dg = VoiceDatagram {
+            sender_id: 4,
+            target_peer_id: 2,
+            audio_seq: 1337,
+            flags: FLAG_WHISPER | FLAG_END_OF_TALKSPURT,
+            opus_data: Bytes::from_static(b"hello-opus"),
+        };
+        let encoded = dg.encode().unwrap();
+        let expected_ptr = unsafe { encoded.as_ptr().add(VOICE_HEADER_LEN) };
+
+        let dec_ref = VoiceDatagram::decode(&encoded).unwrap();
+        let dec_zc = VoiceDatagram::decode_bytes(encoded).unwrap();
+        assert_eq!(dec_zc, dec_ref);
+        assert_eq!(dec_zc.opus_data.as_ptr(), expected_ptr);
+
+        assert!(VoiceDatagram::decode_bytes(Bytes::from_static(&[0u8; 8])).is_err());
+        assert!(
+            VoiceDatagram::decode_bytes(Bytes::from(vec![0u8; MAX_VOICE_DATAGRAM_BYTES + 1]))
+                .is_err()
+        );
     }
 
     #[test]

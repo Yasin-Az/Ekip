@@ -94,8 +94,12 @@ pub struct AudioConfig {
     pub noise_suppression: NoiseSuppressionMode,
     pub bitrate: BitratePreset,
     pub voice_mode: VoiceMode,
-    /// Mic input gain in dB (-6.0 ..= 24.0, default 0.0 dB).
+    /// Mic input gain in dB (-6.0 ..= 30.0, default 0.0 dB).
     pub mic_gain_db: f32,
+    /// Raw boost mode for very quiet microphones: keeps 80 Hz HPF + soft limiter,
+    /// bypasses RNNoise, AGC, and VAD gate (forces Always Open), allows up to +30 dB.
+    #[serde(default)]
+    pub quiet_mic_boost: bool,
     /// Lightweight Auto Gain Control targeting -18 dBFS speech RMS.
     pub agc_enabled: bool,
     /// VAD RMS threshold in dBFS (-65.0 ..= -15.0, default -45.0).
@@ -122,6 +126,7 @@ impl Default for AudioConfig {
             bitrate: BitratePreset::High,
             voice_mode: VoiceMode::VoiceActivation,
             mic_gain_db: 0.0,
+            quiet_mic_boost: false,
             agc_enabled: true,
             vad_threshold_db: -45.0,
             ptt_key: "V".to_string(),
@@ -183,15 +188,6 @@ impl ThemeId {
         ThemeId::PureBlack,
         ThemeId::Daylight,
     ];
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            ThemeId::NordicFrost => "Nordic Frost",
-            ThemeId::MidnightViolet => "Midnight Violet",
-            ThemeId::PureBlack => "Pure Black",
-            ThemeId::Daylight => "Daylight",
-        }
-    }
 
     pub fn from_u8(v: u8) -> Self {
         match v {
@@ -329,7 +325,7 @@ impl AppConfig {
         match fs::read_to_string(path) {
             Ok(raw) => match toml::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
-                    cfg.audio.mic_gain_db = cfg.audio.mic_gain_db.clamp(0.0, 24.0);
+                    cfg.audio.mic_gain_db = cfg.audio.mic_gain_db.clamp(-6.0, 30.0);
                     cfg.audio.vad_threshold_db = cfg.audio.vad_threshold_db.clamp(-65.0, -15.0);
                     for pref in cfg.peer_prefs.values_mut() {
                         pref.volume_pct = pref.volume_pct.min(200);

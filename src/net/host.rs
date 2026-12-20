@@ -423,7 +423,7 @@ pub async fn run_host_session(
                     _ = cancel.cancelled() => break,
                     maybe_raw = voice_out_rx.recv() => {
                         let Some(raw) = maybe_raw else { break; };
-                        let Ok(dg) = VoiceDatagram::decode(&raw) else { continue; };
+                        let Ok(dg) = VoiceDatagram::decode_bytes(raw) else { continue; };
                         let seal_res = {
                             let rc = room_crypto.read().await;
                             rc.seal_voice_into(

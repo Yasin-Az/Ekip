@@ -145,10 +145,6 @@ impl AuthRateLimiter {
     pub fn record_success(&mut self, peer_key: &str) {
         self.entries.remove(peer_key);
     }
-
-    pub fn failure_count(&self, peer_key: &str) -> u32 {
-        self.entries.get(peer_key).map_or(0, |r| r.failures)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -62,10 +62,12 @@ impl PeerJitterBuffer {
         })
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> JitterState {
         self.state
     }
 
+    #[cfg(test)]
     pub fn target_depth(&self) -> usize {
         self.target_depth
     }
@@ -204,6 +206,7 @@ impl PeerJitterBuffer {
 
     /// Ticks one 20 ms playout frame. Returns `true` if active audio was decoded into `out_960`,
     /// or `false` if output is silence (`Idle` or `Priming`).
+    #[cfg(test)]
     pub fn pop_20ms(&mut self, out_960: &mut [f32; FRAME_SAMPLES]) -> bool {
         self.pop_20ms_with_meta(out_960).0
     }

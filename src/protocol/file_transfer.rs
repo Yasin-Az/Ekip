@@ -207,7 +207,7 @@ where
         bail!("FileStreamHeader too large: {} bytes", hdr_bytes.len());
     }
 
-    let rnd = random_bytes_16();
+    let rnd = random_bytes_16()?;
     let hdr_stream_id = u64::from_be_bytes(rnd[..8].try_into().unwrap());
     let sealed_hdr = crypto.seal_file_chunk(hdr_stream_id, u64::MAX, &hdr_bytes)?;
     let max_wire_hdr = MAX_FILE_HEADER_BYTES + AEAD_TAG_LEN;
@@ -477,10 +477,12 @@ impl AttachmentCache {
         self.total_bytes = 0;
     }
 
+    #[cfg(test)]
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }

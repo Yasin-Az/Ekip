@@ -1342,7 +1342,7 @@ async fn run_connected_loop_inner(
             }
             maybe_voice_out = voice_out_rx.recv() => {
                 if let Some(dgram) = maybe_voice_out {
-                    if let Ok(dg) = VoiceDatagram::decode(&dgram) {
+                    if let Ok(dg) = VoiceDatagram::decode_bytes(dgram) {
                         let seal_res = shared_crypto
                             .read()
                             .map_err(|_| anyhow::anyhow!("crypto lock poisoned"))

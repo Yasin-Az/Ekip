@@ -150,6 +150,103 @@ impl PeerSpatialProcessor {
         mix_l: &mut [f32; FRAME_SAMPLES],
         mix_r: &mut [f32; FRAME_SAMPLES],
     ) {
+        if (self.target_pan - self.current_pan).abs() < 1e-5 {
+            self.current_pan = self.target_pan;
+            let p = self.current_pan;
+
+            if p.abs() <= 1e-5 {
+                // Fast-path 1: Centered — skip cos/sin and ITD ring lookups entirely.
+                if let Some(duck) = duck_curve {
+                    for i in 0..FRAME_SAMPLES {
+                        let raw = mono[i];
+                        let x = if raw.is_finite() { raw } else { 0.0 };
+                        let s = x * peer_gain * duck[i];
+                        mix_l[i] += s;
+                        mix_r[i] += s;
+                    }
+                } else {
+                    for i in 0..FRAME_SAMPLES {
+                        let raw = mono[i];
+                        let x = if raw.is_finite() { raw } else { 0.0 };
+                        let s = x * peer_gain;
+                        mix_l[i] += s;
+                        mix_r[i] += s;
+                    }
+                }
+                // Keep the ITD ring buffer in sync with the tail of the frame for click-free future glides.
+                let start = FRAME_SAMPLES.saturating_sub(ITD_RING_LEN);
+                let mut w = self.write_idx;
+                for &raw in &mono[start..] {
+                    self.ring[w] = if raw.is_finite() { raw } else { 0.0 };
+                    w = (w + 1) & ITD_MASK;
+                }
+                self.write_idx = w;
+                return;
+            }
+
+            // Fast-path 2: Steady non-zero pan — compute trig pan gains & ITD offsets ONCE per 20 ms frame.
+            let (g_l, g_r) = center_matched_pan_gains(p);
+            let delay = (p.abs() * 24.0).clamp(0.0, MAX_ITD_SAMPLES);
+            let use_delay = delay > 1e-4;
+            let d_int = delay.floor() as usize;
+            let frac = delay - (d_int as f32);
+            let is_left = p < 0.0;
+            let mut w = self.write_idx;
+
+            if let Some(duck) = duck_curve {
+                for i in 0..FRAME_SAMPLES {
+                    let raw = mono[i];
+                    let x = if raw.is_finite() { raw } else { 0.0 };
+                    self.ring[w] = x;
+                    let delayed = if use_delay {
+                        let idx0 = w.wrapping_sub(d_int) & ITD_MASK;
+                        let idx1 = w.wrapping_sub(d_int + 1) & ITD_MASK;
+                        let s0 = self.ring[idx0];
+                        let s1 = self.ring[idx1];
+                        s0 + (s1 - s0) * frac
+                    } else {
+                        x
+                    };
+                    w = (w + 1) & ITD_MASK;
+                    let g = peer_gain * duck[i];
+                    if is_left {
+                        mix_l[i] += x * g_l * g;
+                        mix_r[i] += delayed * g_r * g;
+                    } else {
+                        mix_l[i] += delayed * g_l * g;
+                        mix_r[i] += x * g_r * g;
+                    }
+                }
+            } else {
+                let gl_g = g_l * peer_gain;
+                let gr_g = g_r * peer_gain;
+                for i in 0..FRAME_SAMPLES {
+                    let raw = mono[i];
+                    let x = if raw.is_finite() { raw } else { 0.0 };
+                    self.ring[w] = x;
+                    let delayed = if use_delay {
+                        let idx0 = w.wrapping_sub(d_int) & ITD_MASK;
+                        let idx1 = w.wrapping_sub(d_int + 1) & ITD_MASK;
+                        let s0 = self.ring[idx0];
+                        let s1 = self.ring[idx1];
+                        s0 + (s1 - s0) * frac
+                    } else {
+                        x
+                    };
+                    w = (w + 1) & ITD_MASK;
+                    if is_left {
+                        mix_l[i] += x * gl_g;
+                        mix_r[i] += delayed * gr_g;
+                    } else {
+                        mix_l[i] += delayed * gl_g;
+                        mix_r[i] += x * gr_g;
+                    }
+                }
+            }
+            self.write_idx = w;
+            return;
+        }
+
         if let Some(duck) = duck_curve {
             for i in 0..FRAME_SAMPLES {
                 let (l, r) = self.step_sample(mono[i]);
@@ -269,5 +366,65 @@ mod tests {
             "pan did not converge smoothly: {}",
             proc.current_pan()
         );
+    }
+
+    #[test]
+    fn fast_paths_match_per_sample_reference_within_1e5() {
+        let mut mono = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in mono.iter_mut().enumerate() {
+            *s = 0.35 * (2.0 * std::f32::consts::PI * 520.0 * i as f32 / 48_000.0).sin();
+        }
+        let mut duck = [1.0f32; FRAME_SAMPLES];
+        for (i, d) in duck.iter_mut().enumerate() {
+            *d = 0.55 + 0.45 * (i as f32 / FRAME_SAMPLES as f32);
+        }
+
+        for pan in [0.0_f32, -0.35, 0.35, -0.60, 0.60] {
+            for use_duck in [false, true] {
+                let mut ref_proc = PeerSpatialProcessor::new(pan);
+                let mut fast_proc = PeerSpatialProcessor::new(pan);
+
+                let mut ref_l = [0.0f32; FRAME_SAMPLES];
+                let mut ref_r = [0.0f32; FRAME_SAMPLES];
+                ref_proc.process_stereo_block(&mono, &mut ref_l, &mut ref_r);
+
+                let mut fast_l = [0.0f32; FRAME_SAMPLES];
+                let mut fast_r = [0.0f32; FRAME_SAMPLES];
+                let gain = 1.25_f32;
+                fast_proc.process_and_accumulate(
+                    &mono,
+                    gain,
+                    use_duck.then_some(&duck),
+                    &mut fast_l,
+                    &mut fast_r,
+                );
+
+                for i in 0..FRAME_SAMPLES {
+                    let mult = if use_duck { gain * duck[i] } else { gain };
+                    let el = ref_l[i] * mult;
+                    let er = ref_r[i] * mult;
+                    assert!(
+                        (fast_l[i] - el).abs() < 1e-5 && (fast_r[i] - er).abs() < 1e-5,
+                        "mismatch at pan={pan} duck={use_duck} i={i}: got ({}, {}), want ({el}, {er})",
+                        fast_l[i],
+                        fast_r[i]
+                    );
+                }
+
+                // Verify ring buffer stayed synced after fast path by checking a subsequent pan glide
+                ref_proc.set_target_pan(0.45);
+                fast_proc.set_target_pan(0.45);
+                ref_proc.process_stereo_block(&mono, &mut ref_l, &mut ref_r);
+                fast_l.fill(0.0);
+                fast_r.fill(0.0);
+                fast_proc.process_and_accumulate(&mono, 1.0, None, &mut fast_l, &mut fast_r);
+                for i in 0..FRAME_SAMPLES {
+                    assert!(
+                        (fast_l[i] - ref_l[i]).abs() < 1e-5 && (fast_r[i] - ref_r[i]).abs() < 1e-5,
+                        "ring sync mismatch after pan={pan} duck={use_duck} i={i}"
+                    );
+                }
+            }
+        }
     }
 }

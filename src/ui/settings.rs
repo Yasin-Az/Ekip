@@ -426,41 +426,82 @@ pub fn render_settings_modal(
                     ui.add_space(14.0);
                     section_heading(ui, "Voice Processing & Mic Gain");
 
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Noise Suppression:").color(t.text_secondary));
-                        ui.radio_value(
-                            &mut state.draft_config.audio.noise_suppression,
-                            NoiseSuppressionMode::Off,
-                            "Off (Raw / Crisp)",
-                        );
-                        ui.radio_value(
-                            &mut state.draft_config.audio.noise_suppression,
-                            NoiseSuppressionMode::Light,
-                            "Light (60% Mix)",
-                        );
-                        ui.radio_value(
-                            &mut state.draft_config.audio.noise_suppression,
-                            NoiseSuppressionMode::Strong,
-                            "Strong (100% RNNoise)",
-                        );
+                    let quiet_resp = ui.checkbox(
+                        &mut state.draft_config.audio.quiet_mic_boost,
+                        RichText::new("Quiet Mic Boost (Raw)").strong(),
+                    );
+                    if quiet_resp.changed() {
+                        if state.draft_config.audio.quiet_mic_boost {
+                            state.draft_config.audio.noise_suppression = NoiseSuppressionMode::Off;
+                            state.draft_config.audio.voice_mode = VoiceMode::AlwaysOpen;
+                            state.draft_config.audio.agc_enabled = false;
+                            if state.draft_config.audio.mic_gain_db < 18.0 {
+                                state.draft_config.audio.mic_gain_db = 18.0;
+                            }
+                        } else {
+                            state.draft_config.audio.noise_suppression = NoiseSuppressionMode::Light;
+                            state.draft_config.audio.voice_mode = VoiceMode::VoiceActivation;
+                            state.draft_config.audio.agc_enabled = true;
+                            if state.draft_config.audio.mic_gain_db > 12.0 {
+                                state.draft_config.audio.mic_gain_db = 0.0;
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Bypasses noise suppression & voice gate (Always Open) and boosts mic up to +30 dB (~3160%) for very quiet mics.",
+                        )
+                        .size(11.0)
+                        .color(t.text_secondary),
+                    );
+                    ui.add_space(6.0);
+
+                    let quiet_boost = state.draft_config.audio.quiet_mic_boost;
+                    ui.add_enabled_ui(!quiet_boost, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Noise Suppression:").color(t.text_secondary));
+                            ui.radio_value(
+                                &mut state.draft_config.audio.noise_suppression,
+                                NoiseSuppressionMode::Off,
+                                "Off (Raw / Crisp)",
+                            );
+                            ui.radio_value(
+                                &mut state.draft_config.audio.noise_suppression,
+                                NoiseSuppressionMode::Light,
+                                "Light (60% Mix)",
+                            );
+                            ui.radio_value(
+                                &mut state.draft_config.audio.noise_suppression,
+                                NoiseSuppressionMode::Strong,
+                                "Strong (100% RNNoise)",
+                            );
+                        });
                     });
 
                     ui.add_space(6.0);
                     let render_gain_slider = |ui: &mut egui::Ui, state: &mut SettingsModalState, width_avail: f32| {
-                        ui.spacing_mut().slider_width = (width_avail - 88.0).clamp(110.0, 210.0);
+                        ui.spacing_mut().slider_width = (width_avail - 138.0).clamp(90.0, 190.0);
                         ui.add(
                             egui::Slider::new(
                                 &mut state.draft_config.audio.mic_gain_db,
-                                -6.0..=24.0,
+                                -6.0..=30.0,
                             )
                             .suffix(" dB")
                             .step_by(0.5),
+                        );
+                        let pct = (10.0_f32.powf(state.draft_config.audio.mic_gain_db / 20.0)
+                            * 100.0)
+                            .round() as u32;
+                        ui.label(
+                            RichText::new(format!("(~{pct}%)"))
+                                .size(11.5)
+                                .color(t.text_secondary),
                         );
                     };
                     if is_narrow {
                         ui.label(RichText::new("Mic Input Gain:").color(t.text_secondary));
                         let avail = ui.available_width();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             render_gain_slider(ui, state, avail);
                         });
                     } else {
@@ -471,10 +512,12 @@ pub fn render_settings_modal(
                         });
                     }
 
-                    ui.checkbox(
-                        &mut state.draft_config.audio.agc_enabled,
-                        "Auto Gain Control (AGC — +12 dB max, -18 dBFS target, -1 dBFS limiter)",
-                    );
+                    ui.add_enabled_ui(!quiet_boost, |ui| {
+                        ui.checkbox(
+                            &mut state.draft_config.audio.agc_enabled,
+                            "Auto Gain Control (AGC — +20 dB max, -18 dBFS target, -1 dBFS limiter)",
+                        );
+                    });
 
                     ui.add_space(6.0);
                     let render_bitrate_combo = |ui: &mut egui::Ui, state: &mut SettingsModalState, combo_w: f32| {
@@ -537,7 +580,9 @@ pub fn render_settings_modal(
                             ui.painter()
                                 .rect_filled(fill_rect, Rounding::same(4.0), bar_col);
                         }
-                        if state.draft_config.audio.voice_mode == VoiceMode::VoiceActivation {
+                        if !quiet_boost
+                            && state.draft_config.audio.voice_mode == VoiceMode::VoiceActivation
+                        {
                             let tx = bar_rect.left() + bar_rect.width() * norm_thresh;
                             ui.painter().line_segment(
                                 [
@@ -621,141 +666,143 @@ pub fn render_settings_modal(
                     });
 
                     ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Voice Mode:").color(t.text_secondary));
-                        ui.radio_value(
-                            &mut state.draft_config.audio.voice_mode,
-                            VoiceMode::VoiceActivation,
-                            "Voice Activity (VAD)",
-                        );
-                        ui.radio_value(
-                            &mut state.draft_config.audio.voice_mode,
-                            VoiceMode::PushToTalk,
-                            "Push-to-Talk",
-                        );
-                        ui.radio_value(
-                            &mut state.draft_config.audio.voice_mode,
-                            VoiceMode::AlwaysOpen,
-                            "Always Open",
-                        );
-                    });
+                    ui.add_enabled_ui(!quiet_boost, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Voice Mode:").color(t.text_secondary));
+                            ui.radio_value(
+                                &mut state.draft_config.audio.voice_mode,
+                                VoiceMode::VoiceActivation,
+                                "Voice Activity (VAD)",
+                            );
+                            ui.radio_value(
+                                &mut state.draft_config.audio.voice_mode,
+                                VoiceMode::PushToTalk,
+                                "Push-to-Talk",
+                            );
+                            ui.radio_value(
+                                &mut state.draft_config.audio.voice_mode,
+                                VoiceMode::AlwaysOpen,
+                                "Always Open",
+                            );
+                        });
 
-                    match state.draft_config.audio.voice_mode {
-                        VoiceMode::VoiceActivation => {
-                            let render_vad_slider = |ui: &mut egui::Ui, state: &mut SettingsModalState, width_avail: f32| {
-                                ui.spacing_mut().slider_width = (width_avail - 88.0).clamp(110.0, 210.0);
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut state.draft_config.audio.vad_threshold_db,
-                                        -65.0..=-15.0,
-                                    )
-                                    .suffix(" dB")
-                                    .step_by(1.0),
-                                );
-                            };
-                            if is_narrow {
-                                ui.label(
-                                    RichText::new("VAD Sensitivity / Threshold:")
-                                        .color(t.text_secondary),
-                                );
-                                let avail = ui.available_width();
-                                ui.horizontal(|ui| {
-                                    render_vad_slider(ui, state, avail);
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
+                        match state.draft_config.audio.voice_mode {
+                            VoiceMode::VoiceActivation => {
+                                let render_vad_slider = |ui: &mut egui::Ui, state: &mut SettingsModalState, width_avail: f32| {
+                                    ui.spacing_mut().slider_width = (width_avail - 88.0).clamp(110.0, 210.0);
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut state.draft_config.audio.vad_threshold_db,
+                                            -65.0..=-15.0,
+                                        )
+                                        .suffix(" dB")
+                                        .step_by(1.0),
+                                    );
+                                };
+                                if is_narrow {
                                     ui.label(
                                         RichText::new("VAD Sensitivity / Threshold:")
                                             .color(t.text_secondary),
                                     );
                                     let avail = ui.available_width();
-                                    render_vad_slider(ui, state, avail);
-                                });
+                                    ui.horizontal(|ui| {
+                                        render_vad_slider(ui, state, avail);
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("VAD Sensitivity / Threshold:")
+                                                .color(t.text_secondary),
+                                        );
+                                        let avail = ui.available_width();
+                                        render_vad_slider(ui, state, avail);
+                                    });
+                                }
                             }
-                        }
-                        VoiceMode::PushToTalk => {
-                            ui.add_space(4.0);
-                            if is_narrow {
-                                ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                if !is_narrow {
+                            VoiceMode::PushToTalk => {
+                                ui.add_space(4.0);
+                                if is_narrow {
                                     ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
                                 }
-                                let rec_text = if state.recording_ptt_bind {
-                                    "Press key / Mouse4/5 (Esc)...".to_string()
-                                } else {
-                                    format!("Bind: [ {} ]", state.draft_config.audio.ptt_key)
-                                };
-                                let bind_w = (scroll_w - 115.0).clamp(130.0, 170.0);
-                                let rec_btn = egui::Button::new(
-                                    RichText::new(rec_text)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(if state.recording_ptt_bind {
-                                            t.warn_text
-                                        } else {
-                                            t.text_primary
-                                        }),
-                                )
-                                .fill(if state.recording_ptt_bind {
-                                    t.warn_bg
-                                } else {
-                                    t.bg_sidebar
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if state.recording_ptt_bind {
-                                        t.warn_border
+                                ui.horizontal_wrapped(|ui| {
+                                    if !is_narrow {
+                                        ui.label(RichText::new("PTT Keybind:").color(t.text_secondary));
+                                    }
+                                    let rec_text = if state.recording_ptt_bind {
+                                        "Press key / Mouse4/5 (Esc)...".to_string()
                                     } else {
-                                        t.accent
-                                    },
-                                ))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(bind_w, 26.0));
-                                if ui.add(rec_btn).clicked() {
-                                    state.recording_ptt_bind = !state.recording_ptt_bind;
-                                    state.recording_whisper_bind = false;
-                                    state.recording_mute_bind = false;
-                                    state.recording_deafen_bind = false;
-                                }
+                                        format!("Bind: [ {} ]", state.draft_config.audio.ptt_key)
+                                    };
+                                    let bind_w = (scroll_w - 115.0).clamp(130.0, 170.0);
+                                    let rec_btn = egui::Button::new(
+                                        RichText::new(rec_text)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(if state.recording_ptt_bind {
+                                                t.warn_text
+                                            } else {
+                                                t.text_primary
+                                            }),
+                                    )
+                                    .fill(if state.recording_ptt_bind {
+                                        t.warn_bg
+                                    } else {
+                                        t.bg_sidebar
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if state.recording_ptt_bind {
+                                            t.warn_border
+                                        } else {
+                                            t.accent
+                                        },
+                                    ))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(bind_w, 26.0));
+                                    if ui.add(rec_btn).clicked() {
+                                        state.recording_ptt_bind = !state.recording_ptt_bind;
+                                        state.recording_whisper_bind = false;
+                                        state.recording_mute_bind = false;
+                                        state.recording_deafen_bind = false;
+                                    }
 
-                                let preset_w = (scroll_w * 0.28).clamp(86.0, 102.0);
-                                egui::ComboBox::from_id_salt("settings_ptt_preset")
-                                    .width(preset_w)
-                                    .selected_text("Presets")
-                                    .show_ui(ui, |ui| {
-                                        for key in [
-                                            "Mouse4",
-                                            "Mouse5",
-                                            "Left Alt",
-                                            "V",
-                                            "CapsLock",
-                                            "Backtick",
-                                            "Space",
-                                            "F9",
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut state.draft_config.audio.ptt_key,
-                                                key.to_string(),
-                                                key,
-                                            );
-                                        }
-                                    });
-                            });
-                            ui.checkbox(
-                                &mut state.draft_config.audio.ptt_cues_enabled,
-                                "Play subtle press/release Push-to-Talk cues (200ms release tail)",
-                            );
+                                    let preset_w = (scroll_w * 0.28).clamp(86.0, 102.0);
+                                    egui::ComboBox::from_id_salt("settings_ptt_preset")
+                                        .width(preset_w)
+                                        .selected_text("Presets")
+                                        .show_ui(ui, |ui| {
+                                            for key in [
+                                                "Mouse4",
+                                                "Mouse5",
+                                                "Left Alt",
+                                                "V",
+                                                "CapsLock",
+                                                "Backtick",
+                                                "Space",
+                                                "F9",
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut state.draft_config.audio.ptt_key,
+                                                    key.to_string(),
+                                                    key,
+                                                );
+                                            }
+                                        });
+                                });
+                                ui.checkbox(
+                                    &mut state.draft_config.audio.ptt_cues_enabled,
+                                    "Play subtle press/release Push-to-Talk cues (200ms release tail)",
+                                );
+                            }
+                            VoiceMode::AlwaysOpen => {
+                                ui.label(
+                                    RichText::new("Microphone stays open continuously unless muted.")
+                                        .size(11.5)
+                                        .color(t.text_secondary),
+                                );
+                            }
                         }
-                        VoiceMode::AlwaysOpen => {
-                            ui.label(
-                                RichText::new("Microphone stays open continuously unless muted.")
-                                    .size(11.5)
-                                    .color(t.text_secondary),
-                            );
-                        }
-                    }
+                    });
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {

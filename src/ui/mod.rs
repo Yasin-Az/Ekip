@@ -191,9 +191,6 @@ pub trait AppHooks {
     fn poll_hotkey_events(&mut self) -> Vec<HotkeyTrigger> {
         Vec::new()
     }
-    fn is_ptt_key_down(&self, _ptt_key: &str) -> bool {
-        false
-    }
     fn poll_ptt_bind_capture(&mut self) -> Option<Option<String>> {
         None
     }
