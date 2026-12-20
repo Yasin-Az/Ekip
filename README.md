@@ -76,3 +76,14 @@ git clone [https://github.com/Yasin-Az/Ekip.git](https://github.com/Yasin-Az/Eki
 cd Ekip
 cargo test
 cargo build --release
+```
+
+## Development Workflow
+
+Ekip is built with an AI-assisted workflow. Systems programming in Rust is not my primary background, so I use AI coding tools as an implementation tool to write and refactor the codebase.
+
+Product direction, feature design, UI/UX decisions, architectural and security trade-offs (serverless P2P topology, deterministic host migration, protocol-level join approval, and audio pipeline tuning), real-world multi-peer testing, bug tracking, and release management are all driven hands-on.
+
+## License
+
+Ekip is licensed under the [**GNU General Public License v3.0 (GPL-3.0)**](LICENSE).
