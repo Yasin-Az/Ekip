@@ -646,6 +646,35 @@ pub fn draw_volume_icon(painter: &egui::Painter, rect: Rect, muted: bool, color:
     }
 }
 
+/// Minimal vector key icon for the privacy-preserving "Copy Key" button.
+pub fn draw_key_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width().min(rect.height());
+    let c = rect.center();
+    let stroke = Stroke::new((w * 0.11).max(1.2), color);
+
+    // Circular bow on the left
+    let bow_r = w * 0.21;
+    let bow_c = Pos2::new(c.x - w * 0.22, c.y);
+    painter.circle_stroke(bow_c, bow_r, stroke);
+
+    // Horizontal shaft extending right from the bow edge
+    let shaft_start = Pos2::new(bow_c.x + bow_r, c.y);
+    let shaft_end = Pos2::new(c.x + w * 0.42, c.y);
+    painter.line_segment([shaft_start, shaft_end], stroke);
+
+    // Two crisp downward key teeth
+    let t1_x = c.x + w * 0.20;
+    let t2_x = c.x + w * 0.36;
+    painter.line_segment(
+        [Pos2::new(t1_x, c.y), Pos2::new(t1_x, c.y + w * 0.19)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(t2_x, c.y), Pos2::new(t2_x, c.y + w * 0.24)],
+        stroke,
+    );
+}
+
 /// Minimal padlock icon for room lock toggle and security status pills.
 pub fn draw_lock_icon(painter: &egui::Painter, rect: Rect, locked: bool, color: Color32) {
     let w = rect.width().min(rect.height());

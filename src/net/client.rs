@@ -20,7 +20,7 @@ use crate::net::events::{
 };
 use crate::net::host::HostMigrationSeed;
 use crate::net::ProcessCpuSampler;
-use crate::protocol::auth::{compute_auth_proof, derive_room_psk};
+use crate::protocol::auth::{compute_auth_proof, parse_room_key};
 use crate::protocol::crypto::{
     perform_link_handshake, HandshakeError, LinkRx, LinkTx, RoomSessionCrypto,
 };
@@ -66,7 +66,6 @@ pub enum ClientAction {
 
 pub struct ClientMigrationPlan {
     pub username: String,
-    pub room_name: String,
     pub custom_relay_url: Option<String>,
     pub initial_muted: bool,
     pub initial_deafened: bool,
@@ -83,7 +82,7 @@ pub enum ClientSessionOutcome {
 pub struct ClientLaunchParams {
     pub username: String,
     pub room_code: String,
-    pub password: Option<String>,
+    pub room_key: Option<String>,
     pub custom_relay_url: Option<String>,
     pub initial_muted: bool,
     pub initial_deafened: bool,
@@ -101,7 +100,27 @@ pub async fn run_client_session(
     cancel: CancellationToken,
 ) -> ClientSessionOutcome {
     let emit: Arc<dyn Fn(AppEvent) + Send + Sync> = Arc::new(emit);
-    let password_buf: Option<Zeroizing<String>> = params.password.take().map(Zeroizing::new);
+    let room_psk: Option<Zeroizing<[u8; 32]>> = match params.room_key.take() {
+        Some(mut raw) => {
+            let res = if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_room_key(&raw).map(Some)
+            };
+            raw.zeroize();
+            match res {
+                Ok(k) => k,
+                Err(e) => {
+                    emit(AppEvent::NetworkError {
+                        message: format!("{e}"),
+                    });
+                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                    return ClientSessionOutcome::Stopped;
+                }
+            }
+        }
+        None => None,
+    };
 
     let initial_addr = match params.explicit_addr {
         Some(addr) => addr,
@@ -221,7 +240,7 @@ pub async fn run_client_session(
                 res = perform_auth(
                     &conn,
                     *ep.id().as_bytes(),
-                    password_buf.as_deref().map(|s| s.as_str()),
+                    room_psk.as_deref(),
                     &clean_username,
                     local_muted.load(Ordering::Relaxed),
                     local_deafened.load(Ordering::Relaxed),
@@ -236,10 +255,13 @@ pub async fn run_client_session(
                 Ok(AuthOutcome::Rejected(reason)) => {
                     conn.close(1u32.into(), b"rejected");
                     emit(AppEvent::SafetyCodeUpdated(None));
+                    emit(AppEvent::RoomSecurityModeChanged {
+                        room_key_active: false,
+                    });
                     emit(AppEvent::RoomLockChanged(false));
                     emit(AppEvent::AuthRejected { reason });
                     emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                    drop(password_buf);
+                    drop(room_psk);
                     ep.close().await;
                     return ClientSessionOutcome::Stopped;
                 }
@@ -267,7 +289,6 @@ pub async fn run_client_session(
         attempt = 1;
         let AuthAccepted {
             your_peer_id,
-            room_name,
             roster,
             send_stream,
             recv_stream,
@@ -278,9 +299,10 @@ pub async fn run_client_session(
             require_approval,
             migration_snapshot,
         } = accepted;
-        info!("Connected to room '{}' as peer_id={}", room_name, your_peer_id);
+        info!("Connected to room as peer_id={}", your_peer_id);
 
         last_roster = roster.clone();
+        let room_key_active = migration_snapshot.room_key_required;
         latest_snapshot = Some(migration_snapshot);
 
         let host_name = roster
@@ -288,18 +310,11 @@ pub async fn run_client_session(
             .find(|p| p.is_host)
             .map(|p| p.username.trim().to_string())
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                let trimmed = room_name.trim();
-                if trimmed.eq_ignore_ascii_case("Ekip Squad") {
-                    String::new()
-                } else {
-                    trimmed.to_string()
-                }
-            });
+            .unwrap_or_default();
 
         if !current_room_code.trim().is_empty() {
             emit(AppEvent::SavedRoomSuccess {
-                room_name: host_name,
+                host_name,
                 room_code: current_room_code.clone(),
             });
         }
@@ -312,14 +327,13 @@ pub async fn run_client_session(
             });
         }
 
+        emit(AppEvent::RoomSecurityModeChanged { room_key_active });
         emit(AppEvent::SafetyCodeUpdated(Some(
             room_crypto.safety_code().to_string(),
         )));
         emit(AppEvent::RoomLockChanged(room_locked));
         emit(AppEvent::RequireApprovalChanged(require_approval));
-        emit(AppEvent::SessionChanged(SessionState::Connected {
-            room_name,
-        }));
+        emit(AppEvent::SessionChanged(SessionState::Connected));
 
         let mut peer_names: HashMap<PeerId, String> = HashMap::new();
         let displays: Vec<PeerDisplay> = roster
@@ -372,6 +386,9 @@ pub async fn run_client_session(
         latest_snapshot = Some(maybe_snap);
 
         emit(AppEvent::SafetyCodeUpdated(None));
+        emit(AppEvent::RoomSecurityModeChanged {
+            room_key_active: false,
+        });
         emit(AppEvent::RoomLockChanged(false));
 
         match exit {
@@ -379,7 +396,7 @@ pub async fn run_client_session(
             ConnectedExit::Kicked(reason) => {
                 emit(AppEvent::AuthRejected { reason });
                 emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                drop(password_buf);
+                drop(room_psk);
                 ep.close().await;
                 return ClientSessionOutcome::Stopped;
             }
@@ -414,7 +431,7 @@ pub async fn run_client_session(
                                 r = perform_auth(
                                     &c,
                                     *ep.id().as_bytes(),
-                                    password_buf.as_deref().map(|s| s.as_str()),
+                                    room_psk.as_deref(),
                                     &clean_username,
                                     local_muted.load(Ordering::Relaxed),
                                     local_deafened.load(Ordering::Relaxed),
@@ -432,7 +449,7 @@ pub async fn run_client_session(
                                     c.close(1u32.into(), b"rejected");
                                     emit(AppEvent::AuthRejected { reason });
                                     emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                                    drop(password_buf);
+                                    drop(room_psk);
                                     ep.close().await;
                                     return ClientSessionOutcome::Stopped;
                                 }
@@ -479,13 +496,20 @@ pub async fn run_client_session(
                         let Some(snap) = latest_snapshot.take() else {
                             break;
                         };
-                        let seed = build_host_migration_seed(&snap, &last_roster, &excluded_hosts);
-                        let room_name_migrated = snap.room_name.clone();
+                        let seed = build_host_migration_seed(
+                            &snap,
+                            &last_roster,
+                            &excluded_hosts,
+                            if snap.room_key_required {
+                                room_psk.clone()
+                            } else {
+                                None
+                            },
+                        );
                         drop(snap);
-                        drop(password_buf);
+                        drop(room_psk);
                         return ClientSessionOutcome::PromoteToHost(ClientMigrationPlan {
                             username: clean_username,
-                            room_name: room_name_migrated,
                             custom_relay_url: params.custom_relay_url,
                             initial_muted: local_muted.load(Ordering::Relaxed),
                             initial_deafened: local_deafened.load(Ordering::Relaxed),
@@ -539,7 +563,7 @@ pub async fn run_client_session(
                                 r = perform_auth(
                                     &c,
                                     *ep.id().as_bytes(),
-                                    password_buf.as_deref().map(|s| s.as_str()),
+                                    room_psk.as_deref(),
                                     &clean_username,
                                     local_muted.load(Ordering::Relaxed),
                                     local_deafened.load(Ordering::Relaxed),
@@ -569,7 +593,7 @@ pub async fn run_client_session(
                                     c.close(1u32.into(), b"rejected");
                                     emit(AppEvent::AuthRejected { reason });
                                     emit(AppEvent::SessionChanged(SessionState::Disconnected));
-                                    drop(password_buf);
+                                    drop(room_psk);
                                     ep.close().await;
                                     return ClientSessionOutcome::Stopped;
                                 }
@@ -617,8 +641,11 @@ pub async fn run_client_session(
         }
     }
 
-    drop(password_buf);
+    drop(room_psk);
     emit(AppEvent::SafetyCodeUpdated(None));
+    emit(AppEvent::RoomSecurityModeChanged {
+        room_key_active: false,
+    });
     emit(AppEvent::RoomLockChanged(false));
     ep.close().await;
     emit(AppEvent::SessionChanged(SessionState::Disconnected));
@@ -677,6 +704,7 @@ fn build_host_migration_seed(
     snap: &MigrationSnapshot,
     roster: &[PeerInfo],
     excluded_hosts: &[String],
+    room_psk: Option<Zeroizing<[u8; 32]>>,
 ) -> HostMigrationSeed {
     let max_pid = roster.iter().map(|p| p.peer_id).max().unwrap_or(1).max(1);
     let max_ord = roster.iter().map(|p| p.join_order).max().unwrap_or(0);
@@ -692,9 +720,8 @@ fn build_host_migration_seed(
     });
 
     HostMigrationSeed {
-        room_salt: snap.room_salt,
-        room_psk: snap.room_psk,
-        password_required: snap.password_required,
+        room_psk,
+        room_key_required: snap.room_key_required,
         room_locked: snap.room_locked,
         require_approval: snap.require_approval,
         next_peer_id: snap.next_peer_id.max(max_pid.saturating_add(1)),
@@ -725,7 +752,6 @@ fn build_host_migration_seed(
 
 struct AuthAccepted {
     your_peer_id: PeerId,
-    room_name: String,
     roster: Vec<PeerInfo>,
     send_stream: SendStream,
     recv_stream: RecvStream,
@@ -753,7 +779,7 @@ enum ConnectedExit {
 async fn perform_auth(
     conn: &Connection,
     client_endpoint_bytes: [u8; 32],
-    password: Option<&str>,
+    room_psk: Option<&[u8; 32]>,
     username: &str,
     muted: bool,
     deafened: bool,
@@ -762,7 +788,6 @@ async fn perform_auth(
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) -> Result<AuthOutcome> {
     let host_endpoint_bytes = *conn.remote_id().as_bytes();
-    let mut password_owned = password.map(|s| Zeroizing::new(s.to_owned()));
     let username = username.to_string();
 
     enum PromptReplyWait {
@@ -854,11 +879,8 @@ async fn perform_auth(
                     link_rx,
                 })
             }
-            ControlMessage::AuthChallenge {
-                room_salt,
-                challenge,
-            } => {
-                let Some(pw) = password_owned.take().filter(|p| !p.is_empty()) else {
+            ControlMessage::AuthChallenge { challenge } => {
+                let Some(psk) = room_psk else {
                     let _ = write_encrypted_control_message(
                         &mut send_stream,
                         &mut link_tx,
@@ -866,16 +888,13 @@ async fn perform_auth(
                     )
                     .await;
                     let _ = send_stream.finish();
-                    return Ok(PromptReplyWait::EarlyReject("Password required".to_string()));
+                    return Ok(PromptReplyWait::EarlyReject(
+                        "This room requires a 256-bit Room Key.".to_string(),
+                    ));
                 };
 
-                let room_psk =
-                    tokio::task::spawn_blocking(move || derive_room_psk(&pw, &room_salt))
-                        .await
-                        .context("Argon2id task join")??;
-
                 let proof = compute_auth_proof(
-                    &*room_psk,
+                    psk,
                     &challenge,
                     &host_endpoint_bytes,
                     &client_endpoint_bytes,
@@ -990,7 +1009,6 @@ async fn perform_auth(
     match reply {
         ControlMessage::JoinAccept {
             your_peer_id,
-            room_name,
             roster,
             key_epoch,
             room_master_key,
@@ -999,16 +1017,24 @@ async fn perform_auth(
             require_approval,
             migration_snapshot,
         } => {
+            let eff_psk = if migration_snapshot.room_key_required {
+                if room_psk.is_none() {
+                    bail!("server accepted Room Key session without local Room Key");
+                }
+                room_psk
+            } else {
+                None
+            };
             let room_crypto = RoomSessionCrypto::from_material(
                 key_epoch,
                 Zeroizing::new(room_master_key),
                 session_salt,
                 host_endpoint_bytes,
+                eff_psk,
                 None,
             )?;
             Ok(AuthOutcome::Accepted(AuthAccepted {
                 your_peer_id,
-                room_name,
                 roster,
                 send_stream,
                 recv_stream,

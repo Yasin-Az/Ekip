@@ -15,10 +15,7 @@ pub const FLAG_WHISPER: u8 = 0x02;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct MigrationSnapshot {
-    pub room_name: String,
-    pub room_salt: [u8; 16],
-    pub room_psk: [u8; 32],
-    pub password_required: bool,
+    pub room_key_required: bool,
     pub require_approval: bool,
     pub room_locked: bool,
     pub next_peer_id: PeerId,
@@ -30,14 +27,13 @@ pub struct MigrationSnapshot {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum ControlMessage {
-    /// Step 1 (Host -> Client): sent over X25519 link cipher immediately after WireHello
+    /// Step 1 (Host -> Client): sent over hybrid PQ link cipher immediately after HostHello/ClientHello
     AuthChallenge {
-        room_salt: [u8; 16],
         challenge: [u8; 32],
     },
-    /// Step 2 (Client -> Host): proves knowledge of password + sends initial profile & reachability hints
+    /// Step 2 (Client -> Host): proves knowledge of 256-bit Room Key PSK + sends profile & reachability hints
     AuthResponse {
-        proof: [u8; 32],  // Keyed BLAKE3 MAC using Argon2id room_psk
+        proof: [u8; 32],  // Keyed BLAKE3 MAC using 256-bit Room Key PSK
         username: String, // Sanitized, no control/bidi spoofing chars, max 24 chars
         muted: bool,
         deafened: bool,
@@ -47,7 +43,6 @@ pub enum ControlMessage {
     /// Step 3 (Host -> Client): delivers active session roster & ephemeral E2EE room session key
     JoinAccept {
         your_peer_id: PeerId,
-        room_name: String,
         roster: Vec<PeerInfo>,
         key_epoch: u16,
         room_master_key: [u8; 32],
@@ -407,7 +402,6 @@ mod tests {
     fn control_message_postcard_roundtrip() {
         let msg = ControlMessage::JoinAccept {
             your_peer_id: 3,
-            room_name: "Squad".into(),
             roster: vec![PeerInfo {
                 peer_id: 1,
                 endpoint_id: "ep1".into(),
@@ -425,10 +419,7 @@ mod tests {
             room_locked: false,
             require_approval: true,
             migration_snapshot: MigrationSnapshot {
-                room_name: "Squad".into(),
-                room_salt: [0x11u8; 16],
-                room_psk: [0x33u8; 32],
-                password_required: false,
+                room_key_required: false,
                 require_approval: true,
                 room_locked: false,
                 next_peer_id: 4,

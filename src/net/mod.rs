@@ -166,8 +166,7 @@ pub fn spawn_network_supervisor(
                     let my_gen = current_gen.fetch_add(1, Ordering::SeqCst) + 1;
                     let params = HostLaunchParams {
                         username: plan.username,
-                        room_name: plan.room_name,
-                        password: String::new(),
+                        room_key: None,
                         custom_relay_url: plan.custom_relay_url,
                         initial_muted: plan.initial_muted,
                         initial_deafened: plan.initial_deafened,
@@ -197,8 +196,7 @@ pub fn spawn_network_supervisor(
             match cmd {
                 UiCommand::StartHost {
                     username,
-                    room_name,
-                    password,
+                    room_key,
                     custom_relay_url,
                     muted,
                     deafened,
@@ -209,8 +207,7 @@ pub fn spawn_network_supervisor(
                     let my_gen = current_gen.fetch_add(1, Ordering::SeqCst) + 1;
                     let params = HostLaunchParams {
                         username,
-                        room_name,
-                        password,
+                        room_key,
                         custom_relay_url,
                         initial_muted: muted,
                         initial_deafened: deafened,
@@ -238,7 +235,7 @@ pub fn spawn_network_supervisor(
                 UiCommand::JoinRoom {
                     username,
                     room_code,
-                    password,
+                    room_key,
                     custom_relay_url,
                     muted,
                     deafened,
@@ -266,7 +263,7 @@ pub fn spawn_network_supervisor(
                             ClientLaunchParams {
                                 username,
                                 room_code,
-                                password,
+                                room_key,
                                 custom_relay_url,
                                 initial_muted: muted,
                                 initial_deafened: deafened,
@@ -550,6 +547,8 @@ mod tests {
     #[tokio::test]
     async fn host_and_two_clients_auth_chat_mute_and_sfu_forwarding() {
         use std::time::Duration;
+        let room_key = crate::protocol::auth::generate_room_key().unwrap().to_string();
+        let wrong_key = crate::protocol::auth::generate_room_key().unwrap().to_string();
         let host_sk = SecretKey::generate();
         let c1_sk = SecretKey::generate();
         let c2_sk = SecretKey::generate();
@@ -565,8 +564,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "HostPlayer".into(),
-                room_name: "TestRoom".into(),
-                password: "secret-password".into(),
+                room_key: Some(room_key.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -593,7 +591,7 @@ mod tests {
             .expect("host bind timeout")
             .expect("host addr");
 
-        // 1. Test wrong password rejection first
+        // 1. Test wrong Room Key rejection first
         let (bad_ev_tx, mut bad_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
         let (_bad_act_tx, bad_act_rx) = mpsc::channel(8);
         let (_bad_vout_tx, bad_vout_rx) = mpsc::channel(8);
@@ -604,7 +602,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Intruder".into(),
                 room_code: String::new(),
-                password: Some("wrong-password".into()),
+                room_key: Some(wrong_key),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -631,7 +629,7 @@ mod tests {
         })
         .await
         .expect("auth rejection timeout");
-        assert!(rejected.contains("Invalid password"));
+        assert!(rejected.contains("Invalid Room Key"));
 
         // 2. Connect Client 1 (not deafened) and Client 2 (initially deafened)
         let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
@@ -644,7 +642,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: Some("secret-password".into()),
+                room_key: Some(room_key.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -683,7 +681,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("secret-password".into()),
+                room_key: Some(room_key.clone()),
                 custom_relay_url: None,
                 initial_muted: true,
                 initial_deafened: true,
@@ -807,9 +805,46 @@ mod tests {
         let parsed2 = VoiceDatagram::decode(&c2_got).unwrap();
         assert_eq!(parsed2.audio_seq, 100);
 
-        // 6. Test Trusted Peer 1-click passwordless rejoin: disconnect Client 1 and reconnect with password=None!
+        // 6. Room Key mode ALWAYS requires the 256-bit Room Key even for previously trusted peers
         c1_cancel.cancel();
         tokio::time::sleep(Duration::from_millis(120)).await;
+        let (c1_nokey_tx, mut c1_nokey_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c1_nk_act_tx, c1_nk_act_rx) = mpsc::channel(16);
+        let (_c1_nk_vout_tx, c1_nk_vout_rx) = mpsc::channel(16);
+        let (c1_nk_vin_tx, _c1_nk_vin_rx) = mpsc::channel(16);
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                room_key: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: c1_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            c1_nk_act_rx,
+            c1_nk_vout_rx,
+            c1_nk_vin_tx,
+            move |ev| {
+                let _ = c1_nokey_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+        let nk_reject = tokio::time::timeout(Duration::from_secs(6), async {
+            while let Some(ev) = c1_nokey_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("trusted peer without Room Key must be rejected");
+        })
+        .await
+        .expect("missing key rejection timeout");
+        assert!(nk_reject.contains("256-bit Room Key"));
+
+        // Reconnect with the valid 256-bit Room Key succeeds cleanly
         let (c1_re_ev_tx, mut c1_re_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
         let (_c1_re_act_tx, c1_re_act_rx) = mpsc::channel(16);
         let (_c1_re_vout_tx, c1_re_vout_rx) = mpsc::channel(16);
@@ -820,7 +855,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: None, // Trusted 1-click passwordless join!
+                room_key: Some(room_key.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -846,10 +881,10 @@ mod tests {
             false
         })
         .await
-        .expect("trusted rejoin timeout");
+        .expect("room key rejoin timeout");
         assert!(rejoined);
 
-        // 7. Test Host Kick/Ban: Host kicks Client 2 -> Client 2 gets removed & cannot rejoin even with password!
+        // 7. Test Host Kick/Ban: Host kicks Client 2 -> Client 2 gets removed & cannot rejoin even with Room Key!
         host_act_tx.send(HostAction::KickPeer(c2_peer_id)).await.unwrap();
         let kicked_reason = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(ev) = c2_ev_rx.recv().await {
@@ -863,7 +898,7 @@ mod tests {
         .expect("kick timeout");
         assert_eq!(kicked_reason, "You were removed by the host");
 
-        // Verify banned Client 2 is immediately rejected even with the valid password
+        // Verify banned Client 2 is immediately rejected even with the valid Room Key
         let (ban_ev_tx, mut ban_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
         let (_ban_act_tx, ban_act_rx) = mpsc::channel(8);
         let (_ban_vout_tx, ban_vout_rx) = mpsc::channel(8);
@@ -874,7 +909,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("secret-password".into()),
+                room_key: Some(room_key),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -927,8 +962,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "Files".into(),
-                password: "pw".into(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -961,7 +995,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: Some("pw".into()),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -987,7 +1021,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("pw".into()),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1147,8 +1181,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "DeleteTest".into(),
-                password: "pw".into(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1181,7 +1214,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: Some("pw".into()),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1207,7 +1240,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("pw".into()),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1379,8 +1412,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "OpenLobby".into(),
-                password: String::new(), // Passwordless room!
+                room_key: None, // Passwordless room!
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1415,7 +1447,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Dave".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1503,7 +1535,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Eve".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1570,7 +1602,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Eve".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1609,7 +1641,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Frank".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1687,8 +1719,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "SendTest".into(),
-                password: "pw".into(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1751,7 +1782,7 @@ mod tests {
             ClientLaunchParams {
                 username: "PeerOne".into(),
                 room_code: String::new(),
-                password: Some("pw".into()),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1783,7 +1814,7 @@ mod tests {
             .unwrap();
         let peer_got = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(ev) = c1_ev_rx.recv().await {
-                if let AppEvent::ChatReceived(ChatEntry::User { text, .. }) = ev {
+                if let AppEvent::ChatReceived(crate::net::events::ChatEntry::User { text, .. }) = ev {
                     if text == "hello peer" {
                         return true;
                     }
@@ -1815,11 +1846,11 @@ mod tests {
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let host_cancel = CancellationToken::new();
 
+        let rk_sec = crate::protocol::auth::generate_room_key().unwrap().to_string();
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "SecRoom".into(),
-                password: "strong-password".into(),
+                room_key: Some(rk_sec.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1863,7 +1894,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: Some("strong-password".into()),
+                room_key: Some(rk_sec.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1924,7 +1955,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("strong-password".into()),
+                room_key: Some(rk_sec.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -1969,7 +2000,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Eve".into(),
                 room_code: String::new(),
-                password: Some("strong-password".into()),
+                room_key: Some(rk_sec),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2052,8 +2083,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "StrictLobby".into(),
-                password: String::new(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2091,7 +2121,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2183,7 +2213,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2223,7 +2253,6 @@ mod tests {
     #[tokio::test]
     async fn host_migration_clean_leave_promotes_oldest_member_in_three_peer_room() {
         use std::time::Duration;
-        use crate::net::events::ChatEntry;
 
         let host_sk = SecretKey::generate();
         let alice_sk = SecretKey::generate();
@@ -2239,8 +2268,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "HostZero".into(),
-                room_name: "MigRoom".into(),
-                password: String::new(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2275,7 +2303,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2312,7 +2340,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: None,
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2364,8 +2392,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: plan.username,
-                room_name: plan.room_name,
-                password: String::new(),
+                room_key: None,
                 custom_relay_url: plan.custom_relay_url,
                 initial_muted: plan.initial_muted,
                 initial_deafened: plan.initial_deafened,
@@ -2430,7 +2457,7 @@ mod tests {
             .unwrap();
         let got_after = tokio::time::timeout(Duration::from_secs(4), async {
             while let Some(ev) = alice_h_ev_rx.recv().await {
-                if let AppEvent::ChatReceived(ChatEntry::User { text, .. }) = ev {
+                if let AppEvent::ChatReceived(crate::net::events::ChatEntry::User { text, .. }) = ev {
                     if text == "Still here after migration!" {
                         return true;
                     }
@@ -2464,11 +2491,11 @@ mod tests {
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let host_cancel = CancellationToken::new();
 
+        let rk_mig = crate::protocol::auth::generate_room_key().unwrap().to_string();
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "OrigHost".into(),
-                room_name: "SecMig".into(),
-                password: "pw1".into(),
+                room_key: Some(rk_mig.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2502,7 +2529,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Alice".into(),
                 room_code: String::new(),
-                password: Some("pw1".into()),
+                room_key: Some(rk_mig.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2539,7 +2566,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Charlie".into(),
                 room_code: String::new(),
-                password: Some("pw1".into()),
+                room_key: Some(rk_mig.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2579,7 +2606,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Bob".into(),
                 room_code: String::new(),
-                password: Some("pw1".into()),
+                room_key: Some(rk_mig.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2646,8 +2673,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: plan.username,
-                room_name: plan.room_name,
-                password: String::new(),
+                room_key: None,
                 custom_relay_url: plan.custom_relay_url,
                 initial_muted: plan.initial_muted,
                 initial_deafened: plan.initial_deafened,
@@ -2699,7 +2725,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Charlie".into(),
                 room_code: String::new(),
-                password: Some("pw1".into()),
+                room_key: Some(rk_mig.clone()),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2737,7 +2763,7 @@ mod tests {
             ClientLaunchParams {
                 username: "Outsider".into(),
                 room_code: String::new(),
-                password: Some("pw1".into()),
+                room_key: Some(rk_mig),
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2792,8 +2818,7 @@ mod tests {
         tokio::spawn(run_host_session(
             HostLaunchParams {
                 username: "Host".into(),
-                room_name: "WhisperRoom".into(),
-                password: String::new(),
+                room_key: None,
                 custom_relay_url: None,
                 initial_muted: false,
                 initial_deafened: false,
@@ -2831,7 +2856,7 @@ mod tests {
                 ClientLaunchParams {
                     username: name.into(),
                     room_code: String::new(),
-                    password: None,
+                    room_key: None,
                     custom_relay_url: None,
                     initial_muted: false,
                     initial_deafened: false,
@@ -2978,5 +3003,282 @@ mod tests {
         c2_cancel.cancel();
         c3_cancel.cancel();
         host_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn room_key_host_migration_enforces_same_psk_without_wire_transmission() {
+        use std::time::Duration;
+        let room_key = crate::protocol::auth::generate_room_key().unwrap().to_string();
+        let wrong_key = crate::protocol::auth::generate_room_key().unwrap().to_string();
+        let parsed_psk = *crate::protocol::auth::parse_room_key(&room_key).unwrap();
+
+        let host_sk = SecretKey::generate();
+        let alice_sk = SecretKey::generate();
+        let alice_sk_host = alice_sk.clone();
+        let bob_sk = SecretKey::generate();
+
+        let (_h_ev_tx, _h_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_h_act_tx, h_act_rx) = mpsc::channel(16);
+        let (_h_vout_tx, h_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (h_vin_tx, _h_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "OrigHost".into(),
+                room_key: Some(room_key.clone()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                require_approval: false,
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                migration_seed: None,
+                existing_endpoint: None,
+            },
+            h_act_rx,
+            h_vout_rx,
+            h_vin_tx,
+            |_| {},
+            host_cancel.clone(),
+        ));
+        let host_addr = addr_rx.await.unwrap();
+
+        // Alice joins first (oldest remaining member)
+        let (alice_ev_tx, mut alice_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_a_act_tx, a_act_rx) = mpsc::channel(16);
+        let (_a_vout_tx, a_vout_rx) = mpsc::channel(8);
+        let (a_vin_tx, _a_vin_rx) = mpsc::channel(8);
+        let alice_task = tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Alice".into(),
+                room_code: String::new(),
+                room_key: Some(room_key.clone()),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: alice_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+            },
+            a_act_rx,
+            a_vout_rx,
+            a_vin_tx,
+            move |ev| {
+                let _ = alice_ev_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while let Some(ev) = alice_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("alice join");
+
+        // Bob joins second
+        let (bob_ev_tx, mut bob_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (bob_act_tx, bob_act_rx) = mpsc::channel(16);
+        let (_b_vout_tx, b_vout_rx) = mpsc::channel(8);
+        let (b_vin_tx, _b_vin_rx) = mpsc::channel(8);
+        let bob_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Bob".into(),
+                room_code: String::new(),
+                room_key: Some(room_key),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: bob_sk,
+                local_only: true,
+                explicit_addr: Some(host_addr),
+            },
+            bob_act_rx,
+            b_vout_rx,
+            b_vin_tx,
+            move |ev| {
+                let _ = bob_ev_tx.send(ev);
+            },
+            bob_cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while let Some(ev) = bob_ev_rx.recv().await {
+                if matches!(ev, AppEvent::RosterReplaced { .. }) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("bob join");
+
+        // Original Host leaves cleanly -> Alice is promoted with her LOCAL in-RAM Room Key
+        host_cancel.cancel();
+        let ClientSessionOutcome::PromoteToHost(plan) =
+            tokio::time::timeout(Duration::from_secs(8), alice_task)
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected Alice promotion");
+        };
+        assert!(plan.migration_seed.room_key_required);
+        assert_eq!(
+            plan.migration_seed.room_psk.as_deref(),
+            Some(&parsed_psk),
+            "promoted Host must retain local 256-bit Room Key"
+        );
+
+        let (ah_ev_tx, mut ah_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_ah_act_tx, ah_act_rx) = mpsc::channel(16);
+        let (_ah_vout_tx, ah_vout_rx) = mpsc::channel::<Bytes>(8);
+        let (ah_vin_tx, _ah_vin_rx) = mpsc::channel::<Bytes>(8);
+        let (ah_addr_tx, ah_addr_rx) = tokio::sync::oneshot::channel();
+        let ah_cancel = CancellationToken::new();
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: plan.username,
+                room_key: None, // Proves migration relies solely on local seed RAM key!
+                custom_relay_url: plan.custom_relay_url,
+                initial_muted: plan.initial_muted,
+                initial_deafened: plan.initial_deafened,
+                secret_key: alice_sk_host,
+                local_only: true,
+                ready_addr_tx: Some(ah_addr_tx),
+                require_approval: plan.migration_seed.require_approval,
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                migration_seed: Some(plan.migration_seed),
+                existing_endpoint: plan.existing_endpoint,
+            },
+            ah_act_rx,
+            ah_vout_rx,
+            ah_vin_tx,
+            move |ev| {
+                let _ = ah_ev_tx.send(ev);
+            },
+            ah_cancel.clone(),
+        ));
+        let new_host_addr = ah_addr_rx.await.unwrap();
+
+        // Bob migrates cleanly with the same Room Key and sends encrypted chat to promoted Host Alice
+        let bob_migrated = tokio::time::timeout(Duration::from_secs(8), async {
+            while let Some(ev) = bob_ev_rx.recv().await {
+                if let AppEvent::HostMigrated {
+                    new_host_name,
+                    local_promoted: false,
+                    ..
+                } = ev
+                {
+                    return new_host_name;
+                }
+            }
+            panic!("bob did not migrate to Room-Key host");
+        })
+        .await
+        .unwrap();
+        assert_eq!(bob_migrated, "Alice");
+
+        bob_act_tx
+            .send(ClientAction::SendChat("after pq-psk migration".into()))
+            .await
+            .unwrap();
+        let got_chat = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = ah_ev_rx.recv().await {
+                if let AppEvent::ChatReceived(crate::net::events::ChatEntry::User { text, .. }) = ev {
+                    if text == "after pq-psk migration" {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap();
+        assert!(got_chat);
+
+        // Outsider with wrong Room Key MUST be rejected by promoted Host Alice
+        let (bad_ev_tx, mut bad_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_bad_act_tx, bad_act_rx) = mpsc::channel(8);
+        let (_bad_vout_tx, bad_vout_rx) = mpsc::channel(8);
+        let (bad_vin_tx, _bad_vin_rx) = mpsc::channel(8);
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "WrongKey".into(),
+                room_code: String::new(),
+                room_key: Some(wrong_key),
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: SecretKey::generate(),
+                local_only: true,
+                explicit_addr: Some(new_host_addr.clone()),
+            },
+            bad_act_rx,
+            bad_vout_rx,
+            bad_vin_tx,
+            move |ev| {
+                let _ = bad_ev_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+        let bad_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = bad_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("outsider with wrong key should be rejected");
+        })
+        .await
+        .unwrap();
+        assert!(bad_reason.contains("Invalid Room Key"));
+
+        // Outsider with NO Room Key MUST also be rejected cleanly
+        let (no_ev_tx, mut no_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_no_act_tx, no_act_rx) = mpsc::channel(8);
+        let (_no_vout_tx, no_vout_rx) = mpsc::channel(8);
+        let (no_vin_tx, _no_vin_rx) = mpsc::channel(8);
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "NoKey".into(),
+                room_code: String::new(),
+                room_key: None,
+                custom_relay_url: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: SecretKey::generate(),
+                local_only: true,
+                explicit_addr: Some(new_host_addr),
+            },
+            no_act_rx,
+            no_vout_rx,
+            no_vin_tx,
+            move |ev| {
+                let _ = no_ev_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+        let no_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = no_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+            }
+            panic!("outsider with no key should be rejected");
+        })
+        .await
+        .unwrap();
+        assert!(no_reason.contains("256-bit Room Key"));
+
+        bob_cancel.cancel();
+        ah_cancel.cancel();
     }
 }

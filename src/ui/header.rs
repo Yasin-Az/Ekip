@@ -4,11 +4,10 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke
 
 use crate::config::BitratePreset;
 use crate::net::events::{NetworkMetrics, PathKind, SessionState};
-use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
-    draw_approval_icon, draw_check_icon, draw_copy_icon, draw_disconnect_icon, draw_lock_icon,
-    draw_qr_icon, draw_win_close_icon, draw_win_maximize_icon, draw_win_minimize_icon,
-    render_brand_logo,
+    draw_approval_icon, draw_check_icon, draw_copy_icon, draw_disconnect_icon, draw_key_icon,
+    draw_lock_icon, draw_qr_icon, draw_win_close_icon, draw_win_maximize_icon,
+    draw_win_minimize_icon, render_brand_logo,
 };
 use crate::ui::semibold_font;
 use crate::ui::theme::active_theme;
@@ -16,6 +15,7 @@ use crate::ui::theme::active_theme;
 pub enum HeaderAction {
     None,
     CopyRoomCode(String),
+    CopyRoomKey,
     ShowQrCode,
     ToggleRequireApproval(bool),
     LeaveRoom,
@@ -30,12 +30,14 @@ pub fn render_top_header(
     session: &SessionState,
     metrics: &NetworkMetrics,
     active_room_code: &str,
+    has_active_room_key: bool,
     room_locked: bool,
     require_approval: bool,
     is_local_host: bool,
     is_maximized: bool,
     bitrate: BitratePreset,
     copied_until: &mut Option<Instant>,
+    key_copied_until: &mut Option<Instant>,
 ) -> HeaderAction {
     let t = active_theme();
     let mut action = HeaderAction::None;
@@ -64,53 +66,7 @@ pub fn render_top_header(
         );
 
         match session {
-            SessionState::Hosting { room_name, .. } | SessionState::Connected { room_name } => {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("/")
-                        .size(15.5)
-                        .color(t.border_hover),
-                );
-                ui.add_space(4.0);
-
-                let raw_name = if room_name.trim().is_empty() {
-                    "Room"
-                } else {
-                    room_name.trim()
-                };
-                let mut disp_room = format_display_text(raw_name);
-                if disp_room.chars().count() > 22 {
-                    disp_room = disp_room.chars().take(21).collect::<String>() + "…";
-                }
-                let room_font = semibold_font(ui.ctx(), 14.0);
-                let room_galley = ui
-                    .painter()
-                    .layout_no_wrap(disp_room, room_font, t.text_primary);
-                let dot_space = 15.0_f32;
-                let badge_w = (dot_space + room_galley.size().x + 2.0).ceil();
-                let (rm_rect, rm_resp) =
-                    ui.allocate_exact_size(Vec2::new(badge_w, 24.0), Sense::hover());
-                if ui.is_rect_visible(rm_rect) {
-                    let dot_center = Pos2::new(rm_rect.left() + 5.0, rm_rect.center().y + 0.5);
-                    let halo = Color32::from_rgba_unmultiplied(
-                        t.accent_voice.r(),
-                        t.accent_voice.g(),
-                        t.accent_voice.b(),
-                        52,
-                    );
-                    ui.painter().circle_filled(dot_center, 6.0, halo);
-                    ui.painter().circle_filled(dot_center, 3.6, t.accent_voice);
-                    ui.painter().galley(
-                        Pos2::new(
-                            rm_rect.left() + dot_space,
-                            rm_rect.center().y - room_galley.size().y * 0.5,
-                        ),
-                        room_galley,
-                        t.text_primary,
-                    );
-                }
-                rm_resp.on_hover_text(format!("Voice live in {raw_name}"));
-            }
+            SessionState::Hosting { .. } | SessionState::Connected => {}
             other => {
                 ui.add_space(6.0);
                 let (pill_text, pill_fg, pill_bg, pill_border) = match other {
@@ -142,7 +98,7 @@ pub fn render_top_header(
                     | SessionState::Authenticating
                     | SessionState::Disconnected
                     | SessionState::Hosting { .. }
-                    | SessionState::Connected { .. } => (
+                    | SessionState::Connected => (
                         "CONNECTING...",
                         t.accent_text,
                         t.accent_bg,
@@ -413,7 +369,98 @@ pub fn render_top_header(
                 action = HeaderAction::LeaveRoom;
             }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+
+            // Privacy-preserving "Copy Key" pill (only in Room Key sessions; never renders key text)
+            if has_active_room_key {
+                let key_copied = key_copied_until.is_some_and(|until| Instant::now() < until);
+                if key_copied {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                let icon_only = rect.width() < 860.0 || ui.available_width() < 395.0;
+                let btn_w = if icon_only { 32.0 } else { 94.0 };
+                let (key_rect, key_resp) =
+                    ui.allocate_exact_size(Vec2::new(btn_w, 32.0), Sense::click());
+                let key_hov = key_resp.hovered();
+                let key_fill = if key_copied {
+                    t.live_pill_bg
+                } else if key_hov {
+                    t.bg_surface_hover
+                } else {
+                    t.bg_surface
+                };
+                let key_border = if key_copied {
+                    t.live_pill_border
+                } else {
+                    t.border_subtle
+                };
+                let key_fg = if key_copied {
+                    t.accent_voice
+                } else if key_hov {
+                    t.accent_text
+                } else {
+                    t.text_secondary
+                };
+                if ui.is_rect_visible(key_rect) {
+                    ui.painter().rect(
+                        key_rect,
+                        Rounding::same(8.0),
+                        key_fill,
+                        Stroke::new(1.0_f32, key_border),
+                    );
+                    if icon_only {
+                        let ic_rect = Rect::from_center_size(key_rect.center(), Vec2::splat(13.5));
+                        if key_copied {
+                            draw_check_icon(ui.painter(), ic_rect, key_fg);
+                        } else {
+                            draw_key_icon(ui.painter(), ic_rect, key_fg);
+                        }
+                    } else {
+                        let label_txt = if key_copied { "Copied" } else { "Copy Key" };
+                        let txt_galley = ui.painter().layout_no_wrap(
+                            label_txt.to_string(),
+                            semibold_font(ui.ctx(), 12.0),
+                            key_fg,
+                        );
+                        let icon_w = 13.0_f32;
+                        let gap = 5.5_f32;
+                        let total_w = icon_w + gap + txt_galley.size().x;
+                        let start_x = key_rect.center().x - total_w * 0.5;
+                        let ic_rect = Rect::from_center_size(
+                            Pos2::new(start_x + icon_w * 0.5, key_rect.center().y),
+                            Vec2::splat(icon_w),
+                        );
+                        if key_copied {
+                            draw_check_icon(ui.painter(), ic_rect, key_fg);
+                        } else {
+                            draw_key_icon(ui.painter(), ic_rect, key_fg);
+                        }
+                        ui.painter().galley(
+                            Pos2::new(
+                                start_x + icon_w + gap,
+                                key_rect.center().y - txt_galley.size().y * 0.5,
+                            ),
+                            txt_galley,
+                            key_fg,
+                        );
+                    }
+                }
+                let tooltip = if key_copied {
+                    "256-bit Room Key copied to clipboard"
+                } else {
+                    "Copy 256-bit Room Key (hidden for privacy)"
+                };
+                if key_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    *key_copied_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+                    action = HeaderAction::CopyRoomKey;
+                }
+                ui.add_space(8.0);
+            }
 
             // Unified clickable EkipID pill: EkipID: ekip1:88cad... [Copy] | [QR] -> Copied [check]
             let display_code = match session {
@@ -1045,5 +1092,46 @@ mod tests {
             }
         });
         assert!(closed_by_esc, "Escape key should close QR modal");
+    }
+
+    #[test]
+    fn header_renders_copy_key_button_on_wide_and_narrow_without_exposing_key() {
+        let ctx = egui::Context::default();
+        crate::ui::configure_fonts(&ctx);
+        let session = SessionState::Hosting {
+            room_code: "ekip1:abcdef1234567890".into(),
+        };
+        let metrics = NetworkMetrics::default();
+        for width in [1150.0_f32, 760.0_f32] {
+            for has_key in [false, true] {
+                let mut copied_until = None;
+                let mut key_copied_until = None;
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 740.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::TopBottomPanel::top("test_header")
+                        .exact_height(60.0)
+                        .show(ctx, |ui| {
+                            let act = render_top_header(
+                                ui,
+                                &session,
+                                &metrics,
+                                "ekip1:abcdef1234567890",
+                                has_key,
+                                false,
+                                true,
+                                true,
+                                false,
+                                BitratePreset::High,
+                                &mut copied_until,
+                                &mut key_copied_until,
+                            );
+                            assert!(matches!(act, HeaderAction::None));
+                        });
+                });
+            }
+        }
     }
 }

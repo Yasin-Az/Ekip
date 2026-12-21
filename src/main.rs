@@ -39,12 +39,12 @@ fn main() -> eframe::Result<()> {
 
     let config = AppConfig::load();
     let (secret_key, key_warn) = secrets::load_or_create_identity();
-    let (initial_pw, pw_warn) = if config.remember_password {
-        secrets::load_remembered_password()
+    let (initial_room_key, key_store_warn) = if config.remember_room_key {
+        secrets::load_remembered_room_key()
     } else {
         (String::new(), None)
     };
-    let warning_banner = key_warn.or(pw_warn);
+    let warning_banner = key_warn.or(key_store_warn);
 
     let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>(64);
     let (app_tx, app_rx) = std_mpsc::channel::<AppEvent>();
@@ -104,7 +104,7 @@ fn main() -> eframe::Result<()> {
                 cc,
                 config,
                 local_node_id,
-                initial_pw,
+                initial_room_key,
                 combined_warn,
                 ui_tx,
                 app_rx,

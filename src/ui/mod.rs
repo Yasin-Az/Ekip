@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use egui::{Color32, Rounding, Stroke};
 use tokio::sync::mpsc;
 use tracing::warn;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{AppConfig, AudioConfig, HotkeysConfig};
 use crate::diagnostics::{phase as hb_phase, spawn_ui_heartbeat_watchdog, UiHeartbeat};
@@ -179,9 +179,9 @@ pub fn apply_dark_theme(ctx: &egui::Context) {
     apply_theme(ctx, active_theme());
 }
 
-/// Optional callback hook invoked by UI when hotkeys or remembered password preferences change.
+/// Optional callback hook invoked by UI when hotkeys or remembered Room Key preferences change.
 pub trait AppHooks {
-    fn on_remembered_password(&mut self, _remember: bool, _password: &str) {}
+    fn on_remembered_room_key(&mut self, _remember: bool, _room_key: &str) {}
     fn on_hotkeys_updated(&mut self, _config: &AppConfig) -> Option<String> {
         None
     }
@@ -238,6 +238,8 @@ pub struct EkipApp {
     qr_modal_open: bool,
     qr_modal_opened_frame: Option<u64>,
     safety_code: Option<String>,
+    room_key_active: bool,
+    active_room_key: Option<Zeroizing<String>>,
     active_room_code: String,
     session: SessionState,
     metrics: NetworkMetrics,
@@ -255,6 +257,7 @@ pub struct EkipApp {
     whispering_to_me_peers: HashSet<u16>,
     warning_banner: Option<String>,
     copied_until: Option<Instant>,
+    key_copied_until: Option<Instant>,
 
     connect_form: ConnectFormState,
     sidebar_state: SidebarState,
@@ -287,7 +290,7 @@ impl EkipApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         local_node_id: String,
-        initial_password: String,
+        initial_room_key: String,
         warning_banner: Option<String>,
         ui_tx: mpsc::Sender<UiCommand>,
         app_rx: std_mpsc::Receiver<AppEvent>,
@@ -323,16 +326,17 @@ impl EkipApp {
             .unwrap_or(1)
             .max(1);
 
-        let initial_require_approval = initial_password.is_empty();
+        let initial_require_approval = true;
         let connect_form = ConnectFormState {
             tab: ConnectTab::Join,
+            host_access_mode: config.host_access_mode,
             room_code: config.last_room_code.clone(),
-            room_name: config.last_room_name.clone(),
-            password: initial_password,
-            show_password: false,
-            remember_password: config.remember_password,
+            room_key: initial_room_key,
+            show_room_key: false,
+            remember_room_key: config.remember_room_key,
             require_approval: initial_require_approval,
-            require_approval_overridden: false,
+            room_key_require_approval: false,
+            key_copied_until: None,
             status_error: None,
         };
 
@@ -367,6 +371,8 @@ impl EkipApp {
             qr_modal_open: false,
             qr_modal_opened_frame: None,
             safety_code: None,
+            room_key_active: false,
+            active_room_key: None,
             active_room_code: String::new(),
             session: SessionState::Disconnected,
             metrics: NetworkMetrics::default(),
@@ -384,6 +390,7 @@ impl EkipApp {
             whispering_to_me_peers: HashSet::new(),
             warning_banner,
             copied_until: None,
+            key_copied_until: None,
             connect_form,
             sidebar_state: SidebarState::default(),
             chat_state: ChatUiState::default(),
@@ -425,7 +432,7 @@ impl EkipApp {
             self.force_quit.store(true, Ordering::SeqCst);
             self.shutdown_threads.store(true, Ordering::SeqCst);
             self.reset_room_state();
-            self.connect_form.password.zeroize();
+            self.connect_form.room_key.zeroize();
             self.active_room_code.zeroize();
             let _ = self.config.save();
             if let Some(tray) = self.tray.take() {
@@ -548,12 +555,17 @@ impl EkipApp {
         &mut self,
         username: String,
         room_code: String,
-        password: Option<String>,
+        room_key: Option<String>,
         ctx: &egui::Context,
     ) {
         self.reset_room_state();
         self.in_room_view = true;
         self.is_local_host = false;
+        self.room_key_active = room_key.is_some();
+        self.active_room_key = room_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| Zeroizing::new(k.trim().to_string()));
         self.active_room_code = room_code.clone();
         self.session = SessionState::Connecting;
         self.local_peer_id = 0;
@@ -570,7 +582,7 @@ impl EkipApp {
         self.send_cmd(UiCommand::JoinRoom {
             username,
             room_code,
-            password,
+            room_key,
             custom_relay_url: self.config.network.custom_relay_url.clone(),
             muted: self.audio_state.muted,
             deafened: self.audio_state.deafened,
@@ -638,6 +650,11 @@ impl EkipApp {
         if let Some(mut code) = self.safety_code.take() {
             code.zeroize();
         }
+        clear_active_room_key_state(
+            &mut self.room_key_active,
+            &mut self.active_room_key,
+            &mut self.key_copied_until,
+        );
         self.room_locked = false;
         self.has_joined_room = false;
         self.qr_modal_open = false;
@@ -779,7 +796,7 @@ impl EkipApp {
                             self.connect_form.status_error = None;
                             ctx.request_repaint();
                         }
-                        SessionState::Connected { .. } => {
+                        SessionState::Connected => {
                             self.in_room_view = true;
                             self.has_joined_room = true;
                             self.is_local_host = false;
@@ -802,29 +819,28 @@ impl EkipApp {
                 AppEvent::AuthRejected { reason } => {
                     self.in_room_view = false;
                     self.reset_room_state();
-                    if reason == "Password required" {
+                    if reason.contains("256-bit Room Key") {
                         self.connect_form.tab = ConnectTab::Join;
                         if !self.active_room_code.is_empty()
                             && self.active_room_code != "Initializing..."
                         {
                             self.connect_form.room_code = self.active_room_code.clone();
                         }
-                        self.connect_form.password.zeroize();
-                        self.connect_form.status_error =
-                            Some("Password required — please enter the room password.".into());
+                        self.connect_form.room_key.zeroize();
+                        self.connect_form.status_error = Some(reason);
                     } else {
                         self.connect_form.status_error = Some(reason);
                     }
                 }
                 AppEvent::SavedRoomSuccess {
-                    room_name,
+                    host_name,
                     room_code,
                 } => {
                     let ts = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
-                    self.config.upsert_saved_room(room_name, room_code, ts);
+                    self.config.upsert_saved_room(host_name, room_code, ts);
                     if let Err(e) = self.config.save() {
                         warn!("Failed saving saved_rooms: {}", e);
                     }
@@ -1133,6 +1149,10 @@ impl EkipApp {
                         prev.zeroize();
                     }
                     self.safety_code = code;
+                    ctx.request_repaint();
+                }
+                AppEvent::RoomSecurityModeChanged { room_key_active } => {
+                    self.room_key_active = room_key_active;
                     ctx.request_repaint();
                 }
                 AppEvent::RoomLockChanged(locked) => {
@@ -1522,15 +1542,17 @@ impl eframe::App for EkipApp {
                         }
                         ConnectAction::StartHost {
                             username,
-                            room_name,
-                            password,
+                            room_key,
+                            host_access_mode,
                             require_approval,
                         } => {
                             self.config.username = username.clone();
-                            self.config.last_room_name = room_name.clone();
-                            self.config.remember_password = self.connect_form.remember_password;
-                            self.hooks
-                                .on_remembered_password(self.connect_form.remember_password, &password);
+                            self.config.host_access_mode = host_access_mode;
+                            self.config.remember_room_key = self.connect_form.remember_room_key;
+                            self.hooks.on_remembered_room_key(
+                                self.connect_form.remember_room_key,
+                                room_key.as_deref().unwrap_or(""),
+                            );
                             if let Err(e) = self.config.save() {
                                 warn!("Failed saving config: {}", e);
                             }
@@ -1539,6 +1561,11 @@ impl eframe::App for EkipApp {
                             self.reset_room_state();
                             self.in_room_view = true;
                             self.is_local_host = true;
+                            self.room_key_active = room_key.is_some();
+                            self.active_room_key = room_key
+                                .as_deref()
+                                .filter(|k| !k.trim().is_empty())
+                                .map(|k| Zeroizing::new(k.trim().to_string()));
                             self.require_approval = require_approval;
                             self.settings_modal.is_local_host = true;
                             self.settings_modal.require_approval = require_approval;
@@ -1557,8 +1584,7 @@ impl eframe::App for EkipApp {
 
                             self.send_cmd(UiCommand::StartHost {
                                 username,
-                                room_name,
-                                password,
+                                room_key,
                                 require_approval,
                                 custom_relay_url: self.config.network.custom_relay_url.clone(),
                                 muted: self.audio_state.muted,
@@ -1566,33 +1592,30 @@ impl eframe::App for EkipApp {
                                 trusted_peers: self.config.trusted_peers.clone(),
                                 banned_peers: self.config.banned_peers.clone(),
                             });
-                            if !self.connect_form.remember_password {
-                                self.connect_form.password.zeroize();
+                            if !self.connect_form.remember_room_key {
+                                self.connect_form.room_key.zeroize();
                             }
                             ctx.request_repaint();
                         }
                         ConnectAction::JoinRoom {
                             username,
                             room_code,
-                            password,
+                            room_key,
                         } => {
                             self.config.username = username.clone();
                             self.config.last_room_code = room_code.clone();
-                            self.config.remember_password = self.connect_form.remember_password;
-                            self.hooks
-                                .on_remembered_password(self.connect_form.remember_password, &password);
+                            self.config.remember_room_key = self.connect_form.remember_room_key;
+                            self.hooks.on_remembered_room_key(
+                                self.connect_form.remember_room_key,
+                                room_key.as_deref().unwrap_or(""),
+                            );
                             if let Err(e) = self.config.save() {
                                 warn!("Failed saving config: {}", e);
                             }
 
-                            let opt_pw = if password.is_empty() {
-                                None
-                            } else {
-                                Some(password)
-                            };
-                            self.start_join_transition(username, room_code, opt_pw, ctx);
-                            if !self.connect_form.remember_password {
-                                self.connect_form.password.zeroize();
+                            self.start_join_transition(username, room_code, room_key, ctx);
+                            if !self.connect_form.remember_room_key {
+                                self.connect_form.room_key.zeroize();
                             }
                         }
                         ConnectAction::JoinSavedRoom {
@@ -1683,16 +1706,23 @@ impl eframe::App for EkipApp {
                         &self.session,
                         &self.metrics,
                         &self.active_room_code,
+                        self.active_room_key.is_some(),
                         self.room_locked,
                         self.require_approval,
                         self.is_local_host,
                         self.window_maximized,
                         self.config.audio.bitrate,
                         &mut self.copied_until,
+                        &mut self.key_copied_until,
                     ) {
                         HeaderAction::None => {}
                         HeaderAction::CopyRoomCode(code) => {
                             ctx.copy_text(code);
+                        }
+                        HeaderAction::CopyRoomKey => {
+                            if let Some(key) = &self.active_room_key {
+                                ctx.copy_text(key.as_str().to_string());
+                            }
                         }
                         HeaderAction::ShowQrCode => {
                             self.qr_modal_open = true;
@@ -1844,6 +1874,7 @@ impl eframe::App for EkipApp {
                         &self.chat_messages,
                         &self.attachment_cache,
                         self.safety_code.as_deref(),
+                        self.room_key_active,
                         whisper_status_banner,
                         Some(&self.heartbeat),
                     );
@@ -2214,7 +2245,7 @@ impl eframe::App for EkipApp {
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
-                                "They will be disconnected immediately and banned from rejoining with the current password.",
+                                "They will be disconnected immediately and banned from rejoining this room session.",
                             )
                             .size(12.5)
                             .color(t.text_secondary),
@@ -2296,12 +2327,24 @@ impl eframe::App for EkipApp {
         self.force_quit.store(true, Ordering::SeqCst);
         self.shutdown_threads.store(true, Ordering::SeqCst);
         self.reset_room_state();
-        self.connect_form.password.zeroize();
+        self.connect_form.room_key.zeroize();
         self.active_room_code.zeroize();
         let _ = self.config.save();
         self.tray.take();
         self.send_cmd(UiCommand::Disconnect);
     }
+}
+
+fn clear_active_room_key_state(
+    room_key_active: &mut bool,
+    active_room_key: &mut Option<Zeroizing<String>>,
+    key_copied_until: &mut Option<Instant>,
+) {
+    *room_key_active = false;
+    if let Some(mut k) = active_room_key.take() {
+        k.zeroize();
+    }
+    *key_copied_until = None;
 }
 
 fn zeroize_chat_entry(entry: &mut ChatEntry) {
@@ -2645,6 +2688,23 @@ mod tests {
                 egui::ViewportCommand::OuterPosition(egui::pos2(385.0, 150.0)),
             ]
         );
+    }
+
+    #[test]
+    fn active_room_key_is_cleared_on_disconnect_reset() {
+        let key = crate::protocol::auth::generate_room_key().unwrap();
+        let mut room_key_active = true;
+        let mut active_room_key = Some(key);
+        let mut key_copied_until = Some(Instant::now() + std::time::Duration::from_secs(2));
+
+        clear_active_room_key_state(
+            &mut room_key_active,
+            &mut active_room_key,
+            &mut key_copied_until,
+        );
+        assert!(!room_key_active);
+        assert!(active_room_key.is_none());
+        assert!(key_copied_until.is_none());
     }
 
     #[test]

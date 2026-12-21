@@ -61,6 +61,13 @@ pub enum SpatialAudioMode {
     Wide,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HostAccessMode {
+    #[default]
+    Approval,
+    RoomKey,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct PeerAudioPref {
@@ -258,24 +265,26 @@ pub fn short_ekip_id(room_code: &str) -> String {
 }
 
 /// Non-secret user preferences stored in `config.toml`.
-/// Private keys and remembered passwords are NEVER stored here.
+/// Private keys and remembered Room Keys are NEVER stored here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub username: String,
     pub last_room_code: String,
-    pub last_room_name: String,
-    pub remember_password: bool,
+    #[serde(default, alias = "remember_password")]
+    pub remember_room_key: bool,
+    #[serde(default)]
+    pub host_access_mode: HostAccessMode,
     pub audio: AudioConfig,
     pub hotkeys: HotkeysConfig,
     pub network: NetworkConfig,
     /// Persisted per-peer playback volume & local mute keyed by stable `endpoint_id`.
     pub peer_prefs: HashMap<String, PeerAudioPref>,
-    /// Host-side trusted peers (can rejoin without password).
+    /// Host-side trusted peers (can rejoin without approval in Host Approval mode).
     pub trusted_peers: Vec<TrustedPeer>,
     /// Host-side banned peers (rejected immediately on connect).
     pub banned_peers: Vec<BannedPeer>,
-    /// Client-side 1-click saved rooms (never stores passwords).
+    /// Client-side 1-click saved rooms (never stores Room Keys).
     pub saved_rooms: Vec<SavedRoom>,
     /// Clicking the window close (X) button hides Ekip to the Windows System Tray.
     pub minimize_to_tray: bool,
@@ -288,8 +297,8 @@ impl Default for AppConfig {
         Self {
             username: String::new(),
             last_room_code: String::new(),
-            last_room_name: String::new(),
-            remember_password: false,
+            remember_room_key: false,
+            host_access_mode: HostAccessMode::default(),
             audio: AudioConfig::default(),
             hotkeys: HotkeysConfig::default(),
             network: NetworkConfig::default(),
@@ -521,6 +530,8 @@ mod tests {
         let legacy_toml = r#"
 username = "LegacyUser"
 last_room_code = "ekip1:abc"
+room_name = "OldRoom"
+last_room_name = "LegacySquad"
 remember_password = false
 minimize_to_tray = true
 theme = "nordic_frost"
@@ -554,6 +565,8 @@ local_muted = false
 
         let loaded = AppConfig::load_from(&path);
         assert_eq!(loaded.username, "LegacyUser");
+        assert!(!loaded.remember_room_key);
+        assert_eq!(loaded.host_access_mode, HostAccessMode::Approval);
         assert_eq!(loaded.audio.whisper_key, "Left Alt");
         assert_eq!(loaded.audio.spatial_audio, SpatialAudioMode::Off);
         let pref = loaded.peer_prefs.get("node_old").expect("peer pref kept");

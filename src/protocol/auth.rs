@@ -1,12 +1,17 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use argon2::{Algorithm, Argon2, Params, Version};
-use ring::rand::{SecureRandom, SystemRandom};
+use anyhow::{bail, Result};
 use zeroize::Zeroizing;
 
-const AUTH_DOMAIN_TAG: &[u8] = b"ekip-v2-auth-proof";
+use crate::protocol::crypto::random_bytes_32;
+
+const AUTH_DOMAIN_TAG: &[u8] = b"ekip-v5-auth-proof";
+pub const ROOM_KEY_PREFIX: &str = "ekipk1:";
+pub const ROOM_KEY_B64_LEN: usize = 43; // 32 bytes in unpadded URL-safe Base64
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 const MAX_TRACKED_AUTH_PEERS: usize = 1024;
 const AUTH_BLOCK_THRESHOLD: u32 = 5;
@@ -17,33 +22,106 @@ const CHAT_WINDOW: Duration = Duration::from_secs(3);
 const CHAT_MAX_PER_WINDOW: usize = 5;
 const CHAT_SEVERE_FLOOD_STRIKES: u32 = 15;
 
-pub fn generate_salt() -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut salt)
-        .expect("OS CSPRNG unavailable");
-    salt
+pub fn generate_challenge() -> Result<[u8; 32]> {
+    Ok(*random_bytes_32()?)
 }
 
-pub fn generate_challenge() -> [u8; 32] {
-    let mut challenge = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut challenge)
-        .expect("OS CSPRNG unavailable");
-    challenge
+/// Generates a fresh uniform 256-bit out-of-band Room Key formatted as `ekipk1:<43-char-b64url>`.
+pub fn generate_room_key() -> Result<Zeroizing<String>> {
+    let mut raw = random_bytes_32()?;
+    // Guard against the astronomically improbable all-zero draw.
+    while raw.iter().all(|&b| b == 0) {
+        raw = random_bytes_32()?;
+    }
+    let mut out = Zeroizing::new(String::with_capacity(ROOM_KEY_PREFIX.len() + ROOM_KEY_B64_LEN));
+    out.push_str(ROOM_KEY_PREFIX);
+    encode_b64url_32(&raw, &mut out);
+    Ok(out)
 }
 
-/// Derives a 32-byte room pre-shared key using Argon2id (m = 19 MiB, t = 2, p = 1)
-/// wrapped in `Zeroizing` so the derived key material is wiped on drop.
-pub fn derive_room_psk(password: &str, room_salt: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
-    let params = Params::new(19 * 1024, 2, 1, Some(32))
-        .map_err(|e| anyhow!("invalid Argon2id params: {e}"))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut psk = Zeroizing::new([0u8; 32]);
-    argon2
-        .hash_password_into(password.as_bytes(), room_salt, &mut *psk)
-        .map_err(|e| anyhow!("Argon2id key derivation failed: {e}"))?;
-    Ok(psk)
+/// Strictly parses and validates a 256-bit `ekipk1:<43-char-b64url>` Room Key.
+/// Rejects empty strings, wrong prefixes, wrong lengths, invalid or non-canonical Base64url,
+/// and all-zero keys so weak user strings can never be accepted.
+pub fn parse_room_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Room Key cannot be empty");
+    }
+    let Some(b64) = trimmed.strip_prefix(ROOM_KEY_PREFIX) else {
+        bail!("Invalid Room Key format (expected ekipk1:...)");
+    };
+    if b64.len() != ROOM_KEY_B64_LEN {
+        bail!(
+            "Invalid Room Key length (expected {} Base64url chars after {ROOM_KEY_PREFIX})",
+            ROOM_KEY_B64_LEN
+        );
+    }
+    let decoded = decode_b64url_32(b64.as_bytes())?;
+    if decoded.iter().all(|&b| b == 0) {
+        bail!("Invalid Room Key (all-zero key rejected)");
+    }
+    Ok(decoded)
+}
+
+fn encode_b64url_32(bytes: &[u8; 32], out: &mut String) {
+    let mut i = 0;
+    while i < 30 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3F) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3F) as usize] as char);
+        out.push(B64URL_ALPHABET[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    // Final 2 bytes (16 bits -> 3 chars, 2 trailing zero bits)
+    let n = ((bytes[30] as u32) << 8) | (bytes[31] as u32);
+    out.push(B64URL_ALPHABET[((n >> 10) & 0x3F) as usize] as char);
+    out.push(B64URL_ALPHABET[((n >> 4) & 0x3F) as usize] as char);
+    out.push(B64URL_ALPHABET[((n << 2) & 0x3F) as usize] as char);
+}
+
+fn decode_b64url_val(b: u8) -> Result<u32> {
+    let v = match b {
+        b'A'..=b'Z' => (b - b'A') as u32,
+        b'a'..=b'z' => (b - b'a' + 26) as u32,
+        b'0'..=b'9' => (b - b'0' + 52) as u32,
+        b'-' => 62,
+        b'_' => 63,
+        _ => bail!("Invalid Room Key character (expected URL-safe Base64)"),
+    };
+    Ok(v)
+}
+
+fn decode_b64url_32(chars: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    if chars.len() != ROOM_KEY_B64_LEN {
+        bail!("Invalid Room Key length");
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    let mut ci = 0;
+    let mut bi = 0;
+    while bi < 30 {
+        let a = decode_b64url_val(chars[ci])?;
+        let b = decode_b64url_val(chars[ci + 1])?;
+        let c = decode_b64url_val(chars[ci + 2])?;
+        let d = decode_b64url_val(chars[ci + 3])?;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out[bi] = ((n >> 16) & 0xFF) as u8;
+        out[bi + 1] = ((n >> 8) & 0xFF) as u8;
+        out[bi + 2] = (n & 0xFF) as u8;
+        ci += 4;
+        bi += 3;
+    }
+    let a = decode_b64url_val(chars[40])?;
+    let b = decode_b64url_val(chars[41])?;
+    let c = decode_b64url_val(chars[42])?;
+    // Enforce canonical unpadded encoding (2 trailing bits must be zero)
+    if (c & 0x03) != 0 {
+        bail!("Invalid Room Key (non-canonical trailing bits)");
+    }
+    let n = (a << 10) | (b << 4) | (c >> 2);
+    out[30] = ((n >> 8) & 0xFF) as u8;
+    out[31] = (n & 0xFF) as u8;
+    Ok(out)
 }
 
 /// Computes Keyed BLAKE3 challenge-response MAC bound to both EndpointIds.
@@ -190,16 +268,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn room_key_codec_roundtrip_and_strict_validation() {
+        let key_str = generate_room_key().unwrap();
+        assert!(key_str.starts_with(ROOM_KEY_PREFIX));
+        assert_eq!(key_str.len(), ROOM_KEY_PREFIX.len() + ROOM_KEY_B64_LEN);
+        let parsed = parse_room_key(&key_str).unwrap();
+        assert!(!parsed.iter().all(|&b| b == 0));
+
+        // Whitespace trimmed cleanly
+        let padded = format!("  {} \n", &*key_str);
+        assert_eq!(*parse_room_key(&padded).unwrap(), *parsed);
+
+        // Second generated key is distinct
+        let key_str2 = generate_room_key().unwrap();
+        assert_ne!(&*key_str, &*key_str2);
+
+        // Reject weak/malformed/wrong-prefix/all-zero keys
+        assert!(parse_room_key("").is_err());
+        assert!(parse_room_key("   ").is_err());
+        assert!(parse_room_key("hunter2").is_err());
+        assert!(parse_room_key("ekip1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").is_err());
+        assert!(parse_room_key("ekipk1:short").is_err());
+        assert!(parse_room_key("ekipk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").is_err());
+        assert!(parse_room_key("ekipk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+").is_err());
+        assert!(parse_room_key("ekipk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+        // Non-canonical trailing bits on last char ('B' has low bit 1 set)
+        assert!(parse_room_key("ekipk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB").is_err());
+    }
+
+    #[test]
     fn keyed_blake3_challenge_response_validation() {
-        let salt = generate_salt();
-        let challenge = generate_challenge();
+        let challenge = generate_challenge().unwrap();
         let host_id = [0x11u8; 32];
         let client_id = [0x22u8; 32];
         let wrong_client_id = [0x33u8; 32];
 
-        let host_psk = derive_room_psk("hunter2-ekip", &salt).unwrap();
-        let client_psk = derive_room_psk("hunter2-ekip", &salt).unwrap();
-        let bad_psk = derive_room_psk("wrong-pass", &salt).unwrap();
+        let host_key_str = generate_room_key().unwrap();
+        let host_psk = parse_room_key(&host_key_str).unwrap();
+        let client_psk = parse_room_key(&host_key_str).unwrap();
+        let bad_psk = parse_room_key(&generate_room_key().unwrap()).unwrap();
 
         let valid_proof = compute_auth_proof(&client_psk, &challenge, &host_id, &client_id);
         assert!(verify_auth_proof(

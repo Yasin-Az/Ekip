@@ -929,7 +929,7 @@ pub fn render_settings_modal(
                         ui.add_space(4.0);
                     }
                     ui.label(
-                        RichText::new("Trusted Peers (1-click passwordless rejoin)")
+                        RichText::new("Trusted Peers (1-click rejoin in Host Approval mode)")
                             .size(11.5)
                             .color(t.text_secondary),
                     );

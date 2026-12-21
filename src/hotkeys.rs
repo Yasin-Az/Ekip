@@ -171,11 +171,11 @@ impl DesktopHooks {
 }
 
 impl AppHooks for DesktopHooks {
-    fn on_remembered_password(&mut self, remember: bool, password: &str) {
+    fn on_remembered_room_key(&mut self, remember: bool, room_key: &str) {
         if remember {
-            let _ = secrets::save_remembered_password(password);
+            let _ = secrets::save_remembered_room_key(room_key);
         } else {
-            secrets::clear_remembered_password();
+            secrets::clear_remembered_room_key();
         }
     }
 

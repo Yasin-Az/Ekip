@@ -10,7 +10,7 @@ use crate::config::AppConfig;
 
 const SERVICE_NAME: &str = "Ekip";
 const IDENTITY_ACCOUNT: &str = "identity_secret_key";
-const PASSWORD_ACCOUNT: &str = "remembered_room_password";
+const ROOM_KEY_ACCOUNT: &str = "remembered_room_key";
 
 fn identity_file_path() -> PathBuf {
     AppConfig::config_dir().join("identity.key")
@@ -92,45 +92,58 @@ pub fn load_or_create_identity() -> (SecretKey, Option<String>) {
     (fresh, None)
 }
 
-pub fn load_remembered_password() -> (String, Option<String>) {
-    let Ok(entry) = Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) else {
+pub fn load_remembered_room_key() -> (String, Option<String>) {
+    let Ok(entry) = Entry::new(SERVICE_NAME, ROOM_KEY_ACCOUNT) else {
         return (String::new(), None);
     };
     match entry.get_password() {
-        Ok(pw) => (pw, None),
+        Ok(raw) => {
+            if crate::protocol::auth::parse_room_key(&raw).is_ok() {
+                (raw.trim().to_string(), None)
+            } else {
+                warn!("Ignoring invalid remembered Room Key in Credential Manager");
+                let _ = entry.delete_credential();
+                (String::new(), None)
+            }
+        }
         Err(KeyringError::NoEntry) => (String::new(), None),
         Err(err) => {
-            warn!("Failed reading remembered password from Credential Manager: {}", err);
+            warn!("Failed reading remembered Room Key from Credential Manager: {}", err);
             (
                 String::new(),
-                Some("Could not read remembered password from Windows Credential Manager.".into()),
+                Some("Could not read remembered Room Key from Windows Credential Manager.".into()),
             )
         }
     }
 }
 
-pub fn save_remembered_password(password: &str) -> Option<String> {
-    if password.is_empty() {
-        clear_remembered_password();
+pub fn save_remembered_room_key(room_key: &str) -> Option<String> {
+    let trimmed = room_key.trim();
+    if trimmed.is_empty() {
+        clear_remembered_room_key();
         return None;
     }
-    match Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) {
+    if crate::protocol::auth::parse_room_key(trimmed).is_err() {
+        warn!("Refusing to save invalid Room Key format to Credential Manager");
+        return Some("Invalid Room Key format; not saved to Windows Credential Manager.".into());
+    }
+    match Entry::new(SERVICE_NAME, ROOM_KEY_ACCOUNT) {
         Ok(entry) => {
-            if let Err(err) = entry.set_password(password) {
-                warn!("Failed saving password to Credential Manager: {}", err);
-                return Some("Could not save password to Windows Credential Manager; kept in RAM only.".into());
+            if let Err(err) = entry.set_password(trimmed) {
+                warn!("Failed saving Room Key to Credential Manager: {}", err);
+                return Some("Could not save Room Key to Windows Credential Manager; kept in RAM only.".into());
             }
             None
         }
         Err(err) => {
             warn!("Credential Manager entry error: {}", err);
-            Some("Windows Credential Manager unavailable; password kept in RAM only.".into())
+            Some("Windows Credential Manager unavailable; Room Key kept in RAM only.".into())
         }
     }
 }
 
-pub fn clear_remembered_password() {
-    if let Ok(entry) = Entry::new(SERVICE_NAME, PASSWORD_ACCOUNT) {
+pub fn clear_remembered_room_key() {
+    if let Ok(entry) = Entry::new(SERVICE_NAME, ROOM_KEY_ACCOUNT) {
         let _ = entry.delete_credential();
     }
 }

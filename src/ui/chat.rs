@@ -126,6 +126,7 @@ pub fn render_chat_area(
     messages: &[ChatEntry],
     attachment_cache: &AttachmentCache,
     safety_code: Option<&str>,
+    room_key_active: bool,
     whisper_status_banner: Option<(String, bool)>,
     heartbeat: Option<&UiHeartbeat>,
 ) -> ChatAction {
@@ -281,6 +282,50 @@ pub fn render_chat_area(
                             });
                             action = ChatAction::CopySafetyCode(code.to_string());
                         }
+
+                        ui.add_space(6.0);
+                        let (pq_label, pq_fg, pq_bg, pq_border, pq_tip) = if room_key_active {
+                            (
+                                "PQ+PSK",
+                                t.accent_voice,
+                                t.live_pill_bg,
+                                t.live_pill_border,
+                                "Post-Quantum Hybrid + Out-of-Band Room Key (Protocol v5)\nX25519 + ML-KEM-768 (FIPS 203) + 256-bit Room Key PSK + ChaCha20-Poly1305\nThe Room Key is never transmitted over the network.",
+                            )
+                        } else {
+                            (
+                                "PQ",
+                                t.accent_text,
+                                t.accent_bg,
+                                t.border_subtle,
+                                "Post-Quantum Hybrid Encryption (Protocol v5)\nX25519 + ML-KEM-768 (FIPS 203) + ChaCha20-Poly1305\nAccess mode: Host Approval",
+                            )
+                        };
+                        let pq_galley = ui.painter().layout_no_wrap(
+                            pq_label.to_string(),
+                            semibold_font(ui.ctx(), 10.0),
+                            pq_fg,
+                        );
+                        let pq_w = (14.0 + pq_galley.size().x).ceil();
+                        let (pq_rect, pq_resp) =
+                            ui.allocate_exact_size(Vec2::new(pq_w, 22.0), Sense::hover());
+                        if ui.is_rect_visible(pq_rect) {
+                            ui.painter().rect(
+                                pq_rect,
+                                Rounding::same(11.0),
+                                pq_bg,
+                                Stroke::new(1.0_f32, pq_border),
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    pq_rect.center().x - pq_galley.size().x * 0.5,
+                                    pq_rect.center().y - pq_galley.size().y * 0.5,
+                                ),
+                                pq_galley,
+                                pq_fg,
+                            );
+                        }
+                        pq_resp.on_hover_text(pq_tip);
                     });
                 }
             });
@@ -407,9 +452,7 @@ pub fn render_chat_area(
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(
-                                    "This room has no password. Waiting for the host to accept your join request.",
-                                )
+                                RichText::new("Waiting for the host to accept your join request.")
                                 .size(12.5)
                                 .color(t.text_secondary),
                             );
@@ -442,9 +485,13 @@ pub fn render_chat_area(
 
                 let top_banner = match session {
                     SessionState::Hosting { .. } => {
-                        "Room is live! Share EkipID (and Password, if set) with your ekip."
+                        if room_key_active {
+                            "Room is live! Share your EkipID and Room Key with your ekip."
+                        } else {
+                            "Room is live! Share your EkipID with your ekip (new peers wait for approval)."
+                        }
                     }
-                    SessionState::Connected { .. } => {
+                    SessionState::Connected => {
                         "Connected to Ekip voice & text room. Chat clears automatically when session ends."
                     }
                     SessionState::WaitingForHost { attempt } => {
@@ -700,7 +747,7 @@ pub fn render_chat_area(
 
     let input_enabled = matches!(
         session,
-        SessionState::Hosting { .. } | SessionState::Connected { .. }
+        SessionState::Hosting { .. } | SessionState::Connected
     );
     ui.allocate_new_ui(
         egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(16.0, 10.0))),
@@ -1835,7 +1882,6 @@ mod tests {
         let cache = AttachmentCache::default();
         let session = SessionState::Hosting {
             room_code: "ekip1:test".into(),
-            room_name: "Test".into(),
         };
         let peers = vec![PeerDisplay {
             peer_id: 1,
@@ -1876,6 +1922,7 @@ mod tests {
                         &messages,
                         &cache,
                         Some("F2D8-15D0-F77F-FAFD"),
+                        false,
                         None,
                         None,
                     ) {
@@ -1911,6 +1958,7 @@ mod tests {
                         &messages,
                         &cache,
                         Some("F2D8-15D0-F77F-FAFD"),
+                        true,
                         None,
                         None,
                     );
@@ -1959,6 +2007,7 @@ mod tests {
                     &messages,
                     &cache,
                     None,
+                    false,
                     None,
                     None,
                 );
@@ -1987,6 +2036,7 @@ mod tests {
                     &messages,
                     &cache,
                     None,
+                    false,
                     None,
                     None,
                 );

@@ -1,19 +1,19 @@
 # Security Policy & Architecture
 
-Ekip is a serverless peer-to-host voice and text chat application for Windows designed for trusted small groups. This document summarizes the implemented security architecture, explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
+Ekip is a serverless peer-to-host voice and text chat application for Windows designed for trusted small groups. This document summarizes the implemented security architecture (`Protocol v5`), explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
 
 ---
 
 ## Threat Model & Defenses
 
-- **Transport & Session Confidentiality:** All peer connections run over `iroh` QUIC (TLS 1.3), layered with an ephemeral `X25519` + `HKDF-SHA256` link handshake (`PROTOCOL_VERSION = 4`) and per-session `ChaCha20-Poly1305` room keys (`voice`, `chat`, and `file` subkeys derived via `HKDF-SHA256`). The 50-byte initial binary hello carries only `[protocol_version | eph_x25519_pub | nonce]` with no plaintext application or cipher identifiers.
-- **MITM Detection (Safety Code):** Each session deterministically derives a 19-character Safety Code from the active epoch, room master key, host `EndpointId`, and session salt. Comparing codes out-of-band across peers detects man-in-the-middle substitution.
-- **Room Password Authentication & Rate Limiting:** Password-protected rooms derive a 32-byte key with `Argon2id` (`m = 19 MiB, t = 2, p = 1`) and a random 16-byte salt, then verify a keyed `BLAKE3` challenge-response proof bound to both host and client `EndpointId`s using constant-time `blake3::Hash` equality. Failed join attempts trigger per-peer exponential backoff (temporary block starting at 120 seconds after 5 failed tries), and incoming chat uses a sliding-window rate limiter (5 messages / 3 seconds).
-- **Protocol-Level Join Approval:** When approval is required (default for passwordless rooms), pending peers remain isolated before room-key distribution and receive zero chat history, messages, or voice frames until the host explicitly accepts them.
+- **Post-Quantum Transport & Session Confidentiality:** All peer connections run over `iroh` QUIC (TLS 1.3), layered with an always-on ephemeral **Hybrid `X25519` + `ML-KEM-768` (FIPS 203)** + `HKDF-SHA256` link handshake (`PROTOCOL_VERSION = 5`) and per-session `ChaCha20-Poly1305` room keys (`media-voice`, `media-chat`, and `media-file` subkeys derived via `HKDF-SHA256`). Initial binary handshake frames (`HostHello`: 1234 bytes, `ClientHello`: 1138 bytes) carry only protocol version, ephemeral public keys/ciphertext, and 16-byte nonces with no plaintext application or cipher identifiers. The first 2 version bytes are checked before reading the remaining payload so older protocol peers fail fast without hanging.
+- **MITM Detection (Safety Code):** Each session deterministically derives a 19-character Safety Code from the active epoch, room master key, optional 256-bit Room Key (PSK), host `EndpointId`, and session salt. Comparing codes out-of-band across peers detects man-in-the-middle substitution.
+- **256-Bit Out-of-Band Room Key (PSK) & Rate Limiting:** Instead of weak human-chosen passwords, Room Key mode generates a uniform 256-bit CSPRNG key (`ekipk1:...`, 50 chars). The key is **never transmitted over the network** (including during join, rekey, or Host Migration). Peers prove possession via a keyed `BLAKE3` challenge-response proof (`ekip-v5-auth-proof`) bound to both host and client `EndpointId`s using constant-time `blake3::Hash` equality, and mix the 256-bit PSK directly into `RoomSessionCrypto` key derivation alongside the room master key. Failed join attempts trigger per-peer exponential backoff (temporary block starting at 120 seconds after 5 failed tries), and incoming chat uses a sliding-window rate limiter (5 messages / 3 seconds).
+- **Protocol-Level Join Approval:** In **Host Approval** mode (default) — or when combined with a Room Key — pending peers remain isolated before room-key distribution and receive zero chat history, messages, or voice frames until the host explicitly accepts them.
 - **Kick / Ban Session Rekeying:** Kicking or banning a peer disconnects them and triggers `rekey_next_epoch()` on the host, rotating the room master key, session salt, and Safety Code so removed peers cannot decrypt subsequent frames (one prior voice epoch is retained transiently only for in-flight datagrams).
 - **AEAD-Bound Whisper Routing Isolation:** Private Whisper voice datagrams carry `target_peer_id` and `FLAG_WHISPER` inside the authenticated 11-byte AEAD associated-data (AAD) header. Tampering with routing metadata fails `ChaCha20-Poly1305` verification, and the host SFU enforces sender identity and forwards Whisper packets exclusively to the target peer.
 - **On-Demand Microphone Capture:** The microphone capture stream remains closed outside active rooms unless the user opens the live mic meter or runs the microphone loopback test in Settings.
-- **Frame & Attachment Sanitization:** Network control frames enforce strict length limits before allocation. Image attachments are capped at 8 MiB, validated via magic bytes (`PNG`, `JPEG`, `WebP`), and checked for safe pixel dimensions (`<= 4096×4096`) before full decoding. Dangerous bidirectional-override and invisible control characters are stripped from usernames, filenames, and chat text while preserving Persian/RTL display.
+- **Screen-Share Privacy & Sanitization:** The in-room **Copy Key** button never renders any characters of the 256-bit Room Key on screen, and `EkipID` QR codes encode only `ekip1:...` (never embedding the out-of-band Room Key). Network control frames enforce strict length limits before allocation. Image attachments are capped at 8 MiB, validated via magic bytes (`PNG`, `JPEG`, `WebP`), and checked for safe pixel dimensions (`<= 4096×4096`) before full decoding. Dangerous bidirectional-override and invisible control characters are stripped from usernames, filenames, and chat text while preserving Persian/RTL display.
 
 ---
 
@@ -33,21 +33,21 @@ Ekip is built for small, trusted friend groups and explicitly does **not** defen
 | Purpose | Algorithm / Mechanism | Crate / Notes |
 | :--- | :--- | :--- |
 | **Long-Term Identity** | `Ed25519` | `iroh::SecretKey` (persistent Room `EkipID` & peer identity) |
-| **Link Key Exchange** | Ephemeral `X25519` + `HKDF-SHA256` | `ring` (`Protocol v4`, 50-byte binary hello) |
+| **Post-Quantum Link Key Exchange** | Ephemeral `X25519` + `ML-KEM-768` (FIPS 203) + `HKDF-SHA256` | `ring` + `ml-kem` (`Protocol v5`, 64-byte hybrid IKM, full `BLAKE3` transcript binding) |
 | **AEAD Encryption** | `ChaCha20-Poly1305` | `ring` (12-byte nonce, 16-byte tag, header AAD binding) |
-| **Password KDF** | `Argon2id` (`m = 19 MiB, t = 2, p = 1`) | `argon2` (16-byte random salt, `Zeroizing<[u8; 32]>` output) |
-| **Auth Challenge Proof** | Keyed `BLAKE3` | `blake3` (constant-time `blake3::Hash` equality) |
-| **CSPRNG** | OS CSPRNG (`SystemRandom`) | `ring` (fallible `Result` error propagation in `crypto.rs` & `file_transfer.rs`) |
+| **Out-of-Band Room Key (PSK)** | 256-bit OS CSPRNG (`ekipk1:...`) | Never sent on the wire; mixed into `HKDF-SHA256` session subkeys & Safety Code |
+| **Auth Challenge Proof** | Keyed `BLAKE3` | `blake3` (`ekip-v5-auth-proof`, constant-time `blake3::Hash` equality) |
+| **CSPRNG** | OS CSPRNG (`SystemRandom`) | `ring` (fallible `Result` error propagation in `crypto.rs`, `auth.rs`, & `file_transfer.rs`) |
 | **Nonce / Replay Guards** | Monotonic sequences (`checked_add`) | `LinkTx` `u64` sequence; capture `audio_seq` `u32` stops at `u32::MAX` without wrapping and resets only on session disconnect |
-| **Memory Hygiene** | Explicit zero-on-drop | `zeroize` / `Zeroizing` on keys, control payloads, scratch buffers, and key hex buffers |
+| **Memory Hygiene** | Explicit zero-on-drop | `zeroize` / `Zeroizing` on ML-KEM/X25519 secrets, Room Keys, session keys, control payloads, and scratch buffers |
 
 ---
 
 ## Local Secret Storage
 
-- **Primary Storage:** Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) stores the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember password** is enabled, the room password (`remembered_room_password`).
+- **Primary Storage:** Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) stores the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember Room Key** is enabled, the 256-bit Room Key (`remembered_room_key`).
 - **Fallback:** If Windows Credential Manager is unavailable or returns an error, Ekip stores the identity key in `identity.key` next to `config.toml` inside the local app config directory.
-- **No Plaintext Passwords in Config:** Room passwords are never written to `config.toml`.
+- **No Plaintext Room Keys on Disk:** Room Keys are never written to `config.toml` or any plaintext file; if Credential Manager is unavailable, they remain in memory only (`Zeroizing`) and are scrubbed on disconnect or exit.
 
 ---
 

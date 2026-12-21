@@ -1,6 +1,6 @@
 [package]
 name = "ekip"
-version = "1.6.5"
+version = "1.7.0"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -8,7 +8,6 @@ license = "GPL-3.0-only"
 anyhow = "1"
 arabic_reshaper = "0.4.2"
 arboard = "3.7.0"
-argon2 = "0.5"
 audiopus = { version = "0.2", default-features = false, features = ["coder"] }
 blake3 = "1.5"
 bytes = "1"
@@ -20,6 +19,7 @@ global-hotkey = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 iroh = { version = "1.7.0", default-features = false, features = ["portmapper", "tls-ring-ml-kem"] }
 keyring = { version = "3", features = ["windows-native"] }
+ml-kem = { version = "0.3.8", default-features = false, features = ["alloc", "zeroize"] }
 nnnoiseless = "0.5"
 postcard = { version = "1.2.0", features = ["alloc"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "system-proxy"] }
@@ -47,12 +47,6 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
-
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
-opt-level = 3
 
 [build-dependencies]
 winresource = "0.1.34"

@@ -1,7 +1,10 @@
+use std::time::{Duration, Instant};
+
 use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
-use crate::config::SavedRoom;
+use crate::config::{HostAccessMode, SavedRoom};
 use crate::net::events::SessionState;
+use crate::protocol::auth::{generate_room_key, parse_room_key};
 use crate::ui::bidi::format_display_text;
 use crate::ui::icons::{
     draw_check_icon, draw_gear_icon, draw_refresh_icon, draw_win_close_icon,
@@ -19,13 +22,14 @@ pub enum ConnectTab {
 
 pub struct ConnectFormState {
     pub tab: ConnectTab,
+    pub host_access_mode: HostAccessMode,
     pub room_code: String,
-    pub room_name: String,
-    pub password: String,
-    pub show_password: bool,
-    pub remember_password: bool,
+    pub room_key: String,
+    pub show_room_key: bool,
+    pub remember_room_key: bool,
     pub require_approval: bool,
-    pub require_approval_overridden: bool,
+    pub room_key_require_approval: bool,
+    pub key_copied_until: Option<Instant>,
     pub status_error: Option<String>,
 }
 
@@ -33,14 +37,14 @@ pub enum ConnectAction {
     None,
     StartHost {
         username: String,
-        room_name: String,
-        password: String,
+        room_key: Option<String>,
+        host_access_mode: HostAccessMode,
         require_approval: bool,
     },
     JoinRoom {
         username: String,
         room_code: String,
-        password: String,
+        room_key: Option<String>,
     },
     JoinSavedRoom {
         username: String,
@@ -301,44 +305,63 @@ pub fn render_connect_screen(
                                 ) {
                                     action = trigger_submit(username, form);
                                 }
-                            }
-                            ConnectTab::Host => {
-                                field_label(ui, "Room Name");
-                                if render_singleline_input(
-                                    ui,
-                                    "login_roomname_focused",
-                                    &mut form.room_name,
-                                    "Room name (optional)",
-                                    32,
-                                ) {
+
+                                ui.add_space(10.0);
+                                field_label(ui, "Room Key");
+                                if render_join_room_key_field(ui, form) {
                                     action = trigger_submit(username, form);
                                 }
+
+                                ui.add_space(10.0);
+                                ui.checkbox(&mut form.remember_room_key, "Remember Room Key");
                             }
-                        }
+                            ConnectTab::Host => {
+                                field_label(ui, "Access Mode");
+                                render_host_access_mode_tabs(ui, form);
 
-                        ui.add_space(10.0);
-
-                        // Password with integrated Show/Hide toggle
-                        field_label(ui, "Password");
-                        if render_password_field(ui, form) {
-                            action = trigger_submit(username, form);
-                        }
-                        if form.tab == ConnectTab::Host && !form.require_approval_overridden {
-                            form.require_approval = form.password.is_empty();
-                        }
-
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut form.remember_password, "Remember password");
-                        if form.tab == ConnectTab::Host {
-                            ui.add_space(4.0);
-                            if ui
-                                .checkbox(&mut form.require_approval, "Require approval to join")
-                                .on_hover_text(
-                                    "When enabled, new peers stay in a waiting state until you Accept them.",
-                                )
-                                .changed()
-                            {
-                                form.require_approval_overridden = true;
+                                ui.add_space(10.0);
+                                match form.host_access_mode {
+                                    HostAccessMode::Approval => {
+                                        ui.label(
+                                            RichText::new(
+                                                "New peers must wait for your approval before receiving any room keys.",
+                                            )
+                                            .size(11.5)
+                                            .color(t.text_secondary),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.checkbox(
+                                            &mut form.require_approval,
+                                            "Require approval to join",
+                                        )
+                                        .on_hover_text(
+                                            "When enabled, new peers stay in a waiting state until you Accept them.",
+                                        );
+                                    }
+                                    HostAccessMode::RoomKey => {
+                                        if form.room_key.trim().is_empty() {
+                                            if let Ok(fresh) = generate_room_key() {
+                                                form.room_key = (*fresh).clone();
+                                            }
+                                        }
+                                        field_label(ui, "Room Key (256-bit)");
+                                        if render_host_room_key_field(ui, form) {
+                                            action = trigger_submit(username, form);
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.checkbox(
+                                                &mut form.remember_room_key,
+                                                "Remember Room Key",
+                                            );
+                                            ui.add_space(8.0);
+                                            ui.checkbox(
+                                                &mut form.room_key_require_approval,
+                                                "Also require host approval",
+                                            );
+                                        });
+                                    }
+                                }
                             }
                         }
                     });
@@ -852,11 +875,87 @@ fn render_segmented_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
     }
 }
 
-fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool {
+fn render_host_access_mode_tabs(ui: &mut egui::Ui, form: &mut ConnectFormState) {
+    let t = active_theme();
+    let total_w = ui.available_width();
+    let track_h = 30.0_f32;
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, track_h), egui::Sense::hover());
+
+    ui.painter().rect(
+        track_rect,
+        Rounding::same(7.0),
+        t.bg_sidebar,
+        Stroke::new(1.0_f32, t.border_subtle),
+    );
+
+    let pad = 3.0_f32;
+    let half_w = ((track_rect.width() - pad * 3.0) * 0.5).max(40.0);
+    let seg_h = track_rect.height() - pad * 2.0;
+
+    let app_rect = Rect::from_min_size(
+        Pos2::new(track_rect.left() + pad, track_rect.top() + pad),
+        Vec2::new(half_w, seg_h),
+    );
+    let key_rect = Rect::from_min_size(
+        Pos2::new(app_rect.right() + pad, track_rect.top() + pad),
+        Vec2::new(half_w, seg_h),
+    );
+
+    let segments = [
+        (HostAccessMode::Approval, "Host Approval", app_rect, "seg_access_approval"),
+        (HostAccessMode::RoomKey, "Room Key (256-bit)", key_rect, "seg_access_key"),
+    ];
+
+    for (mode, label, rect, id_salt) in segments {
+        let active = form.host_access_mode == mode;
+        let resp = ui
+            .interact(rect, ui.id().with(id_salt), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let fill = if active {
+            t.accent_bg
+        } else if resp.hovered() {
+            t.bg_surface
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, Rounding::same(5.0), fill);
+        }
+        if active {
+            ui.painter()
+                .rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, t.accent));
+        }
+        let text_col = if active {
+            t.accent_text
+        } else if resp.hovered() {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.8),
+            text_col,
+        );
+        if resp.clicked() {
+            form.host_access_mode = mode;
+            form.status_error = None;
+            if mode == HostAccessMode::RoomKey && form.room_key.trim().is_empty() {
+                if let Ok(fresh) = generate_room_key() {
+                    form.room_key = (*fresh).clone();
+                }
+            }
+        }
+    }
+}
+
+fn render_join_room_key_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool {
     let t = active_theme();
     let mut submitted = false;
     let total_w = ui.available_width();
-    let focus_id = ui.id().with("login_pw_focused");
+    let focus_id = ui.id().with("login_rk_join_focused");
     let was_focused = ui.memory(|m| m.data.get_temp::<bool>(focus_id).unwrap_or(false));
     let border_col = if was_focused {
         t.accent
@@ -875,19 +974,23 @@ fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool
             ui.horizontal_centered(|ui| {
                 let toggle_w = 42.0_f32;
                 let edit_w = (ui.available_width() - toggle_w - 4.0).max(60.0);
-                let pw_edit = egui::TextEdit::singleline(&mut form.password)
-                    .password(!form.show_password)
-                    .hint_text(RichText::new("Password (optional)").color(t.text_muted))
+                let key_edit = egui::TextEdit::singleline(&mut form.room_key)
+                    .password(!form.show_room_key)
+                    .hint_text(
+                        RichText::new("Room Key (optional — leave empty for Host Approval)")
+                            .color(t.text_muted),
+                    )
                     .frame(false)
+                    .char_limit(64)
                     .desired_width(edit_w);
-                let resp = ui.add_sized([edit_w, 26.0], pw_edit);
+                let resp = ui.add_sized([edit_w, 26.0], key_edit);
                 let now_focused = resp.has_focus();
                 ui.memory_mut(|m| m.data.insert_temp(focus_id, now_focused));
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submitted = true;
                 }
 
-                let toggle_txt = if form.show_password { "Hide" } else { "Show" };
+                let toggle_txt = if form.show_room_key { "Hide" } else { "Show" };
                 let toggle_resp = ui
                     .add_sized(
                         [toggle_w, 24.0],
@@ -898,7 +1001,112 @@ fn render_password_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if toggle_resp.clicked() {
-                    form.show_password = !form.show_password;
+                    form.show_room_key = !form.show_room_key;
+                }
+            });
+        });
+
+    submitted
+}
+
+fn render_host_room_key_field(ui: &mut egui::Ui, form: &mut ConnectFormState) -> bool {
+    let t = active_theme();
+    let mut submitted = false;
+    let total_w = ui.available_width();
+    let focus_id = ui.id().with("login_rk_host_focused");
+    let was_focused = ui.memory(|m| m.data.get_temp::<bool>(focus_id).unwrap_or(false));
+    let border_col = if was_focused {
+        t.accent
+    } else {
+        t.border_subtle
+    };
+
+    let copied = form.key_copied_until.is_some_and(|u| Instant::now() < u);
+    if copied {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
+    egui::Frame::none()
+        .fill(t.bg_input)
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 0.0))
+        .show(ui, |ui| {
+            ui.set_width((total_w - 16.0).max(80.0));
+            ui.set_height(32.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let btns_w = 38.0 + 46.0 + 34.0 + 9.0;
+                let edit_w = (ui.available_width() - btns_w).max(60.0);
+                let key_edit = egui::TextEdit::singleline(&mut form.room_key)
+                    .password(!form.show_room_key)
+                    .hint_text(RichText::new("ekipk1:...").color(t.text_muted))
+                    .frame(false)
+                    .char_limit(64)
+                    .desired_width(edit_w);
+                let resp = ui.add_sized([edit_w, 26.0], key_edit);
+                let now_focused = resp.has_focus();
+                ui.memory_mut(|m| m.data.insert_temp(focus_id, now_focused));
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submitted = true;
+                }
+
+                let toggle_txt = if form.show_room_key { "Hide" } else { "Show" };
+                if ui
+                    .add_sized(
+                        [38.0, 24.0],
+                        egui::Button::new(RichText::new(toggle_txt).size(11.0).color(t.text_secondary))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(4.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    form.show_room_key = !form.show_room_key;
+                }
+
+                let copy_lbl = if copied { "Copied" } else { "Copy" };
+                let copy_col = if copied { t.accent_voice } else { t.accent_text };
+                if ui
+                    .add_sized(
+                        [46.0, 24.0],
+                        egui::Button::new(RichText::new(copy_lbl).size(11.0).color(copy_col))
+                            .fill(t.bg_surface)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                            .rounding(Rounding::same(4.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Copy Room Key to share out-of-band (never embedded in EkipID QR)")
+                    .clicked()
+                    && !form.room_key.trim().is_empty()
+                {
+                    ui.ctx().copy_text(form.room_key.trim().to_string());
+                    form.key_copied_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+
+                if ui
+                    .add_sized(
+                        [34.0, 24.0],
+                        egui::Button::new(RichText::new("New").size(11.0).color(t.text_secondary))
+                            .fill(t.bg_surface)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                            .rounding(Rounding::same(4.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Generate a fresh 256-bit Room Key")
+                    .clicked()
+                {
+                    match generate_room_key() {
+                        Ok(fresh) => {
+                            form.room_key = (*fresh).clone();
+                            form.key_copied_until = None;
+                            form.status_error = None;
+                        }
+                        Err(e) => {
+                            form.status_error = Some(format!("Failed generating key: {e}"));
+                        }
+                    }
                 }
             });
         });
@@ -1047,21 +1255,41 @@ fn trigger_submit(username: &str, form: &mut ConnectFormState) -> ConnectAction 
                 form.status_error = Some("Please enter an EkipID.".into());
                 return ConnectAction::None;
             }
+            let key_trimmed = form.room_key.trim();
+            let room_key = if key_trimmed.is_empty() {
+                None
+            } else if let Err(err) = parse_room_key(key_trimmed) {
+                form.status_error = Some(err.to_string());
+                return ConnectAction::None;
+            } else {
+                Some(key_trimmed.to_string())
+            };
             ConnectAction::JoinRoom {
                 username: clean_user.to_string(),
                 room_code: form.room_code.trim().to_string(),
-                password: form.password.clone(),
+                room_key,
             }
         }
-        ConnectTab::Host => ConnectAction::StartHost {
-            username: clean_user.to_string(),
-            room_name: if form.room_name.trim().is_empty() {
-                format!("{clean_user}'s Room")
-            } else {
-                form.room_name.trim().to_string()
+        ConnectTab::Host => match form.host_access_mode {
+            HostAccessMode::Approval => ConnectAction::StartHost {
+                username: clean_user.to_string(),
+                room_key: None,
+                host_access_mode: HostAccessMode::Approval,
+                require_approval: form.require_approval,
             },
-            password: form.password.clone(),
-            require_approval: form.require_approval,
+            HostAccessMode::RoomKey => {
+                let key_trimmed = form.room_key.trim();
+                if let Err(err) = parse_room_key(key_trimmed) {
+                    form.status_error = Some(err.to_string());
+                    return ConnectAction::None;
+                }
+                ConnectAction::StartHost {
+                    username: clean_user.to_string(),
+                    room_key: Some(key_trimmed.to_string()),
+                    host_access_mode: HostAccessMode::RoomKey,
+                    require_approval: form.room_key_require_approval,
+                }
+            }
         },
     }
 }
@@ -1070,19 +1298,25 @@ fn trigger_submit(username: &str, form: &mut ConnectFormState) -> ConnectAction 
 mod tests {
     use super::*;
 
+    fn sample_form(tab: ConnectTab) -> ConnectFormState {
+        ConnectFormState {
+            tab,
+            host_access_mode: HostAccessMode::Approval,
+            room_code: String::new(),
+            room_key: String::new(),
+            show_room_key: false,
+            remember_room_key: false,
+            require_approval: true,
+            room_key_require_approval: false,
+            key_copied_until: None,
+            status_error: None,
+        }
+    }
+
     #[test]
     fn empty_username_cannot_host_or_join() {
-        let mut form = ConnectFormState {
-            tab: ConnectTab::Host,
-            room_code: "ekip1:test123".into(),
-            room_name: String::new(),
-            password: String::new(),
-            show_password: false,
-            remember_password: false,
-            require_approval: true,
-            require_approval_overridden: false,
-            status_error: None,
-        };
+        let mut form = sample_form(ConnectTab::Host);
+        form.room_code = "ekip1:test123".into();
         assert!(matches!(trigger_submit("   ", &mut form), ConnectAction::None));
         assert!(form.status_error.is_some());
 
@@ -1093,78 +1327,60 @@ mod tests {
     }
 
     #[test]
-    fn require_approval_defaults_on_without_password_and_carries_to_start_host() {
-        let ctx = egui::Context::default();
-        let mut username = "HostUser".to_string();
-        let mut form = ConnectFormState {
-            tab: ConnectTab::Host,
-            room_code: String::new(),
-            room_name: "Squad".into(),
-            password: String::new(),
-            show_password: false,
-            remember_password: false,
-            require_approval: true,
-            require_approval_overridden: false,
-            status_error: None,
-        };
-        let raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 540.0))),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw.clone(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_connect_screen(
-                    ui,
-                    &mut username,
-                    &mut form,
-                    &SessionState::Disconnected,
-                    &[],
-                    None,
-                    &SettingsUpdateStatus::Idle,
-                );
-            });
-        });
-        assert!(form.require_approval);
-        match trigger_submit(&username, &mut form) {
+    fn room_key_validation_and_host_access_modes_work_cleanly() {
+        let mut form = sample_form(ConnectTab::Host);
+        form.host_access_mode = HostAccessMode::Approval;
+        match trigger_submit("HostUser", &mut form) {
             ConnectAction::StartHost {
-                require_approval, ..
-            } => assert!(require_approval),
-            _ => panic!("expected StartHost"),
+                room_key,
+                require_approval,
+                host_access_mode,
+                ..
+            } => {
+                assert!(room_key.is_none());
+                assert!(require_approval);
+                assert_eq!(host_access_mode, HostAccessMode::Approval);
+            }
+            _ => panic!("expected StartHost Approval"),
         }
 
-        // Entering a password automatically clears default require_approval unless manually overridden
-        form.password = "secret123".into();
-        let _ = ctx.run(raw, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_connect_screen(
-                    ui,
-                    &mut username,
-                    &mut form,
-                    &SessionState::Disconnected,
-                    &[],
-                    None,
-                    &SettingsUpdateStatus::Idle,
-                );
-            });
-        });
-        assert!(!form.require_approval);
+        // RoomKey mode rejects invalid/weak key
+        form.host_access_mode = HostAccessMode::RoomKey;
+        form.room_key = "weak-password".into();
+        assert!(matches!(trigger_submit("HostUser", &mut form), ConnectAction::None));
+        assert!(form.status_error.is_some());
+
+        // RoomKey mode accepts valid 256-bit key and respects secondary approval flag
+        let valid_key = generate_room_key().unwrap().to_string();
+        form.room_key = valid_key.clone();
+        form.room_key_require_approval = false;
+        match trigger_submit("HostUser", &mut form) {
+            ConnectAction::StartHost {
+                room_key,
+                require_approval,
+                host_access_mode,
+                ..
+            } => {
+                assert_eq!(room_key.as_deref(), Some(valid_key.as_str()));
+                assert!(!require_approval);
+                assert_eq!(host_access_mode, HostAccessMode::RoomKey);
+            }
+            _ => panic!("expected StartHost RoomKey"),
+        }
+
+        // Join rejects malformed key
+        form.tab = ConnectTab::Join;
+        form.room_code = "ekip1:hostid".into();
+        form.room_key = "not-a-key".into();
+        assert!(matches!(trigger_submit("Peer", &mut form), ConnectAction::None));
+        assert!(form.status_error.is_some());
     }
 
     #[test]
     fn connect_screen_renders_compact_join_and_host_tabs_cleanly() {
         let ctx = egui::Context::default();
         let mut username = "TestUser".to_string();
-        let mut form = ConnectFormState {
-            tab: ConnectTab::Join,
-            room_code: String::new(),
-            room_name: String::new(),
-            password: String::new(),
-            show_password: false,
-            remember_password: false,
-            require_approval: true,
-            require_approval_overridden: false,
-            status_error: None,
-        };
+        let mut form = sample_form(ConnectTab::Join);
         let saved = vec![
             SavedRoom {
                 room_name: "TestHost".into(),
@@ -1231,17 +1447,7 @@ mod tests {
     fn clicking_login_footer_check_for_updates_triggers_action() {
         let ctx = egui::Context::default();
         let mut username = "TestUser".to_string();
-        let mut form = ConnectFormState {
-            tab: ConnectTab::Join,
-            room_code: String::new(),
-            room_name: String::new(),
-            password: String::new(),
-            show_password: false,
-            remember_password: false,
-            require_approval: true,
-            require_approval_overridden: false,
-            status_error: None,
-        };
+        let mut form = sample_form(ConnectTab::Join);
         let mut clicked_check = false;
 
         for step in 0..3 {

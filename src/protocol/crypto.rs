@@ -1,5 +1,10 @@
 use anyhow::{anyhow, bail, Result};
 use iroh::endpoint::{RecvStream, SendStream};
+use ml_kem::{
+    kem::{Decapsulate, KeyExport},
+    array::Array,
+    B32, Ciphertext, DecapsulationKey768, EncapsulationKey768, MlKem768, Seed,
+};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
 use ring::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
@@ -7,13 +12,20 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Current wire protocol version verified during the initial unencrypted binary hello.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// Current wire protocol version verified immediately from the first 2 bytes of the binary hello.
+pub const PROTOCOL_VERSION: u16 = 5;
 
-/// Fixed 50-byte initial handshake hello:
-/// `[protocol_version(2 BE) | eph_x25519_pub(32) | nonce(16)]`
-/// Contains no plaintext application or cipher identifiers.
-pub const WIRE_HELLO_LEN: usize = 2 + 32 + 16;
+/// FIPS 203 ML-KEM-768 encapsulation key & ciphertext sizes.
+pub const MLKEM768_EK_LEN: usize = 1184;
+pub const MLKEM768_CT_LEN: usize = 1088;
+
+/// Fixed 1234-byte initial host hello (no plaintext app or cipher identifiers):
+/// `[protocol_version(2 BE) | eph_x25519_pub(32) | nonce(16) | mlkem768_ek(1184)]`
+pub const HOST_HELLO_LEN: usize = 2 + 32 + 16 + MLKEM768_EK_LEN;
+
+/// Fixed 1138-byte initial client hello (no plaintext app or cipher identifiers):
+/// `[protocol_version(2 BE) | eph_x25519_pub(32) | nonce(16) | mlkem768_ct(1088)]`
+pub const CLIENT_HELLO_LEN: usize = 2 + 32 + 16 + MLKEM768_CT_LEN;
 
 /// Encrypted voice datagram header:
 /// `[sender_id(2 BE) | target_peer_id(2 BE) | key_epoch(2 BE) | audio_seq(4 BE) | flags(1)]`
@@ -45,32 +57,104 @@ impl std::fmt::Display for HandshakeError {
 
 impl std::error::Error for HandshakeError {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WireHello {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostHello {
     pub protocol_version: u16,
     pub eph_pub: [u8; 32],
     pub nonce: [u8; 16],
+    pub mlkem_ek: [u8; MLKEM768_EK_LEN],
 }
 
-impl WireHello {
-    pub fn encode(&self) -> [u8; WIRE_HELLO_LEN] {
-        let mut out = [0u8; WIRE_HELLO_LEN];
+impl HostHello {
+    pub fn encode(&self) -> [u8; HOST_HELLO_LEN] {
+        let mut out = [0u8; HOST_HELLO_LEN];
         out[0..2].copy_from_slice(&self.protocol_version.to_be_bytes());
         out[2..34].copy_from_slice(&self.eph_pub);
         out[34..50].copy_from_slice(&self.nonce);
+        out[50..HOST_HELLO_LEN].copy_from_slice(&self.mlkem_ek);
         out
     }
 
-    pub fn decode(raw: &[u8; WIRE_HELLO_LEN]) -> Self {
+    #[cfg(test)]
+    pub fn decode(raw: &[u8; HOST_HELLO_LEN]) -> Self {
         let protocol_version = u16::from_be_bytes([raw[0], raw[1]]);
         let mut eph_pub = [0u8; 32];
         eph_pub.copy_from_slice(&raw[2..34]);
         let mut nonce = [0u8; 16];
         nonce.copy_from_slice(&raw[34..50]);
+        let mut mlkem_ek = [0u8; MLKEM768_EK_LEN];
+        mlkem_ek.copy_from_slice(&raw[50..HOST_HELLO_LEN]);
         Self {
             protocol_version,
             eph_pub,
             nonce,
+            mlkem_ek,
+        }
+    }
+
+    pub fn decode_after_version(version: u16, rest: &[u8; HOST_HELLO_LEN - 2]) -> Self {
+        let mut eph_pub = [0u8; 32];
+        eph_pub.copy_from_slice(&rest[0..32]);
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&rest[32..48]);
+        let mut mlkem_ek = [0u8; MLKEM768_EK_LEN];
+        mlkem_ek.copy_from_slice(&rest[48..HOST_HELLO_LEN - 2]);
+        Self {
+            protocol_version: version,
+            eph_pub,
+            nonce,
+            mlkem_ek,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHello {
+    pub protocol_version: u16,
+    pub eph_pub: [u8; 32],
+    pub nonce: [u8; 16],
+    pub mlkem_ct: [u8; MLKEM768_CT_LEN],
+}
+
+impl ClientHello {
+    pub fn encode(&self) -> [u8; CLIENT_HELLO_LEN] {
+        let mut out = [0u8; CLIENT_HELLO_LEN];
+        out[0..2].copy_from_slice(&self.protocol_version.to_be_bytes());
+        out[2..34].copy_from_slice(&self.eph_pub);
+        out[34..50].copy_from_slice(&self.nonce);
+        out[50..CLIENT_HELLO_LEN].copy_from_slice(&self.mlkem_ct);
+        out
+    }
+
+    #[cfg(test)]
+    pub fn decode(raw: &[u8; CLIENT_HELLO_LEN]) -> Self {
+        let protocol_version = u16::from_be_bytes([raw[0], raw[1]]);
+        let mut eph_pub = [0u8; 32];
+        eph_pub.copy_from_slice(&raw[2..34]);
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&raw[34..50]);
+        let mut mlkem_ct = [0u8; MLKEM768_CT_LEN];
+        mlkem_ct.copy_from_slice(&raw[50..CLIENT_HELLO_LEN]);
+        Self {
+            protocol_version,
+            eph_pub,
+            nonce,
+            mlkem_ct,
+        }
+    }
+
+    pub fn decode_after_version(version: u16, rest: &[u8; CLIENT_HELLO_LEN - 2]) -> Self {
+        let mut eph_pub = [0u8; 32];
+        eph_pub.copy_from_slice(&rest[0..32]);
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&rest[32..48]);
+        let mut mlkem_ct = [0u8; MLKEM768_CT_LEN];
+        mlkem_ct.copy_from_slice(&rest[48..CLIENT_HELLO_LEN - 2]);
+        Self {
+            protocol_version: version,
+            eph_pub,
+            nonce,
+            mlkem_ct,
         }
     }
 }
@@ -167,8 +251,8 @@ impl LinkRx {
     }
 }
 
-/// Ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 per-connection control stream cipher
-/// providing forward secrecy and replay protection on every control message.
+/// Ephemeral Hybrid X25519 + ML-KEM-768 + HKDF-SHA256 + ChaCha20-Poly1305 per-connection
+/// control stream cipher providing post-quantum forward secrecy and replay protection.
 pub struct LinkCipher {
     pub tx: LinkTx,
     pub rx: LinkRx,
@@ -186,19 +270,21 @@ impl LinkCipher {
         (self.tx, self.rx)
     }
 
-    pub fn from_dh(
+    pub fn from_hybrid(
         is_host: bool,
-        shared_secret: &[u8],
-        local_id: &[u8; 32],
-        remote_id: &[u8; 32],
-        local_hello: &WireHello,
-        remote_hello: &WireHello,
+        x25519_ss: &[u8],
+        mlkem_ss: &[u8; 32],
+        host_id: &[u8; 32],
+        client_id: &[u8; 32],
+        host_hello: &HostHello,
+        client_hello: &ClientHello,
     ) -> Result<Self> {
-        let (host_id, client_id, host_hello, client_hello) = if is_host {
-            (local_id, remote_id, local_hello, remote_hello)
-        } else {
-            (remote_id, local_id, remote_hello, local_hello)
-        };
+        if x25519_ss.len() != 32 {
+            bail!("unexpected X25519 shared secret length: {}", x25519_ss.len());
+        }
+        let mut hybrid_ikm = Zeroizing::new([0u8; 64]);
+        hybrid_ikm[0..32].copy_from_slice(x25519_ss);
+        hybrid_ikm[32..64].copy_from_slice(mlkem_ss);
 
         let mut transcript = blake3::Hasher::new();
         transcript.update(&PROTOCOL_VERSION.to_be_bytes());
@@ -208,13 +294,16 @@ impl LinkCipher {
         transcript.update(&client_hello.eph_pub);
         transcript.update(&host_hello.nonce);
         transcript.update(&client_hello.nonce);
+        transcript.update(&host_hello.mlkem_ek);
+        transcript.update(&client_hello.mlkem_ct);
         let salt_bytes = transcript.finalize();
 
         let salt = Salt::new(HKDF_SHA256, salt_bytes.as_bytes());
-        let prk = salt.extract(shared_secret);
+        let prk = salt.extract(&*hybrid_ikm);
+        hybrid_ikm.zeroize();
 
-        let h2c_bytes = expand_32(&prk, b"link-h2c")?;
-        let c2h_bytes = expand_32(&prk, b"link-c2h")?;
+        let h2c_bytes = expand_32(&prk, b"ekip-v5-link-h2c")?;
+        let c2h_bytes = expand_32(&prk, b"ekip-v5-link-c2h")?;
 
         let (tx_raw, rx_raw, tx_dir_tag, rx_dir_tag) = if is_host {
             (h2c_bytes, c2h_bytes, *b"H2C\x01", *b"C2H\x01")
@@ -293,7 +382,77 @@ pub fn random_bytes_32() -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
-/// Runs the ephemeral X25519 key exchange and binary `protocol_version` check right after QUIC connect.
+pub fn random_bytes_64() -> Result<Zeroizing<[u8; 64]>> {
+    let rng = SystemRandom::new();
+    let mut out = Zeroizing::new([0u8; 64]);
+    rng.fill(&mut *out)
+        .map_err(|_| anyhow!("OS CSPRNG failed generating 64-byte seed"))?;
+    Ok(out)
+}
+
+async fn read_and_check_version(recv_stream: &mut RecvStream) -> Result<u16> {
+    let mut ver_buf = [0u8; 2];
+    recv_stream.read_exact(&mut ver_buf).await?;
+    let remote_version = u16::from_be_bytes(ver_buf);
+    if remote_version != PROTOCOL_VERSION {
+        return Err(HandshakeError::VersionMismatch {
+            local: PROTOCOL_VERSION,
+            remote: remote_version,
+        }
+        .into());
+    }
+    Ok(remote_version)
+}
+
+fn mlkem768_generate_with_sysrng() -> Result<(DecapsulationKey768, [u8; MLKEM768_EK_LEN])> {
+    let mut seed_bytes = random_bytes_64()?;
+    let mut seed = Seed::from(*seed_bytes);
+    seed_bytes.zeroize();
+    let dk = DecapsulationKey768::from_seed(seed);
+    seed.as_mut_slice().zeroize();
+    let ek_bytes = dk.encapsulation_key().to_bytes();
+    let mut ek_out = [0u8; MLKEM768_EK_LEN];
+    ek_out.copy_from_slice(ek_bytes.as_slice());
+    Ok((dk, ek_out))
+}
+
+fn mlkem768_encapsulate_with_sysrng(
+    ek_bytes: &[u8; MLKEM768_EK_LEN],
+) -> Result<([u8; MLKEM768_CT_LEN], Zeroizing<[u8; 32]>)> {
+    let ek_arr = Array::try_from(ek_bytes.as_slice())
+        .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key length"))?;
+    let ek = EncapsulationKey768::new(&ek_arr)
+        .map_err(|_| anyhow!("invalid ML-KEM-768 encapsulation key"))?;
+    let mut m_bytes = random_bytes_32()?;
+    let mut m = B32::from(*m_bytes);
+    m_bytes.zeroize();
+    let (ct, mut k_send) = ek.encapsulate_deterministic(&m);
+    m.as_mut_slice().zeroize();
+    let mut ct_out = [0u8; MLKEM768_CT_LEN];
+    ct_out.copy_from_slice(ct.as_slice());
+    let mut ss_out = Zeroizing::new([0u8; 32]);
+    ss_out.copy_from_slice(k_send.as_slice());
+    k_send.as_mut_slice().zeroize();
+    Ok((ct_out, ss_out))
+}
+
+fn mlkem768_decapsulate(
+    dk: DecapsulationKey768,
+    ct_bytes: &[u8; MLKEM768_CT_LEN],
+) -> Result<Zeroizing<[u8; 32]>> {
+    let ct: Ciphertext<MlKem768> = Ciphertext::<MlKem768>::try_from(ct_bytes.as_slice())
+        .map_err(|_| anyhow!("invalid ML-KEM-768 ciphertext length"))?;
+    let mut k_recv = dk.decapsulate(&ct);
+    let mut ss_out = Zeroizing::new([0u8; 32]);
+    ss_out.copy_from_slice(k_recv.as_slice());
+    k_recv.as_mut_slice().zeroize();
+    // `dk` drops here and is zeroized via ml-kem's `zeroize` feature.
+    drop(dk);
+    Ok(ss_out)
+}
+
+/// Runs the always-on Hybrid Post-Quantum X25519 + ML-KEM-768 (FIPS 203) link handshake
+/// with immediate 2-byte `protocol_version` check before reading the full payload.
 pub async fn perform_link_handshake(
     is_host: bool,
     local_id: &[u8; 32],
@@ -307,60 +466,106 @@ pub async fn perform_link_handshake(
     let eph_pub = eph_priv
         .compute_public_key()
         .map_err(|_| anyhow!("failed computing ephemeral X25519 public key"))?;
-
     let mut pub_bytes = [0u8; 32];
     pub_bytes.copy_from_slice(eph_pub.as_ref());
-    let local_hello = WireHello {
-        protocol_version: PROTOCOL_VERSION,
-        eph_pub: pub_bytes,
-        nonce: random_bytes_16()?,
-    };
-    let encoded = local_hello.encode();
 
-    send_stream.write_all(&encoded).await?;
+    if is_host {
+        let host_nonce = random_bytes_16()?;
+        let (dk, mlkem_ek) = mlkem768_generate_with_sysrng()?;
+        let host_hello = HostHello {
+            protocol_version: PROTOCOL_VERSION,
+            eph_pub: pub_bytes,
+            nonce: host_nonce,
+            mlkem_ek,
+        };
+        let encoded = host_hello.encode();
+        send_stream.write_all(&encoded).await?;
 
-    let mut remote_raw = [0u8; WIRE_HELLO_LEN];
-    recv_stream.read_exact(&mut remote_raw).await?;
-    let remote_hello = WireHello::decode(&remote_raw);
+        // Check 2-byte version immediately so older v4 peers fail fast without hanging.
+        let remote_ver = read_and_check_version(recv_stream).await?;
+        let mut rest = [0u8; CLIENT_HELLO_LEN - 2];
+        recv_stream.read_exact(&mut rest).await?;
+        let client_hello = ClientHello::decode_after_version(remote_ver, &rest);
 
-    if remote_hello.protocol_version != PROTOCOL_VERSION {
-        return Err(HandshakeError::VersionMismatch {
-            local: PROTOCOL_VERSION,
-            remote: remote_hello.protocol_version,
-        }
-        .into());
+        let mut mlkem_ss = mlkem768_decapsulate(dk, &client_hello.mlkem_ct)?;
+        let peer_pk = UnparsedPublicKey::new(&X25519, client_hello.eph_pub);
+        let cipher = agree_ephemeral(eph_priv, &peer_pk, |shared_secret| {
+            let mut x_ss = Zeroizing::new([0u8; 32]);
+            x_ss.copy_from_slice(shared_secret);
+            let res = LinkCipher::from_hybrid(
+                true,
+                &*x_ss,
+                &*mlkem_ss,
+                local_id,
+                remote_id,
+                &host_hello,
+                &client_hello,
+            );
+            x_ss.zeroize();
+            res
+        })
+        .map_err(|_| anyhow!("X25519 ephemeral key agreement failed"))??;
+        mlkem_ss.zeroize();
+        Ok(cipher)
+    } else {
+        // Check 2-byte version immediately so older v4 hosts fail fast without hanging.
+        let remote_ver = read_and_check_version(recv_stream).await?;
+        let mut rest = [0u8; HOST_HELLO_LEN - 2];
+        recv_stream.read_exact(&mut rest).await?;
+        let host_hello = HostHello::decode_after_version(remote_ver, &rest);
+
+        let (mlkem_ct, mut mlkem_ss) = mlkem768_encapsulate_with_sysrng(&host_hello.mlkem_ek)?;
+        let client_nonce = random_bytes_16()?;
+        let client_hello = ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            eph_pub: pub_bytes,
+            nonce: client_nonce,
+            mlkem_ct,
+        };
+        let encoded = client_hello.encode();
+        send_stream.write_all(&encoded).await?;
+
+        let peer_pk = UnparsedPublicKey::new(&X25519, host_hello.eph_pub);
+        let cipher = agree_ephemeral(eph_priv, &peer_pk, |shared_secret| {
+            let mut x_ss = Zeroizing::new([0u8; 32]);
+            x_ss.copy_from_slice(shared_secret);
+            let res = LinkCipher::from_hybrid(
+                false,
+                &*x_ss,
+                &*mlkem_ss,
+                remote_id,
+                local_id,
+                &host_hello,
+                &client_hello,
+            );
+            x_ss.zeroize();
+            res
+        })
+        .map_err(|_| anyhow!("X25519 ephemeral key agreement failed"))??;
+        mlkem_ss.zeroize();
+        Ok(cipher)
     }
-
-    let peer_pk = UnparsedPublicKey::new(&X25519, remote_hello.eph_pub);
-    let cipher = agree_ephemeral(eph_priv, &peer_pk, |shared_secret| {
-        let mut ss_copy = Zeroizing::new(shared_secret.to_vec());
-        let res = LinkCipher::from_dh(
-            is_host,
-            &ss_copy,
-            local_id,
-            remote_id,
-            &local_hello,
-            &remote_hello,
-        );
-        ss_copy.zeroize();
-        res
-    })
-    .map_err(|_| anyhow!("X25519 ephemeral key agreement failed"))??;
-
-    Ok(cipher)
 }
 
 pub fn derive_safety_code(
     master_key: &[u8; 32],
+    room_psk: Option<&[u8; 32]>,
     epoch: u16,
     host_endpoint_bytes: &[u8; 32],
     session_salt: &[u8; 16],
 ) -> String {
-    let mut hasher = blake3::Hasher::new_keyed(master_key);
+    let mut key_hasher = blake3::Hasher::new();
+    key_hasher.update(master_key);
+    key_hasher.update(room_psk.unwrap_or(&[0u8; 32]));
+    let sc_key = Zeroizing::new(*key_hasher.finalize().as_bytes());
+
+    let psk_present: u8 = u8::from(room_psk.is_some());
+    let mut hasher = blake3::Hasher::new_keyed(&*sc_key);
     hasher.update(&PROTOCOL_VERSION.to_be_bytes());
     hasher.update(&epoch.to_be_bytes());
     hasher.update(host_endpoint_bytes);
     hasher.update(session_salt);
+    hasher.update(&[psk_present]);
     let digest = hasher.finalize();
     let b = digest.as_bytes();
     format!(
@@ -369,11 +574,13 @@ pub fn derive_safety_code(
     )
 }
 
-/// Room-wide ephemeral E2EE session keys derived via HKDF-SHA256 and used with ChaCha20-Poly1305.
+/// Room-wide ephemeral E2EE session keys derived via HKDF-SHA256 (mixing optional out-of-band
+/// 256-bit Room Key PSK WireGuard-style) and used with ChaCha20-Poly1305.
 #[derive(Clone)]
 pub struct RoomSessionCrypto {
     epoch: u16,
     master_key: Zeroizing<[u8; 32]>,
+    room_psk: Option<Zeroizing<[u8; 32]>>,
     session_salt: [u8; 16],
     host_endpoint_bytes: [u8; 32],
     voice_raw: Zeroizing<[u8; 32]>,
@@ -390,6 +597,10 @@ impl Zeroize for RoomSessionCrypto {
     fn zeroize(&mut self) {
         self.epoch = 0;
         self.master_key.zeroize();
+        if let Some(psk) = &mut self.room_psk {
+            psk.zeroize();
+        }
+        self.room_psk = None;
         self.session_salt.zeroize();
         self.host_endpoint_bytes.zeroize();
         self.voice_raw.zeroize();
@@ -412,10 +623,13 @@ impl Drop for RoomSessionCrypto {
 }
 
 impl RoomSessionCrypto {
-    pub fn generate_new(host_endpoint_bytes: [u8; 32]) -> Result<Self> {
+    pub fn generate_new(
+        host_endpoint_bytes: [u8; 32],
+        room_psk: Option<&[u8; 32]>,
+    ) -> Result<Self> {
         let master = random_bytes_32()?;
         let salt = random_bytes_16()?;
-        Self::from_material(1, master, salt, host_endpoint_bytes, None)
+        Self::from_material(1, master, salt, host_endpoint_bytes, room_psk, None)
     }
 
     pub fn from_material(
@@ -423,16 +637,27 @@ impl RoomSessionCrypto {
         master_key: Zeroizing<[u8; 32]>,
         session_salt: [u8; 16],
         host_endpoint_bytes: [u8; 32],
+        room_psk: Option<&[u8; 32]>,
         previous: Option<&Self>,
     ) -> Result<Self> {
+        let psk_present: u8 = u8::from(room_psk.is_some());
         let mut hkdf_salt_hasher = blake3::Hasher::new();
+        hkdf_salt_hasher.update(&PROTOCOL_VERSION.to_be_bytes());
         hkdf_salt_hasher.update(&epoch.to_be_bytes());
         hkdf_salt_hasher.update(&session_salt);
         hkdf_salt_hasher.update(&host_endpoint_bytes);
+        hkdf_salt_hasher.update(&[psk_present]);
         let hkdf_salt_bytes = hkdf_salt_hasher.finalize();
 
+        let mut ikm = Zeroizing::new([0u8; 64]);
+        ikm[0..32].copy_from_slice(&*master_key);
+        if let Some(psk) = room_psk {
+            ikm[32..64].copy_from_slice(psk);
+        }
+
         let salt = Salt::new(HKDF_SHA256, hkdf_salt_bytes.as_bytes());
-        let prk = salt.extract(&*master_key);
+        let prk = salt.extract(&*ikm);
+        ikm.zeroize();
 
         let voice_raw = expand_32(&prk, b"media-voice")?;
         let chat_raw = expand_32(&prk, b"media-chat")?;
@@ -451,7 +676,13 @@ impl RoomSessionCrypto {
                 .map_err(|_| anyhow!("invalid file key"))?,
         );
 
-        let safety_code = derive_safety_code(&master_key, epoch, &host_endpoint_bytes, &session_salt);
+        let safety_code = derive_safety_code(
+            &master_key,
+            room_psk,
+            epoch,
+            &host_endpoint_bytes,
+            &session_salt,
+        );
         let previous_voice = previous.map(|p| {
             (
                 p.epoch,
@@ -460,10 +691,12 @@ impl RoomSessionCrypto {
                 p.voice_raw.clone(),
             )
         });
+        let stored_psk = room_psk.map(|p| Zeroizing::new(*p));
 
         Ok(Self {
             epoch,
             master_key,
+            room_psk: stored_psk,
             session_salt,
             host_endpoint_bytes,
             voice_raw,
@@ -481,11 +714,13 @@ impl RoomSessionCrypto {
         let next_epoch = self.epoch.wrapping_add(1).max(1);
         let next_master = random_bytes_32()?;
         let next_salt = random_bytes_16()?;
+        let psk_ref = self.room_psk.as_deref();
         Self::from_material(
             next_epoch,
             next_master,
             next_salt,
             self.host_endpoint_bytes,
+            psk_ref,
             Some(self),
         )
     }
@@ -496,11 +731,13 @@ impl RoomSessionCrypto {
         master_key: Zeroizing<[u8; 32]>,
         session_salt: [u8; 16],
     ) -> Result<Self> {
+        let psk_ref = self.room_psk.as_deref();
         Self::from_material(
             epoch,
             master_key,
             session_salt,
             self.host_endpoint_bytes,
+            psk_ref,
             Some(self),
         )
     }
@@ -829,45 +1066,80 @@ mod tests {
 
     #[test]
     fn wire_hello_contains_no_plaintext_app_or_cipher_names() {
-        let hello = WireHello {
+        let (_, mlkem_ek) = mlkem768_generate_with_sysrng().unwrap();
+        let host_hello = HostHello {
             protocol_version: PROTOCOL_VERSION,
             eph_pub: [0x42u8; 32],
             nonce: [0x11u8; 16],
+            mlkem_ek,
         };
-        let encoded = hello.encode();
-        assert_eq!(encoded.len(), WIRE_HELLO_LEN);
-        let as_str = String::from_utf8_lossy(&encoded).to_ascii_uppercase();
-        assert!(!as_str.contains("EKIP"));
-        assert!(!as_str.contains("CHACHA"));
-        assert!(!as_str.contains("POLY"));
-        assert_eq!(WireHello::decode(&encoded), hello);
+        let h_enc = host_hello.encode();
+        assert_eq!(h_enc.len(), HOST_HELLO_LEN);
+        assert_eq!(HostHello::decode(&h_enc), host_hello);
+        assert_eq!(u16::from_be_bytes([h_enc[0], h_enc[1]]), PROTOCOL_VERSION);
+
+        let (mlkem_ct, _) = mlkem768_encapsulate_with_sysrng(&mlkem_ek).unwrap();
+        let client_hello = ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            eph_pub: [0x24u8; 32],
+            nonce: [0x22u8; 16],
+            mlkem_ct,
+        };
+        let c_enc = client_hello.encode();
+        assert_eq!(c_enc.len(), CLIENT_HELLO_LEN);
+        assert_eq!(ClientHello::decode(&c_enc), client_hello);
+
+        for bytes in [h_enc.as_slice(), c_enc.as_slice()] {
+            let as_str = String::from_utf8_lossy(bytes).to_ascii_uppercase();
+            assert!(!as_str.contains("EKIP"));
+            assert!(!as_str.contains("CHACHA"));
+            assert!(!as_str.contains("POLY"));
+            assert!(!as_str.contains("MLKEM"));
+        }
     }
 
     #[test]
-    fn link_cipher_dh_and_replay_and_tamper_protection() {
+    fn hybrid_x25519_mlkem768_roundtrip_tamper_and_replay_protection() {
         let rng = SystemRandom::new();
         let host_priv = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
         let host_pub: [u8; 32] = host_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
         let cli_priv = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
         let cli_pub: [u8; 32] = cli_priv.compute_public_key().unwrap().as_ref().try_into().unwrap();
 
+        let (dk, mlkem_ek) = mlkem768_generate_with_sysrng().unwrap();
+        let (mlkem_ct, cli_mlkem_ss) = mlkem768_encapsulate_with_sysrng(&mlkem_ek).unwrap();
+        let host_mlkem_ss = mlkem768_decapsulate(dk.clone(), &mlkem_ct).unwrap();
+        assert_eq!(*cli_mlkem_ss, *host_mlkem_ss);
+
         let host_id = [0xAAu8; 32];
         let cli_id = [0xBBu8; 32];
-        let host_hello = WireHello {
+        let host_hello = HostHello {
             protocol_version: PROTOCOL_VERSION,
             eph_pub: host_pub,
             nonce: random_bytes_16().unwrap(),
+            mlkem_ek,
         };
-        let cli_hello = WireHello {
+        let cli_hello = ClientHello {
             protocol_version: PROTOCOL_VERSION,
             eph_pub: cli_pub,
             nonce: random_bytes_16().unwrap(),
+            mlkem_ct,
         };
 
         let mut host_cipher = agree_ephemeral(
             host_priv,
             &UnparsedPublicKey::new(&X25519, cli_pub),
-            |ss| LinkCipher::from_dh(true, ss, &host_id, &cli_id, &host_hello, &cli_hello),
+            |ss| {
+                LinkCipher::from_hybrid(
+                    true,
+                    ss,
+                    &*host_mlkem_ss,
+                    &host_id,
+                    &cli_id,
+                    &host_hello,
+                    &cli_hello,
+                )
+            },
         )
         .unwrap()
         .unwrap();
@@ -875,38 +1147,139 @@ mod tests {
         let mut cli_cipher = agree_ephemeral(
             cli_priv,
             &UnparsedPublicKey::new(&X25519, host_pub),
-            |ss| LinkCipher::from_dh(false, ss, &cli_id, &host_id, &cli_hello, &host_hello),
+            |ss| {
+                LinkCipher::from_hybrid(
+                    false,
+                    ss,
+                    &*cli_mlkem_ss,
+                    &host_id,
+                    &cli_id,
+                    &host_hello,
+                    &cli_hello,
+                )
+            },
         )
         .unwrap()
         .unwrap();
 
-        let ct1 = host_cipher.tx.seal(b"hello control").unwrap();
-        let ct2 = host_cipher.tx.seal(b"second msg").unwrap();
+        let ct1 = host_cipher.tx.seal(b"hello pq control").unwrap();
+        let ct2 = host_cipher.tx.seal(b"second pq msg").unwrap();
 
         // Out-of-order / replay rejected immediately
         let mut ct2_bad_order = ct2.clone();
         assert!(cli_cipher.rx.open(&mut ct2_bad_order).is_err());
 
-        // Advance past bad frame check with matching client link test
-        let mut ct_cli = cli_cipher.tx.seal(b"from client").unwrap();
+        // Client -> Host roundtrip
+        let mut ct_cli = cli_cipher.tx.seal(b"from pq client").unwrap();
         let opened = host_cipher.rx.open(&mut ct_cli).unwrap();
-        assert_eq!(opened, b"from client");
+        assert_eq!(opened, b"from pq client");
 
-        // Tamper detection
+        // Tamper detection on link ciphertext
         let mut tampered = ct1.clone();
         tampered[5] ^= 0xFF;
         assert!(cli_cipher.rx.open(&mut tampered).is_err());
+
+        // Tamper detection on ML-KEM-768 ciphertext: implicit rejection produces a different shared secret
+        let mut tampered_ct = mlkem_ct;
+        tampered_ct[17] ^= 0x40;
+        let bad_mlkem_ss = mlkem768_decapsulate(dk, &tampered_ct).unwrap();
+        assert_ne!(*bad_mlkem_ss, *cli_mlkem_ss);
+
+        // Tamper detection on ML-KEM-768 encapsulation key transcript commitment
+        let mut tampered_ek = mlkem_ek;
+        tampered_ek[9] ^= 0x01;
+        let mut bad_host_hello = host_hello.clone();
+        bad_host_hello.mlkem_ek = tampered_ek;
+        let mut bad_cipher = LinkCipher::from_hybrid(
+            false,
+            &[0x33u8; 32],
+            &*cli_mlkem_ss,
+            &host_id,
+            &cli_id,
+            &bad_host_hello,
+            &cli_hello,
+        )
+        .unwrap();
+        let ref_cipher = LinkCipher::from_hybrid(
+            true,
+            &[0x33u8; 32],
+            &*cli_mlkem_ss,
+            &host_id,
+            &cli_id,
+            &host_hello,
+            &cli_hello,
+        )
+        .unwrap();
+        let mut probe = ref_cipher.tx;
+        let sealed_probe = probe.seal(b"check-ek").unwrap();
+        let mut probe_buf = sealed_probe;
+        assert!(bad_cipher.rx.open(&mut probe_buf).is_err());
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_v4_peer_immediately_from_first_two_bytes() {
+        let ep_a = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![b"ekip-test-v5".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![b"ekip-test-v5".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let mut addr_a = ep_a.addr();
+        for sock in ep_a.bound_sockets() {
+            addr_a = addr_a.with_ip_addr(sock);
+        }
+
+        let host_id = *ep_a.id().as_bytes();
+        let cli_id = *ep_b.id().as_bytes();
+
+        let accept_task = tokio::spawn(async move {
+            let conn = ep_a.accept().await.unwrap().await.unwrap();
+            let (mut s, mut r) = conn.open_bi().await.unwrap();
+            let res = perform_link_handshake(true, &host_id, &cli_id, &mut s, &mut r).await;
+            (ep_a, res)
+        });
+
+        let conn_b = ep_b.connect(addr_a, b"ekip-test-v5").await.unwrap();
+        let (mut sb, mut rb) = conn_b.accept_bi().await.unwrap();
+        // Send only 2 bytes for legacy Protocol v4 and leave stream open to confirm no hang
+        sb.write_all(&4u16.to_be_bytes()).await.unwrap();
+        let mut host_ver_bytes = [0u8; 2];
+        rb.read_exact(&mut host_ver_bytes).await.unwrap();
+        assert_eq!(u16::from_be_bytes(host_ver_bytes), PROTOCOL_VERSION);
+
+        let (ep_a, host_res) = tokio::time::timeout(std::time::Duration::from_secs(3), accept_task)
+            .await
+            .expect("host must not hang waiting for full v5 ClientHello from v4 peer")
+            .unwrap();
+        let err = host_res.err().expect("expected VersionMismatch");
+        assert_eq!(
+            err.downcast_ref::<HandshakeError>().copied(),
+            Some(HandshakeError::VersionMismatch {
+                local: 5,
+                remote: 4,
+            })
+        );
+
+        ep_a.close().await;
+        ep_b.close().await;
     }
 
     #[test]
     fn room_session_crypto_encrypts_voice_chat_files_and_safety_code() {
         let host_id = [0x11u8; 32];
-        let host_room = RoomSessionCrypto::generate_new(host_id).unwrap();
+        let psk = *random_bytes_32().unwrap();
+        let host_room = RoomSessionCrypto::generate_new(host_id, Some(&psk)).unwrap();
         let peer_room = RoomSessionCrypto::from_material(
             host_room.epoch(),
             host_room.master_key_bytes(),
             host_room.session_salt(),
             host_id,
+            Some(&psk),
             None,
         )
         .unwrap();
@@ -914,7 +1287,7 @@ mod tests {
         assert_eq!(host_room.safety_code(), peer_room.safety_code());
         assert_eq!(host_room.safety_code().len(), 19);
 
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
 
         // Voice encryption roundtrip + tamper check
         let sealed_voice = peer_room.seal_voice(2, 0, 100, 1, b"opus-frame-data").unwrap();
@@ -995,5 +1368,52 @@ mod tests {
         tampered[ENCRYPTED_VOICE_HEADER_LEN] ^= 0xFF;
         assert!(host_room.open_voice_into(&tampered, &mut open_buf).is_err());
         assert!(open_buf.is_empty());
+    }
+
+    #[test]
+    fn room_session_crypto_psk_isolation_and_safety_code_commitment() {
+        let host_id = [0x77u8; 32];
+        let psk_a = *random_bytes_32().unwrap();
+        let psk_b = *random_bytes_32().unwrap();
+
+        let room_a = RoomSessionCrypto::generate_new(host_id, Some(&psk_a)).unwrap();
+        let room_b = RoomSessionCrypto::from_material(
+            room_a.epoch(),
+            room_a.master_key_bytes(),
+            room_a.session_salt(),
+            host_id,
+            Some(&psk_b),
+            None,
+        )
+        .unwrap();
+        let room_none = RoomSessionCrypto::from_material(
+            room_a.epoch(),
+            room_a.master_key_bytes(),
+            room_a.session_salt(),
+            host_id,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Identical master_key & session_salt with different/missing PSK MUST yield distinct Safety Codes
+        assert_ne!(room_a.safety_code(), room_b.safety_code());
+        assert_ne!(room_a.safety_code(), room_none.safety_code());
+        assert_ne!(room_b.safety_code(), room_none.safety_code());
+
+        // Voice isolation
+        let sealed_v = room_a.seal_voice(2, 0, 1, 0, b"secret-voice").unwrap();
+        assert!(room_b.open_voice(&sealed_v).is_err());
+        assert!(room_none.open_voice(&sealed_v).is_err());
+
+        // Chat isolation
+        let sealed_c = room_a.seal_chat_tx(2, "secret chat").unwrap();
+        assert!(room_b.open_chat_tx(2, &sealed_c).is_err());
+        assert!(room_none.open_chat_tx(2, &sealed_c).is_err());
+
+        // File isolation
+        let sealed_f = room_a.seal_file_chunk(9, 0, b"secret file").unwrap();
+        assert!(room_b.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
+        assert!(room_none.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
     }
 }

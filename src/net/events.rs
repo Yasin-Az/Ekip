@@ -88,8 +88,8 @@ pub enum SessionState {
     Connecting,
     Authenticating,
     WaitingForApproval,
-    Hosting { room_code: String, room_name: String },
-    Connected { room_name: String },
+    Hosting { room_code: String },
+    Connected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +125,7 @@ pub enum CueKind {
 pub enum UiCommand {
     StartHost {
         username: String,
-        room_name: String,
-        password: String,
+        room_key: Option<String>,
         custom_relay_url: Option<String>,
         muted: bool,
         deafened: bool,
@@ -137,7 +136,7 @@ pub enum UiCommand {
     JoinRoom {
         username: String,
         room_code: String,
-        password: Option<String>,
+        room_key: Option<String>,
         custom_relay_url: Option<String>,
         muted: bool,
         deafened: bool,
@@ -213,7 +212,7 @@ pub enum AppEvent {
     AuthRejected { reason: String },
     NetworkError { message: String },
     SavedRoomSuccess {
-        room_name: String,
+        host_name: String,
         room_code: String,
     },
     AccessListsUpdated {
@@ -264,6 +263,9 @@ pub enum AppEvent {
         request_id: u64,
     },
     SafetyCodeUpdated(Option<String>),
+    RoomSecurityModeChanged {
+        room_key_active: bool,
+    },
     RoomLockChanged(bool),
     RequireApprovalChanged(bool),
     HostMigrated {

@@ -21,8 +21,8 @@ use crate::net::events::{
 };
 use crate::net::ProcessCpuSampler;
 use crate::protocol::auth::{
-    derive_room_psk, generate_challenge, generate_salt, verify_auth_proof, AuthRateLimiter,
-    ChatRateDecision, ChatRateLimiter,
+    generate_challenge, parse_room_key, verify_auth_proof, AuthRateLimiter, ChatRateDecision,
+    ChatRateLimiter,
 };
 use crate::protocol::crypto::{
     perform_link_handshake, LinkRx, LinkTx, RoomSessionCrypto, AEAD_TAG_LEN,
@@ -49,11 +49,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(6);
 const KNOCK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_FAIL_DELAY: Duration = Duration::from_millis(300);
 
-#[derive(Clone)]
 pub struct HostMigrationSeed {
-    pub room_salt: [u8; 16],
-    pub room_psk: [u8; 32],
-    pub password_required: bool,
+    pub room_psk: Option<Zeroizing<[u8; 32]>>,
+    pub room_key_required: bool,
     pub room_locked: bool,
     pub require_approval: bool,
     pub next_peer_id: PeerId,
@@ -65,8 +63,10 @@ pub struct HostMigrationSeed {
 
 impl Drop for HostMigrationSeed {
     fn drop(&mut self) {
-        self.room_salt.zeroize();
-        self.room_psk.zeroize();
+        if let Some(psk) = &mut self.room_psk {
+            psk.zeroize();
+        }
+        self.room_psk = None;
     }
 }
 
@@ -104,8 +104,7 @@ struct PendingKnock {
 
 pub struct HostLaunchParams {
     pub username: String,
-    pub room_name: String,
-    pub password: String,
+    pub room_key: Option<String>,
     pub custom_relay_url: Option<String>,
     pub initial_muted: bool,
     pub initial_deafened: bool,
@@ -159,7 +158,6 @@ struct ConnectedPeer {
 }
 
 struct RoomState {
-    room_name: String,
     host_info: PeerInfo,
     peers: HashMap<PeerId, ConnectedPeer>,
     next_peer_id: PeerId,
@@ -206,29 +204,39 @@ pub async fn run_host_session(
     let migration_seed = params.migration_seed;
     let is_migrated_host = migration_seed.is_some();
 
-    // Derive Argon2id PSK in blocking pool concurrently with iroh Endpoint bind,
-    // zeroizing the password string immediately afterwards (or reuse migrated room PSK).
-    let (room_salt, password_required, psk_override) = if let Some(seed) = &migration_seed {
-        (
-            seed.room_salt,
-            seed.password_required,
-            Some(Zeroizing::new(seed.room_psk)),
-        )
-    } else {
-        (generate_salt(), !params.password.is_empty(), None)
-    };
-    let mut password = params.password;
-    let psk_fut = tokio::task::spawn_blocking(move || {
-        let res = if let Some(existing_psk) = psk_override {
-            Ok(existing_psk)
-        } else if password.is_empty() {
-            Ok(Zeroizing::new([0u8; 32]))
+    // Parse optional 256-bit out-of-band Room Key (or reuse migrated local RAM key — never sent on the wire).
+    let (room_key_required, room_psk): (bool, Option<Zeroizing<[u8; 32]>>) =
+        if let Some(seed) = &migration_seed {
+            if seed.room_key_required && seed.room_psk.is_none() {
+                emit(AppEvent::NetworkError {
+                    message: "Missing local 256-bit Room Key during host migration.".into(),
+                });
+                emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                return;
+            }
+            (seed.room_key_required, seed.room_psk.clone())
+        } else if let Some(mut raw_key) = params.room_key {
+            let trimmed_empty = raw_key.trim().is_empty();
+            let parsed_res = if trimmed_empty {
+                Ok(None)
+            } else {
+                parse_room_key(&raw_key).map(Some)
+            };
+            raw_key.zeroize();
+            match parsed_res {
+                Ok(Some(psk)) => (true, Some(psk)),
+                Ok(None) => (false, None),
+                Err(e) => {
+                    emit(AppEvent::NetworkError {
+                        message: format!("{e}"),
+                    });
+                    emit(AppEvent::SessionChanged(SessionState::Disconnected));
+                    return;
+                }
+            }
         } else {
-            derive_room_psk(&password, &room_salt)
+            (false, None)
         };
-        password.zeroize();
-        res
-    });
 
     let custom_relay_parsed = params
         .custom_relay_url
@@ -246,31 +254,10 @@ pub async fn run_host_session(
     };
 
     let existing_ep = params.existing_endpoint;
-    let ep_fut = async move {
-        if let Some(ep) = existing_ep {
-            Ok(ep)
-        } else {
-            build_ekip_endpoint(params.secret_key, profile).await
-        }
-    };
-    let (psk_res, ep_res) = tokio::join!(psk_fut, ep_fut);
-
-    let room_psk = match psk_res {
-        Ok(Ok(psk)) => psk,
-        Ok(Err(e)) => {
-            emit(AppEvent::NetworkError {
-                message: format!("Key derivation error: {e}"),
-            });
-            emit(AppEvent::SessionChanged(SessionState::Disconnected));
-            return;
-        }
-        Err(e) => {
-            emit(AppEvent::NetworkError {
-                message: format!("Key derivation task failed: {e}"),
-            });
-            emit(AppEvent::SessionChanged(SessionState::Disconnected));
-            return;
-        }
+    let ep_res = if let Some(ep) = existing_ep {
+        Ok(ep)
+    } else {
+        build_ekip_endpoint(params.secret_key, profile).await
     };
 
     let ep = match ep_res {
@@ -285,7 +272,10 @@ pub async fn run_host_session(
     };
 
     let host_endpoint_bytes = *ep.id().as_bytes();
-    let initial_room_crypto = match RoomSessionCrypto::generate_new(host_endpoint_bytes) {
+    let initial_room_crypto = match RoomSessionCrypto::generate_new(
+        host_endpoint_bytes,
+        room_psk.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             emit(AppEvent::NetworkError {
@@ -309,11 +299,6 @@ pub async fn run_host_session(
         let _ = tx.send(addr);
     }
     let clean_username = sanitize_username(&params.username);
-    let clean_room_name = if params.room_name.trim().is_empty() {
-        "Ekip Squad".to_string()
-    } else {
-        params.room_name.trim().chars().take(32).collect()
-    };
 
     let (local_relay_hint, local_direct_addrs) = collect_local_endpoint_hints(&ep);
     let initial_room_locked = migration_seed.as_ref().is_some_and(|s| s.room_locked);
@@ -340,7 +325,6 @@ pub async fn run_host_session(
     };
 
     let state = Arc::new(RwLock::new(RoomState {
-        room_name: clean_room_name.clone(),
         host_info,
         peers: HashMap::new(),
         next_peer_id: initial_next_peer_id,
@@ -384,7 +368,6 @@ pub async fn run_host_session(
 
     emit(AppEvent::SessionChanged(SessionState::Hosting {
         room_code: room_code.clone(),
-        room_name: clean_room_name,
     }));
     if is_migrated_host {
         emit(AppEvent::HostMigrated {
@@ -393,6 +376,9 @@ pub async fn run_host_session(
             local_promoted: true,
         });
     }
+    emit(AppEvent::RoomSecurityModeChanged {
+        room_key_active: room_key_required,
+    });
     emit(AppEvent::SafetyCodeUpdated(Some(initial_safety_code)));
     emit(AppEvent::RoomLockChanged(initial_room_locked));
     emit(AppEvent::RequireApprovalChanged(initial_require_approval));
@@ -472,7 +458,6 @@ pub async fn run_host_session(
         let session_admitted = session_admitted.clone();
         let room_locked = room_locked.clone();
         let require_approval = require_approval.clone();
-        let room_psk_for_actions = Zeroizing::new(*room_psk);
         let room_crypto = room_crypto.clone();
         let pending_knocks = pending_knocks.clone();
         let next_msg_id = next_msg_id.clone();
@@ -623,9 +608,7 @@ pub async fn run_host_session(
                                     };
 
                                     let snapshot = build_migration_snapshot(
-                                        room_salt,
-                                        *room_psk_for_actions,
-                                        password_required,
+                                        room_key_required,
                                         require_approval.load(Ordering::Acquire),
                                         room_locked.load(Ordering::Acquire),
                                         &state,
@@ -675,9 +658,7 @@ pub async fn run_host_session(
                                         }
                                     }
                                     let snapshot = build_migration_snapshot(
-                                        room_salt,
-                                        *room_psk_for_actions,
-                                        password_required,
+                                        room_key_required,
                                         require_approval.load(Ordering::Acquire),
                                         locked,
                                         &state,
@@ -710,9 +691,7 @@ pub async fn run_host_session(
                                 let prev = require_approval.swap(enabled, Ordering::SeqCst);
                                 if prev != enabled {
                                     let snapshot = build_migration_snapshot(
-                                        room_salt,
-                                        *room_psk_for_actions,
-                                        password_required,
+                                        room_key_required,
                                         enabled,
                                         room_locked.load(Ordering::Acquire),
                                         &state,
@@ -748,9 +727,7 @@ pub async fn run_host_session(
                                     acc.banned = banned;
                                 }
                                 let snapshot = build_migration_snapshot(
-                                    room_salt,
-                                    *room_psk_for_actions,
-                                    password_required,
+                                    room_key_required,
                                     require_approval.load(Ordering::Acquire),
                                     room_locked.load(Ordering::Acquire),
                                     &state,
@@ -978,7 +955,7 @@ pub async fn run_host_session(
                     continue;
                 };
 
-                let room_psk_copy = Zeroizing::new(*room_psk);
+                let room_psk_copy = room_psk.clone();
                 let state = state.clone();
                 let access = access.clone();
                 let session_kicked = session_kicked.clone();
@@ -1001,9 +978,8 @@ pub async fn run_host_session(
                     if let Err(err) = handle_incoming_peer(
                         incoming,
                         permit,
-                        room_salt,
                         room_psk_copy,
-                        password_required,
+                        room_key_required,
                         host_endpoint_bytes,
                         state,
                         access,
@@ -1054,6 +1030,9 @@ pub async fn run_host_session(
     }
     room_crypto.write().await.zeroize();
     emit(AppEvent::SafetyCodeUpdated(None));
+    emit(AppEvent::RoomSecurityModeChanged {
+        room_key_active: false,
+    });
     ep.close().await;
     emit(AppEvent::SessionChanged(SessionState::Disconnected));
 }
@@ -1066,7 +1045,7 @@ enum AuthBranchResult {
         relay_url: Option<String>,
         direct_addrs: Vec<String>,
     },
-    PasswordCheck {
+    RoomKeyCheck {
         challenge: [u8; 32],
         proof: [u8; 32],
         username: String,
@@ -1091,9 +1070,8 @@ enum AuthBranchResult {
 async fn handle_incoming_peer(
     incoming: iroh::endpoint::Incoming,
     permit: tokio::sync::OwnedSemaphorePermit,
-    room_salt: [u8; 16],
-    room_psk: Zeroizing<[u8; 32]>,
-    password_required: bool,
+    room_psk: Option<Zeroizing<[u8; 32]>>,
+    room_key_required: bool,
     host_endpoint_bytes: [u8; 32],
     state: Arc<RwLock<RoomState>>,
     access: Arc<RwLock<AccessList>>,
@@ -1120,7 +1098,7 @@ async fn handle_incoming_peer(
         let (mut send_stream, mut recv_stream) =
             conn.open_bi().await.context("open control stream")?;
 
-        // Ephemeral X25519 + ChaCha20-Poly1305 link handshake + binary protocol_version validation
+        // Always-on Hybrid Post-Quantum X25519 + ML-KEM-768 link handshake + immediate v5 check
         let mut cipher = perform_link_handshake(
             true,
             &host_endpoint_bytes,
@@ -1185,50 +1163,16 @@ async fn handle_incoming_peer(
             return Ok((conn, send_stream, recv_stream, cipher, client_id, AuthBranchResult::RejectedEarly));
         }
 
-        let approval_needed = require_approval.load(Ordering::Acquire) && !is_session_admitted;
-
-        if is_session_admitted || (is_trusted && !approval_needed) {
+        if room_key_required {
+            // Case A: Room Key mode — ALWAYS send AuthChallenge first (even for trusted or
+            // session-admitted peers) because every member MUST hold the 256-bit PSK locally.
+            let needs_approval =
+                require_approval.load(Ordering::Acquire) && !is_trusted && !is_session_admitted;
+            let challenge = generate_challenge()?;
             write_encrypted_control_message(
                 &mut send_stream,
                 &mut cipher.tx,
-                &ControlMessage::TrustedPrompt,
-            )
-            .await?;
-            let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
-                .await?
-                .context("EOF waiting for TrustedJoin")?;
-            match resp {
-                ControlMessage::TrustedJoin {
-                    username,
-                    muted,
-                    deafened,
-                    relay_url,
-                    direct_addrs,
-                } => Ok((
-                    conn,
-                    send_stream,
-                    recv_stream,
-                    cipher,
-                    client_id,
-                    AuthBranchResult::AdmittedDirectly {
-                        username,
-                        muted,
-                        deafened,
-                        relay_url,
-                        direct_addrs,
-                    },
-                )),
-                _ => bail!("expected TrustedJoin from trusted peer"),
-            }
-        } else if password_required {
-            let challenge = generate_challenge();
-            write_encrypted_control_message(
-                &mut send_stream,
-                &mut cipher.tx,
-                &ControlMessage::AuthChallenge {
-                    room_salt,
-                    challenge,
-                },
+                &ControlMessage::AuthChallenge { challenge },
             )
             .await?;
 
@@ -1250,7 +1194,7 @@ async fn handle_incoming_peer(
                     recv_stream,
                     cipher,
                     client_id,
-                    AuthBranchResult::PasswordCheck {
+                    AuthBranchResult::RoomKeyCheck {
                         challenge,
                         proof,
                         username,
@@ -1258,79 +1202,119 @@ async fn handle_incoming_peer(
                         deafened,
                         relay_url,
                         direct_addrs,
-                        needs_approval: approval_needed,
+                        needs_approval,
                     },
                 )),
+                ControlMessage::Disconnect => {
+                    bail!("peer disconnected without providing required Room Key")
+                }
                 _ => bail!("expected AuthResponse"),
             }
-        } else if approval_needed {
-            write_encrypted_control_message(
-                &mut send_stream,
-                &mut cipher.tx,
-                &ControlMessage::KnockPrompt,
-            )
-            .await?;
-            let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
-                .await?
-                .context("EOF before KnockRequest")?;
-
-            match resp {
-                ControlMessage::KnockRequest {
-                    username,
-                    muted,
-                    deafened,
-                    relay_url,
-                    direct_addrs,
-                } => Ok((
-                    conn,
-                    send_stream,
-                    recv_stream,
-                    cipher,
-                    client_id,
-                    AuthBranchResult::KnockPending {
-                        username,
-                        muted,
-                        deafened,
-                        relay_url,
-                        direct_addrs,
-                        notify_waiting: false,
-                    },
-                )),
-                _ => bail!("expected KnockRequest"),
-            }
         } else {
-            write_encrypted_control_message(
-                &mut send_stream,
-                &mut cipher.tx,
-                &ControlMessage::DirectPrompt,
-            )
-            .await?;
-            let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
-                .await?
-                .context("EOF before DirectJoin")?;
-
-            match resp {
-                ControlMessage::DirectJoin {
-                    username,
-                    muted,
-                    deafened,
-                    relay_url,
-                    direct_addrs,
-                } => Ok((
-                    conn,
-                    send_stream,
-                    recv_stream,
-                    cipher,
-                    client_id,
-                    AuthBranchResult::AdmittedDirectly {
+            // Case B: Host Approval mode — trusted/admitted rejoin directly; untrusted wait for approval.
+            let approval_needed = require_approval.load(Ordering::Acquire) && !is_session_admitted;
+            if is_session_admitted || (is_trusted && !approval_needed) {
+                write_encrypted_control_message(
+                    &mut send_stream,
+                    &mut cipher.tx,
+                    &ControlMessage::TrustedPrompt,
+                )
+                .await?;
+                let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
+                    .await?
+                    .context("EOF waiting for TrustedJoin")?;
+                match resp {
+                    ControlMessage::TrustedJoin {
                         username,
                         muted,
                         deafened,
                         relay_url,
                         direct_addrs,
-                    },
-                )),
-                _ => bail!("expected DirectJoin"),
+                    } => Ok((
+                        conn,
+                        send_stream,
+                        recv_stream,
+                        cipher,
+                        client_id,
+                        AuthBranchResult::AdmittedDirectly {
+                            username,
+                            muted,
+                            deafened,
+                            relay_url,
+                            direct_addrs,
+                        },
+                    )),
+                    _ => bail!("expected TrustedJoin from trusted peer"),
+                }
+            } else if approval_needed {
+                write_encrypted_control_message(
+                    &mut send_stream,
+                    &mut cipher.tx,
+                    &ControlMessage::KnockPrompt,
+                )
+                .await?;
+                let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
+                    .await?
+                    .context("EOF before KnockRequest")?;
+
+                match resp {
+                    ControlMessage::KnockRequest {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
+                    } => Ok((
+                        conn,
+                        send_stream,
+                        recv_stream,
+                        cipher,
+                        client_id,
+                        AuthBranchResult::KnockPending {
+                            username,
+                            muted,
+                            deafened,
+                            relay_url,
+                            direct_addrs,
+                            notify_waiting: false,
+                        },
+                    )),
+                    _ => bail!("expected KnockRequest"),
+                }
+            } else {
+                write_encrypted_control_message(
+                    &mut send_stream,
+                    &mut cipher.tx,
+                    &ControlMessage::DirectPrompt,
+                )
+                .await?;
+                let resp = read_encrypted_control_message(&mut recv_stream, &mut cipher.rx)
+                    .await?
+                    .context("EOF before DirectJoin")?;
+
+                match resp {
+                    ControlMessage::DirectJoin {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
+                    } => Ok((
+                        conn,
+                        send_stream,
+                        recv_stream,
+                        cipher,
+                        client_id,
+                        AuthBranchResult::AdmittedDirectly {
+                            username,
+                            muted,
+                            deafened,
+                            relay_url,
+                            direct_addrs,
+                        },
+                    )),
+                    _ => bail!("expected DirectJoin"),
+                }
             }
         }
     })
@@ -1369,7 +1353,7 @@ async fn handle_incoming_peer(
             info!("Admitted peer {} directly", client_id.fmt_short());
             Ok((username, muted, deafened, relay_url, direct_addrs))
         }
-        AuthBranchResult::PasswordCheck {
+        AuthBranchResult::RoomKeyCheck {
             challenge,
             proof,
             username,
@@ -1380,24 +1364,27 @@ async fn handle_incoming_peer(
             needs_approval,
         } => {
             let client_id_str = client_id.to_string();
-            if !verify_auth_proof(
-                &room_psk,
-                &challenge,
-                &host_endpoint_bytes,
-                client_id.as_bytes(),
-                &proof,
-            ) {
+            let valid = room_psk.as_deref().is_some_and(|psk| {
+                verify_auth_proof(
+                    psk,
+                    &challenge,
+                    &host_endpoint_bytes,
+                    client_id.as_bytes(),
+                    &proof,
+                )
+            });
+            if !valid {
                 let cooldown = auth_rate_limiter
                     .write()
                     .await
                     .record_failure(&client_id_str, Instant::now());
                 let msg = if cooldown >= Duration::from_secs(60) {
                     format!(
-                        "Invalid password — too many failed tries, blocked for {}s",
+                        "Invalid Room Key — too many failed tries, blocked for {}s",
                         cooldown.as_secs()
                     )
                 } else {
-                    "Invalid password".to_string()
+                    "Invalid Room Key".to_string()
                 };
                 let _ = write_encrypted_control_message(
                     &mut send_stream,
@@ -1407,8 +1394,8 @@ async fn handle_incoming_peer(
                 .await;
                 let _ = send_stream.finish();
                 tokio::time::sleep(AUTH_FAIL_DELAY).await;
-                conn.close(1u32.into(), b"invalid password");
-                bail!("rejected peer {} (invalid password)", client_id.fmt_short());
+                conn.close(1u32.into(), b"invalid room key");
+                bail!("rejected peer {} (invalid Room Key)", client_id.fmt_short());
             }
 
             auth_rate_limiter.write().await.record_success(&client_id_str);
@@ -1636,7 +1623,7 @@ async fn handle_incoming_peer(
         remove_peer_and_broadcast(old_pid, LeaveReason::Quit, &state, &emit).await;
     }
 
-    let (peer_id, peer_info, room_name, roster, existing_txs) = {
+    let (peer_id, peer_info, roster, existing_txs) = {
         let mut guard = state.write().await;
         if guard.peers.len() + 1 >= MAX_ROOM_PEERS {
             drop(guard);
@@ -1690,14 +1677,11 @@ async fn handle_incoming_peer(
         );
 
         let roster = guard.roster_vec();
-        let room_name = guard.room_name.clone();
-        (pid, info, room_name, roster, existing_txs)
+        (pid, info, roster, existing_txs)
     };
 
     let migration_snapshot = build_migration_snapshot(
-        room_salt,
-        *room_psk,
-        password_required,
+        room_key_required,
         require_approval.load(Ordering::Acquire),
         room_locked.load(Ordering::Acquire),
         &state,
@@ -1716,7 +1700,6 @@ async fn handle_incoming_peer(
         &mut cipher.tx,
         &ControlMessage::JoinAccept {
             your_peer_id: peer_id,
-            room_name,
             roster,
             key_epoch,
             room_master_key: *room_master_key,
@@ -2276,18 +2259,16 @@ async fn remove_peer_and_broadcast(
 
 #[allow(clippy::too_many_arguments)]
 async fn build_migration_snapshot(
-    room_salt: [u8; 16],
-    room_psk: [u8; 32],
-    password_required: bool,
+    room_key_required: bool,
     require_approval: bool,
     room_locked: bool,
     state: &Arc<RwLock<RoomState>>,
     session_admitted: &Arc<RwLock<HashSet<String>>>,
     access: &Arc<RwLock<AccessList>>,
 ) -> MigrationSnapshot {
-    let (room_name, next_peer_id, next_join_order) = {
+    let (next_peer_id, next_join_order) = {
         let g = state.read().await;
-        (g.room_name.clone(), g.next_peer_id, g.next_join_order)
+        (g.next_peer_id, g.next_join_order)
     };
     let admitted: Vec<String> = session_admitted.read().await.iter().cloned().collect();
     let (trusted_peers, banned_peers) = {
@@ -2304,10 +2285,7 @@ async fn build_migration_snapshot(
         )
     };
     MigrationSnapshot {
-        room_name,
-        room_salt,
-        room_psk,
-        password_required,
+        room_key_required,
         require_approval,
         room_locked,
         next_peer_id,
