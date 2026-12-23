@@ -19,7 +19,7 @@ use crate::net::events::{
     AppEvent, AttachmentKind, ChatEntry, KnockDecision, NetworkMetrics, PathKind, PeerDisplay,
     SessionState,
 };
-use crate::net::ProcessCpuSampler;
+use crate::net::{AudioBackendSink, ProcessCpuSampler};
 use crate::protocol::auth::{
     generate_challenge, parse_room_key, verify_auth_proof, AuthRateLimiter, ChatRateDecision,
     ChatRateLimiter,
@@ -35,7 +35,7 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    MigrationSnapshot, VoiceDatagram, FLAG_WHISPER, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, VoiceDatagram, FLAG_DUMMY, FLAG_WHISPER, MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::format_room_code;
 use crate::protocol::types::{
@@ -106,6 +106,7 @@ pub struct HostLaunchParams {
     pub username: String,
     pub room_key: Option<String>,
     pub custom_relay_url: Option<String>,
+    pub relay_only: bool,
     pub initial_muted: bool,
     pub initial_deafened: bool,
     pub secret_key: SecretKey,
@@ -116,6 +117,7 @@ pub struct HostLaunchParams {
     pub banned_peers: Vec<BannedPeer>,
     pub migration_seed: Option<HostMigrationSeed>,
     pub existing_endpoint: Option<iroh::Endpoint>,
+    pub voice_pad_sink: Option<Arc<dyn AudioBackendSink>>,
 }
 
 struct AccessList {
@@ -250,6 +252,7 @@ pub async fn run_host_session(
     } else {
         EndpointProfile::Production {
             custom_relay_url: params.custom_relay_url.clone(),
+            relay_only: params.relay_only,
         }
     };
 
@@ -300,7 +303,10 @@ pub async fn run_host_session(
     }
     let clean_username = sanitize_username(&params.username);
 
-    let (local_relay_hint, local_direct_addrs) = collect_local_endpoint_hints(&ep);
+    let (local_relay_hint, mut local_direct_addrs) = collect_local_endpoint_hints(&ep);
+    if params.relay_only {
+        local_direct_addrs.clear();
+    }
     let initial_room_locked = migration_seed.as_ref().is_some_and(|s| s.room_locked);
     let initial_require_approval = migration_seed
         .as_ref()
@@ -401,6 +407,7 @@ pub async fn run_host_session(
         let state = state.clone();
         let room_crypto = room_crypto.clone();
         let voice_pkts_sec = voice_pkts_sec.clone();
+        let voice_pad_sink = params.voice_pad_sink.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut seal_scratch = Vec::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
@@ -410,14 +417,18 @@ pub async fn run_host_session(
                     maybe_raw = voice_out_rx.recv() => {
                         let Some(raw) = maybe_raw else { break; };
                         let Ok(dg) = VoiceDatagram::decode_bytes(raw) else { continue; };
+                        let pad_bucket = voice_pad_sink
+                            .as_ref()
+                            .map_or(0, |s| s.voice_pad_bucket());
                         let seal_res = {
                             let rc = room_crypto.read().await;
-                            rc.seal_voice_into(
+                            rc.seal_voice_padded_into(
                                 HOST_PEER_ID,
                                 dg.target_peer_id,
                                 dg.audio_seq,
                                 dg.flags,
                                 &dg.opus_data,
+                                pad_bucket,
                                 &mut seal_scratch,
                             )
                         };
@@ -442,6 +453,59 @@ pub async fn run_host_session(
                             }
                             if sent_any {
                                 voice_pkts_sec.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Task: periodic silent session rekeying every 10 minutes for continuous forward secrecy.
+    {
+        const PERIODIC_REKEY_INTERVAL: Duration = Duration::from_secs(600);
+        let state = state.clone();
+        let room_crypto = room_crypto.clone();
+        let emit = emit.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(PERIODIC_REKEY_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                            let guard = state.read().await;
+                            if guard.peers.is_empty() {
+                                continue;
+                            }
+                            guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                        };
+                        let rekey_msg_opt = {
+                            let mut rc = room_crypto.write().await;
+                            match rc.rekey_next_epoch() {
+                                Ok(next_rc) => {
+                                    let msg = ControlMessage::SessionRekey {
+                                        key_epoch: next_rc.epoch(),
+                                        master_key: *next_rc.master_key_bytes(),
+                                        session_salt: next_rc.session_salt(),
+                                    };
+                                    let new_code = next_rc.safety_code().to_string();
+                                    *rc = next_rc;
+                                    emit(AppEvent::SafetyCodeUpdated(Some(new_code)));
+                                    Some(msg)
+                                }
+                                Err(err) => {
+                                    warn!("Periodic session rekey failed: {err:#}");
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(rekey_msg) = rekey_msg_opt {
+                            for tx in txs {
+                                let _ = tx.try_send(rekey_msg.clone());
                             }
                         }
                     }
@@ -1787,9 +1851,10 @@ async fn handle_incoming_peer(
                                     open_scratch.clear();
                                     continue;
                                 }
+                                let is_dummy = (flags & FLAG_DUMMY) != 0;
                                 voice_pkts_sec.fetch_add(1, Ordering::Relaxed);
                                 if target_peer_id == 0 {
-                                    if !host_deafened.load(Ordering::Relaxed) {
+                                    if !is_dummy && !host_deafened.load(Ordering::Relaxed) {
                                         if let Ok(local_dg) = VoiceDatagram::encode_parts_into(
                                             sid,
                                             0,
@@ -1803,6 +1868,8 @@ async fn handle_incoming_peer(
                                     }
                                     open_scratch.zeroize();
                                     open_scratch.clear();
+                                    // Always forward raw encrypted datagrams (including dummies) to
+                                    // preserve constant-rate egress for masked senders.
                                     let guard = state.read().await;
                                     for (other_id, other) in &guard.peers {
                                         if *other_id != peer_id && !other.info.deafened {
@@ -1810,7 +1877,7 @@ async fn handle_incoming_peer(
                                         }
                                     }
                                 } else if target_peer_id == HOST_PEER_ID {
-                                    if !host_deafened.load(Ordering::Relaxed) {
+                                    if !is_dummy && !host_deafened.load(Ordering::Relaxed) {
                                         if let Ok(local_dg) = VoiceDatagram::encode_parts_into(
                                             sid,
                                             HOST_PEER_ID,

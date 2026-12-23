@@ -14,18 +14,22 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 ## Core Features
 
 ### Voice & Spatial Audio Engine
-- **48 kHz Opus + RNNoise Pipeline:** Low-latency voice engine with an 80 Hz high-pass filter, persistent RNNoise (`nnnoiseless`) denoising, per-sample smooth AGC (up to `+20 dB`), soft `-1 dBFS` limiting, and adaptive per-peer jitter buffers.
+- **48 kHz Opus + In-Band FEC + RNNoise Pipeline:** Low-latency voice engine with **Opus In-Band FEC** (recovers dropped packets from the next frame on unstable connections), DTX in standard mode, an 80 Hz high-pass filter, persistent RNNoise (`nnnoiseless`) denoising, per-sample smooth AGC (up to `+20 dB`), soft `-1 dBFS` limiting, and adaptive per-peer jitter buffers.
 - **Quiet Mic Boost (Raw Mode):** Built for low-output headsets and quiet microphones. One toggle bypasses noise suppression, AGC, and the voice gate (forcing Always Open) while unlocking smooth amplification up to `+30 dB` (~3160%) with a safety limiter intact. Multi-channel capture also auto-compensates single-active-channel stereo mics to avoid `-6 dB` downmix loss.
 - **Push-to-Whisper (Private In-Room Voice):** Hold a hotkey or click-and-hold a peer in the sidebar to talk privately to one person inside a group room. Whisper targets are authenticated inside the AEAD voice header, routed strictly to the recipient, and smoothly duck background room audio (~15 ms attack / ~200 ms release).
 - **Spatial Audio (2D Stereo Positioning):** Deterministic left-to-right seating across room members (`Off`, `Natural`, `Wide`) using center-matched equal-power panning, smooth pan slewing, and subtle fractional Interaural Time Delay (ITD).
 - **Per-Peer RX Voice Enhancement:** Listener-side cleanup toggle for any individual peer with a noisy or muddy mic. Lazily allocates a dedicated RNNoise denoiser, 90 Hz Butterworth HPF, +3.5 dB 3 kHz presence EQ, and auto-leveler only while active — zero overhead when off.
 - **On-Demand Microphone Capture:** The microphone device stays completely closed on the Login screen and releases automatically when you leave a room (opening only while inside a room or running Mic Test in Settings).
 
-### Post-Quantum Privacy & End-to-End Encryption (`Protocol v5`)
+### Post-Quantum Privacy & End-to-End Encryption (`Protocol v6`)
 - **Always-On Hybrid Post-Quantum Handshake:** Every peer connection uses an ephemeral **X25519 + ML-KEM-768 (FIPS 203)** hybrid key exchange + `HKDF-SHA256` transcript-bound link keys, with `ChaCha20-Poly1305` AEAD and domain-separated session keys (`media-voice`, `media-chat`, `media-file`).
 - **Two Clean Access Modes (No Weak Passwords):**
   - **Host Approval (Default):** Joining peers wait outside with zero encryption keys, chat history, or audio until the host explicitly accepts them.
   - **256-Bit Out-of-Band Room Key (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
+- **Continuous Forward Secrecy (Auto-Rekeying):** Active rooms automatically rotate session keys every 10 minutes in the background without interrupting voice or spamming chat.
+- **Traffic Masking & IP Privacy (Optional):**
+  - **Traffic Masking (Constant-Rate):** Locks Opus to CBR, pads voice payloads to fixed buckets, emits encrypted dummy cover packets at 50 Hz during silence/mute, and hides talkspurt/dummy flags inside the encrypted payload. Chat messages are always padded to 256-byte multiples.
+  - **Hide IP (Relay-Only):** Disables direct IP/UDP transports and strips direct addresses from control frames so your IP is hidden from the Host and peers.
 - **Session Safety Code & Live Security Badge:** Every room displays a verifiable Safety Code alongside a **`PQ`** or **`PQ+PSK`** indicator in the chat header to verify session integrity out-of-band.
 - **Room Controls & Memory Hygiene:** Constant-time `BLAKE3` auth verification with rate limiting, **Lock** and **Kick/Ban** with instant session rekeying, fallible OS CSPRNG handling, monotonic voice nonce overflow guards, and `zeroize` scrubbing on disconnect or exit.
 
@@ -34,19 +38,20 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 ### Reliability & Everyday UX
 - **Automatic Host Migration:** If the host leaves or drops offline, the oldest remaining peer deterministically takes over as host, room locks, ban lists, and local Room Keys persist seamlessly, peers reconnect automatically in the background, and the `EkipID` updates for new invites.
 - **Streamlined Ephemeral Rooms:** No unnecessary room names — just pick your display name, choose an access mode, and share your `EkipID` (or scannable QR code). Brief drops preserve chat history and auto-reconnect with exponential backoff.
-- **Desktop Polish & Persian/RTL Support:** Custom taskbar-friendly borderless window, `Segoe UI Semibold` typography, crisp vector icons, 4 themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`), drag-and-drop / `Ctrl+V` encrypted image & file sharing, and cached Persian/RTL text shaping.
-- **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with `SHA-256` verification against `SHA256SUMS.txt` and atomic self-replacement on Windows.
+- **Desktop Polish & Persian/RTL Support:** Custom taskbar-friendly borderless window, `Segoe UI Semibold` typography, crisp vector icons, 4 themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`), drag-and-drop / `Ctrl+V` encrypted image & file sharing, safe clickable `http(s)://` links in chat, non-intrusive taskbar flash alerts for background messages/knocks, and cached Persian/RTL text shaping.
+- **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with `SHA-256` verification against `SHA256SUMS.txt`, atomic self-replacement on Windows, and monorepo-aware release filtering (automatically skips non-Windows/mobile-only releases).
 
 ---
 
-## Engineering & Optimization Snapshot (`v1.7.0`)
+## Engineering & Optimization Snapshot (`v1.8.0`)
 
 | Area | Optimization | Outcome |
 | :--- | :--- | :--- |
-| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v5`) + optional 256-bit out-of-band PSK, reusing existing `ml-kem` crate and removing `argon2` | Post-quantum forward secrecy with **no bloat** (~19.6 MB single `.exe`) |
+| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v6`) + optional 256-bit out-of-band PSK + 10-minute automatic session rekeying | Continuous post-quantum forward secrecy with **no bloat** (~19.6 MB single `.exe`) |
+| **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
-| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **80+ offline unit & integration tests** |
+| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **90+ offline unit & integration tests** |
 | **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`) | Stable RAM/VRAM across long sessions |
 
 ---

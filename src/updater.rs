@@ -393,10 +393,13 @@ pub fn select_update_from_releases_json(
 
     let highest = releases
         .into_iter()
-        .filter(|r| !r.draft)
+        .filter(|r| !r.draft && !r.prerelease)
         .filter_map(|r| {
             let parsed = parse_semver_tag(&r.tag_name)?;
-            Some(build_release_info(r, parsed))
+            let info = build_release_info(r, parsed);
+            // Skip Android-only or non-Windows releases that do not ship `Ekip.exe`
+            info.exe_asset.as_ref()?;
+            Some(info)
         })
         .max_by(|a, b| a.version.cmp(&b.version));
 
@@ -437,21 +440,10 @@ fn build_release_info(rel: GitHubRelease, version: Version) -> ReleaseInfo {
         })
         .collect();
 
-    // Locate Windows .exe asset (prefer ones containing "ekip" if multiple exist)
+    // Locate exact Windows `Ekip.exe` asset (case-insensitive) so Android-only releases are skipped.
     let exe_asset = valid_assets
         .iter()
-        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        .max_by_key(|a| {
-            let lower = a.name.to_ascii_lowercase();
-            let mut score = 0u8;
-            if lower.contains("ekip") {
-                score += 2;
-            }
-            if lower.contains("win") || lower.contains("x86_64") || lower.contains("64") {
-                score += 1;
-            }
-            score
-        })
+        .find(|a| a.name.eq_ignore_ascii_case("Ekip.exe"))
         .cloned();
 
     // Locate optional checksum file (SHA256SUMS.txt or *.sha256), preferring exact match if present
@@ -883,9 +875,39 @@ mod tests {
                 "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v9.9.9",
                 "assets": [
                     {
-                        "name": "Ekip-v9.9.9.exe",
-                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v9.9.9/Ekip-v9.9.9.exe",
+                        "name": "Ekip.exe",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v9.9.9/Ekip.exe",
                         "size": 100
+                    }
+                ]
+            },
+            {
+                "tag_name": "v3.0.0",
+                "name": "Android only release",
+                "body": "should be skipped on Windows",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v3.0.0",
+                "assets": [
+                    {
+                        "name": "Ekip-android.apk",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v3.0.0/Ekip-android.apk",
+                        "size": 12000000
+                    }
+                ]
+            },
+            {
+                "tag_name": "v2.5.0-beta.1",
+                "name": "Pre-release",
+                "body": "should be skipped",
+                "draft": false,
+                "prerelease": true,
+                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v2.5.0-beta.1",
+                "assets": [
+                    {
+                        "name": "Ekip.exe",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v2.5.0-beta.1/Ekip.exe",
+                        "size": 24000000
                     }
                 ]
             },
@@ -897,53 +919,53 @@ mod tests {
                 "assets": []
             },
             {
-                "tag_name": "v1.2.0-beta",
-                "name": "Ekip v1.2.0-beta",
+                "tag_name": "v1.8.0",
+                "name": "Ekip v1.8.0",
                 "body": "Old release",
                 "draft": false,
-                "prerelease": true,
-                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v1.2.0-beta",
+                "prerelease": false,
+                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v1.8.0",
                 "assets": [
                     {
-                        "name": "Ekip-v1.2.0-beta.exe",
-                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.2.0-beta/Ekip-v1.2.0-beta.exe",
-                        "size": 24182784
+                        "name": "Ekip.exe",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.8.0/Ekip.exe",
+                        "size": 20000000
                     }
                 ]
             },
             {
-                "tag_name": "v1.3.0-beta",
-                "name": "Ekip v1.3.0-beta",
+                "tag_name": "v1.9.0",
+                "name": "Ekip v1.9.0",
                 "body": "- Feature A\n- Fix B",
                 "draft": false,
-                "prerelease": true,
-                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v1.3.0-beta",
+                "prerelease": false,
+                "html_url": "https://github.com/Yasin-Az/Ekip/releases/tag/v1.9.0",
                 "assets": [
                     {
-                        "name": "Ekip-v1.3.0-beta.exe",
-                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.3.0-beta/Ekip-v1.3.0-beta.exe",
-                        "size": 25000000
+                        "name": "ekip.exe",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.9.0/ekip.exe",
+                        "size": 21000000
                     },
                     {
                         "name": "SHA256SUMS.txt",
-                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.3.0-beta/SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v1.9.0/SHA256SUMS.txt",
                         "size": 128
                     }
                 ]
             }
         ]"#;
 
-        let cur = Version::parse("1.2.1-beta").unwrap();
+        let cur = Version::parse("1.8.0").unwrap();
         let outcome = select_update_from_releases_json(json, &cur).unwrap();
         let UpdateCheckOutcome::UpdateAvailable(rel) = outcome else {
             panic!("expected update available, got {outcome:?}");
         };
-        assert_eq!(rel.tag_name, "v1.3.0-beta");
-        assert_eq!(rel.version, Version::parse("1.3.0-beta").unwrap());
-        assert_eq!(rel.exe_asset.as_ref().unwrap().name, "Ekip-v1.3.0-beta.exe");
+        assert_eq!(rel.tag_name, "v1.9.0");
+        assert_eq!(rel.version, Version::parse("1.9.0").unwrap());
+        assert_eq!(rel.exe_asset.as_ref().unwrap().name, "ekip.exe");
         assert_eq!(rel.checksum_asset.as_ref().unwrap().name, "SHA256SUMS.txt");
 
-        let newer_cur = Version::parse("1.3.0-beta").unwrap();
+        let newer_cur = Version::parse("1.9.0").unwrap();
         assert!(matches!(
             select_update_from_releases_json(json, &newer_cur).unwrap(),
             UpdateCheckOutcome::UpToDate { .. }

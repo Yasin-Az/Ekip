@@ -1795,22 +1795,163 @@ fn render_chat_message_card_with_rect(
         &ts,
         content_w,
         |ui| {
-            let mut job = egui::text::LayoutJob::single_section(
-                shaped_body.clone(),
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(13.0),
-                    color: body_fg,
-                    ..Default::default()
-                },
-            );
-            job.wrap.max_width = content_w;
-            job.halign = if is_rtl { Align::RIGHT } else { Align::LEFT };
-            ui.with_layout(egui::Layout::top_down(body_align), |ui| {
-                ui.set_max_width(content_w);
-                ui.add(egui::Label::new(job).selectable(true).wrap());
-            });
+            let segments = parse_chat_segments(text);
+            let has_url = segments.iter().any(|s| matches!(s, ChatSegment::Url(_)));
+            if !has_url {
+                let mut job = egui::text::LayoutJob::single_section(
+                    shaped_body.clone(),
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(13.0),
+                        color: body_fg,
+                        ..Default::default()
+                    },
+                );
+                job.wrap.max_width = content_w;
+                job.halign = if is_rtl { Align::RIGHT } else { Align::LEFT };
+                ui.with_layout(egui::Layout::top_down(body_align), |ui| {
+                    ui.set_max_width(content_w);
+                    ui.add(egui::Label::new(job).selectable(true).wrap());
+                });
+            } else {
+                ui.with_layout(egui::Layout::top_down(body_align), |ui| {
+                    ui.set_max_width(content_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for seg in segments {
+                            match seg {
+                                ChatSegment::Text(part) => {
+                                    let shaped_part = format_display_text(part);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shaped_part)
+                                                .size(13.0)
+                                                .color(body_fg),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                }
+                                ChatSegment::Url(url) => {
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(url)
+                                                .size(13.0)
+                                                .color(t.accent_text)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if resp
+                                        .clone()
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(url)
+                                        .clicked()
+                                    {
+                                        open_url_safely(url);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            }
         },
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatSegment<'a> {
+    Text(&'a str),
+    Url(&'a str),
+}
+
+pub(crate) fn is_safe_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if host_end == 0 {
+        return false;
+    }
+    !url.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\')
+    })
+}
+
+pub(crate) fn parse_chat_segments(text: &str) -> Vec<ChatSegment<'_>> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rem = &text[cursor..];
+        let next_http = rem.find("http://");
+        let next_https = rem.find("https://");
+        let rel_start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                out.push(ChatSegment::Text(rem));
+                break;
+            }
+        };
+        let abs_start = cursor + rel_start;
+        if abs_start > cursor {
+            out.push(ChatSegment::Text(&text[cursor..abs_start]));
+        }
+        let after = &text[abs_start..];
+        let raw_len = after
+            .find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(after.len());
+        let candidate = &after[..raw_len];
+        let trimmed = candidate.trim_end_matches(['.', ',', ')', '!', '?']);
+        if is_safe_http_url(trimmed) {
+            out.push(ChatSegment::Url(trimmed));
+            cursor = abs_start + trimmed.len();
+        } else {
+            // Not a valid URL — advance past the scheme prefix cleanly as plain text
+            let advance = if after.starts_with("https://") { 8 } else { 7 };
+            out.push(ChatSegment::Text(&text[abs_start..abs_start + advance]));
+            cursor = abs_start + advance;
+        }
+    }
+    out
+}
+
+fn open_url_safely(url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+    }
 }
 
 fn format_local_hhmm(unix_ms: u64) -> String {
@@ -1873,6 +2014,38 @@ fn windows_unix_ms_to_local_hhmm(unix_ms: u64) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::ui::configure_fonts;
+
+    #[test]
+    fn url_extractor_accepts_http_https_trims_punct_and_rejects_unsafe() {
+        let segs = parse_chat_segments("Check https://github.com/Yasin-Az/Ekip, and http://example.com/a)!");
+        assert_eq!(
+            segs,
+            vec![
+                ChatSegment::Text("Check "),
+                ChatSegment::Url("https://github.com/Yasin-Az/Ekip"),
+                ChatSegment::Text(", and "),
+                ChatSegment::Url("http://example.com/a"),
+                ChatSegment::Text(")!"),
+            ]
+        );
+        assert!(is_safe_http_url("https://example.com"));
+        assert!(is_safe_http_url("http://example.com/path?x=1"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("https://bad url.com"));
+        assert!(!is_safe_http_url("https://"));
+
+        // Non-URL Persian text stays intact as a single Text segment
+        let fa = parse_chat_segments("سلام دنیا https://example.com خوبی؟");
+        assert_eq!(
+            fa,
+            vec![
+                ChatSegment::Text("سلام دنیا "),
+                ChatSegment::Url("https://example.com"),
+                ChatSegment::Text(" خوبی؟"),
+            ]
+        );
+    }
 
     #[test]
     fn chat_render_send_english_and_persian_never_blocks() {

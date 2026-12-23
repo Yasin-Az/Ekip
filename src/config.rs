@@ -43,6 +43,15 @@ impl BitratePreset {
             BitratePreset::Studio => "Studio (96 kbps · Fullband)",
         }
     }
+
+    /// Fixed inner plaintext bucket size (in bytes) for constant-rate Traffic Masking.
+    pub fn traffic_masking_bucket(self) -> usize {
+        match self {
+            BitratePreset::Balanced => 112,
+            BitratePreset::High => 200,
+            BitratePreset::Studio => 280,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -220,6 +229,12 @@ impl ThemeId {
 pub struct NetworkConfig {
     /// Blank/None means use iroh's default relays.
     pub custom_relay_url: Option<String>,
+    /// Route all connections exclusively through the relay server so direct IPs are never exposed.
+    #[serde(default)]
+    pub relay_only: bool,
+    /// Send fixed-size padded voice packets continuously at 50 Hz (including dummy packets when silent/muted).
+    #[serde(default)]
+    pub traffic_masking: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -567,6 +582,8 @@ local_muted = false
         assert_eq!(loaded.username, "LegacyUser");
         assert!(!loaded.remember_room_key);
         assert_eq!(loaded.host_access_mode, HostAccessMode::Approval);
+        assert!(!loaded.network.relay_only);
+        assert!(!loaded.network.traffic_masking);
         assert_eq!(loaded.audio.whisper_key, "Left Alt");
         assert_eq!(loaded.audio.spatial_audio, SpatialAudioMode::Off);
         let pref = loaded.peer_prefs.get("node_old").expect("peer pref kept");

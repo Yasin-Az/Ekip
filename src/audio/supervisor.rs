@@ -20,7 +20,7 @@ use crate::audio::spatial::{compute_spatial_pans, PeerSpatialProcessor};
 use crate::config::{AudioConfig, PeerAudioPref, VoiceMode};
 use crate::net::events::{AppEvent, AudioDeviceStatus, CueKind};
 use crate::net::AudioBackendSink;
-use crate::protocol::messages::{VoiceDatagram, FLAG_END_OF_TALKSPURT, FLAG_WHISPER};
+use crate::protocol::messages::{VoiceDatagram, FLAG_DUMMY, FLAG_END_OF_TALKSPURT, FLAG_WHISPER};
 
 // Auto-ducking envelope constants at 48 kHz: ~15 ms attack to 0.55, ~200 ms release back to 1.0
 const DUCK_TARGET_GAIN: f32 = 0.55;
@@ -29,6 +29,8 @@ const DUCK_RELEASE_ALPHA: f32 = 0.0001042;
 
 struct SharedAudioState {
     config: RwLock<AudioConfig>,
+    traffic_masking: AtomicBool,
+    voice_pad_bucket: AtomicU16,
     config_gen: AtomicU64,
     muted: AtomicBool,
     deafened: AtomicBool,
@@ -70,6 +72,8 @@ impl AudioSupervisor {
     ) -> Arc<Self> {
         let shared = Arc::new(SharedAudioState {
             config: RwLock::new(initial_config),
+            traffic_masking: AtomicBool::new(false),
+            voice_pad_bucket: AtomicU16::new(0),
             config_gen: AtomicU64::new(1),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
@@ -159,6 +163,15 @@ impl AudioBackendSink for AudioSupervisor {
     fn on_audio_config(&self, cfg: AudioConfig) {
         let prev = self.shared.config.read().unwrap().clone();
         *self.shared.config.write().unwrap() = cfg.clone();
+        let masking = self.shared.traffic_masking.load(Ordering::Acquire);
+        self.shared.voice_pad_bucket.store(
+            if masking {
+                cfg.bitrate.traffic_masking_bucket() as u16
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
         self.shared.config_gen.fetch_add(1, Ordering::Release);
         if prev.input_device != cfg.input_device {
             self.shared.config_dirty_capture.store(true, Ordering::Release);
@@ -171,6 +184,24 @@ impl AudioBackendSink for AudioSupervisor {
         if prev.spatial_audio != cfg.spatial_audio {
             self.shared.spatial_dirty.store(true, Ordering::Release);
         }
+    }
+
+    fn on_traffic_masking(&self, enabled: bool) {
+        self.shared.traffic_masking.store(enabled, Ordering::Release);
+        let preset = self.shared.config.read().unwrap().bitrate;
+        self.shared.voice_pad_bucket.store(
+            if enabled {
+                preset.traffic_masking_bucket() as u16
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
+        self.shared.config_gen.fetch_add(1, Ordering::Release);
+    }
+
+    fn voice_pad_bucket(&self) -> usize {
+        self.shared.voice_pad_bucket.load(Ordering::Acquire) as usize
     }
 
     fn on_local_mute_state(&self, muted: bool, deafened: bool) {
@@ -400,10 +431,11 @@ fn run_capture_loop(
     egui_ctx: egui::Context,
 ) {
     let mut cached_cfg = shared.config.read().unwrap().clone();
+    let mut current_masking = shared.traffic_masking.load(Ordering::Acquire);
     let mut last_cfg_gen = shared.config_gen.load(Ordering::Acquire);
     let mut pipeline = CapturePipeline::new(cached_cfg.noise_suppression);
     let mut current_bitrate = cached_cfg.bitrate;
-    let mut encoder = match OpusEncoder::new(current_bitrate) {
+    let mut encoder = match OpusEncoder::new_with_mode(current_bitrate, current_masking) {
         Ok(e) => e,
         Err(err) => {
             warn!("Failed to initialize Opus encoder: {:#}", err);
@@ -430,6 +462,8 @@ fn run_capture_loop(
     let mut capture_packets: Vec<CaptureTxPacket> = Vec::with_capacity(12);
     let mut voice_scratch = BytesMut::with_capacity(1024);
     let mut fallback_to_default = false;
+    let mut next_mask_tick = Instant::now();
+    let mut sent_voice_this_tick = false;
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -534,11 +568,17 @@ fn run_capture_loop(
             let gen_now = shared.config_gen.load(Ordering::Acquire);
             if gen_now != last_cfg_gen {
                 cached_cfg = shared.config.read().unwrap().clone();
+                let next_masking = shared.traffic_masking.load(Ordering::Acquire);
                 last_cfg_gen = gen_now;
                 pipeline.set_noise_suppression(cached_cfg.noise_suppression);
                 if cached_cfg.bitrate != current_bitrate {
                     current_bitrate = cached_cfg.bitrate;
                     let _ = encoder.apply_preset(current_bitrate);
+                }
+                if next_masking != current_masking {
+                    current_masking = next_masking;
+                    let _ = encoder.set_traffic_masking(current_masking);
+                    next_mask_tick = Instant::now();
                 }
             }
 
@@ -688,7 +728,9 @@ fn run_capture_loop(
                                         &opus_out[..len],
                                         &mut voice_scratch,
                                     ) {
-                                        let _ = voice_out_tx.try_send(encoded);
+                                        if voice_out_tx.try_send(encoded).is_ok() {
+                                            sent_voice_this_tick = true;
+                                        }
                                     }
                                 }
                             }
@@ -725,6 +767,35 @@ fn run_capture_loop(
                     });
                     egui_ctx.request_repaint();
                 }
+            }
+
+            // Constant-rate Traffic Masking (50 Hz / 20 ms): emit a dummy cover frame on any
+            // silent/muted tick while connected in a room so speech boundaries are hidden on the wire.
+            if current_masking && shared.session_active.load(Ordering::Acquire) && !mic_test {
+                let now = Instant::now();
+                if now >= next_mask_tick {
+                    if !sent_voice_this_tick {
+                        if let Some(seq) = alloc_audio_seq(&mut audio_seq, &mut seq_exhausted_warned) {
+                            if let Ok(dummy) = VoiceDatagram::encode_parts_into(
+                                0,
+                                0,
+                                seq,
+                                FLAG_DUMMY,
+                                &[],
+                                &mut voice_scratch,
+                            ) {
+                                let _ = voice_out_tx.try_send(dummy);
+                            }
+                        }
+                    }
+                    sent_voice_this_tick = false;
+                    next_mask_tick += Duration::from_millis(20);
+                    if next_mask_tick < now {
+                        next_mask_tick = now + Duration::from_millis(20);
+                    }
+                }
+            } else {
+                sent_voice_this_tick = false;
             }
 
             if !processed_any {
@@ -885,6 +956,9 @@ fn run_playback_loop(
             // Drain incoming voice datagrams (zero-copy payload slice)
             while let Ok(raw) = voice_in_rx.try_recv() {
                 if let Ok(dg) = VoiceDatagram::decode_bytes(raw) {
+                    if dg.is_dummy() || (dg.opus_data.is_empty() && !dg.is_end_of_talkspurt()) {
+                        continue;
+                    }
                     let sid = dg.sender_id;
                     if let Some(entry) = peers.get_mut(&sid) {
                         entry.jb.push(dg);

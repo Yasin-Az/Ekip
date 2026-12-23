@@ -584,6 +584,7 @@ impl EkipApp {
             room_code,
             room_key,
             custom_relay_url: self.config.network.custom_relay_url.clone(),
+            relay_only: self.config.network.relay_only,
             muted: self.audio_state.muted,
             deafened: self.audio_state.deafened,
         });
@@ -1010,7 +1011,14 @@ impl EkipApp {
                     }
                 }
                 AppEvent::ChatReceived(entry) => {
+                    let should_flash = matches!(
+                        &entry,
+                        ChatEntry::User { sender_id, .. } if *sender_id != self.local_peer_id
+                    );
                     self.chat_messages.push(entry);
+                    if should_flash {
+                        flash_taskbar_if_unfocused(ctx, self.audio_state.deafened);
+                    }
                 }
                 AppEvent::MessageDeleted { msg_id } => {
                     let mut deleted_tid = None;
@@ -1066,6 +1074,7 @@ impl EkipApp {
                     if self.config.audio.sound_cues_enabled {
                         self.send_cmd(UiCommand::PlayCue(CueKind::JoinRequest));
                     }
+                    flash_taskbar_if_unfocused(ctx, self.audio_state.deafened);
                     ctx.request_repaint();
                 }
                 AppEvent::JoinRequestCleared { request_id } => {
@@ -1128,6 +1137,10 @@ impl EkipApp {
                     sent_at_unix_ms,
                 } => {
                     self.chat_state.transfer_progress.remove(&transfer_id);
+                    let from_other = sender_id != self.local_peer_id;
+                    if from_other {
+                        flash_taskbar_if_unfocused(ctx, self.audio_state.deafened);
+                    }
                     let info = AttachmentInfo {
                         transfer_id,
                         file_name,
@@ -1587,6 +1600,7 @@ impl eframe::App for EkipApp {
                                 room_key,
                                 require_approval,
                                 custom_relay_url: self.config.network.custom_relay_url.clone(),
+                                relay_only: self.config.network.relay_only,
                                 muted: self.audio_state.muted,
                                 deafened: self.audio_state.deafened,
                                 trusted_peers: self.config.trusted_peers.clone(),
@@ -2036,6 +2050,9 @@ impl eframe::App for EkipApp {
                 self.send_cmd(UiCommand::UpdateAudioConfig {
                     audio: self.config.audio.clone(),
                 });
+                self.send_cmd(UiCommand::UpdateTrafficMasking(
+                    self.config.network.traffic_masking,
+                ));
                 self.send_cmd(UiCommand::UpdateAccessLists {
                     trusted_peers: self.config.trusted_peers.clone(),
                     banned_peers: self.config.banned_peers.clone(),
@@ -2110,6 +2127,9 @@ impl eframe::App for EkipApp {
                 self.send_cmd(UiCommand::UpdateAudioConfig {
                     audio: self.config.audio.clone(),
                 });
+                self.send_cmd(UiCommand::UpdateTrafficMasking(
+                    self.config.network.traffic_masking,
+                ));
                 self.send_cmd(UiCommand::SetMicMeterActive(false));
                 self.settings_modal.open = false;
             }
@@ -2332,6 +2352,30 @@ impl eframe::App for EkipApp {
         let _ = self.config.save();
         self.tray.take();
         self.send_cmd(UiCommand::Disconnect);
+    }
+}
+
+fn flash_taskbar_if_unfocused(ctx: &egui::Context, deafened: bool) {
+    if deafened || ctx.input(|i| i.focused) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(hwnd_val) = crate::tray::capture_ekip_hwnd() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+            };
+            let info = FLASHWINFO {
+                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: hwnd_val as windows_sys::Win32::Foundation::HWND,
+                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            unsafe {
+                FlashWindowEx(&info);
+            }
+        }
     }
 }
 

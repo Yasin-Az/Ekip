@@ -127,6 +127,7 @@ pub enum UiCommand {
         username: String,
         room_key: Option<String>,
         custom_relay_url: Option<String>,
+        relay_only: bool,
         muted: bool,
         deafened: bool,
         require_approval: bool,
@@ -138,6 +139,7 @@ pub enum UiCommand {
         room_code: String,
         room_key: Option<String>,
         custom_relay_url: Option<String>,
+        relay_only: bool,
         muted: bool,
         deafened: bool,
     },
@@ -152,6 +154,7 @@ pub enum UiCommand {
     UpdateAudioConfig {
         audio: AudioConfig,
     },
+    UpdateTrafficMasking(bool),
     UpdatePeerPref {
         endpoint_id: String,
         pref: PeerAudioPref,

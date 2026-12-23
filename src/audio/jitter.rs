@@ -77,6 +77,9 @@ impl PeerJitterBuffer {
     }
 
     pub fn push_at(&mut self, dg: VoiceDatagram, now: Instant) {
+        if dg.is_dummy() || (dg.opus_data.is_empty() && !dg.is_end_of_talkspurt()) {
+            return;
+        }
         // Estimate inter-arrival jitter (RFC 3550 style simplified EMA around 20 ms)
         if let Some(prev) = self.last_arrival {
             let delta_ms = (now - prev).as_secs_f32() * 1000.0;
@@ -443,5 +446,57 @@ mod tests {
         assert!(jb.pop_20ms(&mut out)); // 21
         assert!(!jb.pop_20ms(&mut out)); // 22 is EOT -> immediate Idle, no PLC!
         assert_eq!(jb.state(), JitterState::Idle);
+    }
+
+    #[test]
+    fn jitter_buffer_fec_recovers_dropped_packet_before_playing_next_and_ignores_dummy() {
+        use crate::protocol::messages::FLAG_DUMMY;
+
+        let enc = OpusEncoder::new(BitratePreset::High).unwrap();
+        let mut jb = PeerJitterBuffer::new().unwrap();
+
+        let p0 = make_opus_pkt(&enc, 320.0);
+        let p1 = make_opus_pkt(&enc, 380.0);
+        let p2 = make_opus_pkt(&enc, 440.0);
+        let p3 = make_opus_pkt(&enc, 500.0);
+
+        // Dummy packets MUST be ignored cleanly without altering Idle state
+        jb.push(VoiceDatagram {
+            sender_id: 2,
+            target_peer_id: 0,
+            audio_seq: 1,
+            flags: FLAG_DUMMY,
+            opus_data: Bytes::new(),
+        });
+        assert_eq!(jb.state(), JitterState::Idle);
+
+        // Prime with 0 and 1 (depth 2 -> Active), then push 3 while dropping 2
+        for (seq, data) in [(10, p0), (11, p1), (13, p3)] {
+            jb.push(VoiceDatagram {
+                sender_id: 2,
+                target_peer_id: 0,
+                audio_seq: seq,
+                flags: 0,
+                opus_data: data,
+            });
+        }
+        assert_eq!(jb.state(), JitterState::Active);
+
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        assert!(jb.pop_20ms(&mut out)); // 10
+        assert!(jb.pop_20ms(&mut out)); // 11
+
+        // Frame 12 missing, frame 13 buffered -> FEC decode from 13!
+        let mut fec_out = [0.0f32; FRAME_SAMPLES];
+        assert!(jb.pop_20ms(&mut fec_out));
+        let fec_rms = (fec_out.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(fec_rms > 1e-4, "expected non-silent FEC recovery, got rms={fec_rms}");
+
+        // Next tick MUST still decode packet 13 normally
+        let mut n1_out = [0.0f32; FRAME_SAMPLES];
+        assert!(jb.pop_20ms(&mut n1_out));
+        let n1_rms = (n1_out.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(n1_rms > 1e-3, "expected normal frame 13 after FEC, got rms={n1_rms}");
+        let _ = p2;
     }
 }

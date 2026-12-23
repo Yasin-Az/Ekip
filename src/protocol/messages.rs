@@ -12,6 +12,7 @@ pub const MAX_VOICE_DATAGRAM_BYTES: usize = 1200; // Fits single QUIC datagram M
 pub const VOICE_HEADER_LEN: usize = 9;
 pub const FLAG_END_OF_TALKSPURT: u8 = 0x01;
 pub const FLAG_WHISPER: u8 = 0x02;
+pub const FLAG_DUMMY: u8 = 0x04;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct MigrationSnapshot {
@@ -169,6 +170,10 @@ impl VoiceDatagram {
 
     pub fn is_whisper(&self) -> bool {
         (self.flags & FLAG_WHISPER) != 0 || self.target_peer_id != 0
+    }
+
+    pub fn is_dummy(&self) -> bool {
+        (self.flags & FLAG_DUMMY) != 0
     }
 
     #[cfg(test)]

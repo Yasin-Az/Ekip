@@ -10,7 +10,10 @@ pub const EKIP_ALPN: &[u8] = b"rt/2";
 
 #[derive(Debug, Clone)]
 pub enum EndpointProfile {
-    Production { custom_relay_url: Option<String> },
+    Production {
+        custom_relay_url: Option<String>,
+        relay_only: bool,
+    },
     LocalOnly,
 }
 
@@ -35,7 +38,10 @@ pub async fn build_ekip_endpoint(
         .transport_config(transport);
 
     match profile {
-        EndpointProfile::Production { custom_relay_url } => {
+        EndpointProfile::Production {
+            custom_relay_url,
+            relay_only,
+        } => {
             if let Some(raw) = custom_relay_url {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
@@ -43,6 +49,13 @@ pub async fn build_ekip_endpoint(
                         RelayUrl::from_str(trimmed).context("Invalid custom relay URL")?;
                     builder = builder.relay_mode(RelayMode::custom([relay_url]));
                 }
+            }
+            if relay_only {
+                // Disable direct IP/UDP transports and UPnP/NAT-PMP portmapper while keeping
+                // the configured RelayMode active so peer IPs are never exposed directly.
+                builder = builder
+                    .clear_ip_transports()
+                    .portmapper_config(PortmapperConfig::Disabled);
             }
         }
         EndpointProfile::LocalOnly => {

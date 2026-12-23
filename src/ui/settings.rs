@@ -1132,7 +1132,31 @@ pub fn render_settings_modal(
                     );
 
                     ui.add_space(14.0);
-                    section_heading(ui, "Network (Advanced)");
+                    section_heading(ui, "Privacy & Network");
+                    ui.checkbox(
+                        &mut state.draft_config.network.traffic_masking,
+                        "Traffic Masking (Constant-Rate)",
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Sends fixed-size padded voice packets continuously (even when silent/muted) to hide speech patterns (~26–54 MB/hr).",
+                        )
+                        .size(11.0)
+                        .color(t.text_muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.checkbox(
+                        &mut state.draft_config.network.relay_only,
+                        "Hide IP (Relay-Only)",
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Routes all connections through the relay server so your IP is hidden from the Host and peers (adds latency). Takes effect on next room join/host.",
+                        )
+                        .size(11.0)
+                        .color(t.text_muted),
+                    );
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("Custom Relay URL (leave blank for default iroh relays)")
                             .size(12.0)

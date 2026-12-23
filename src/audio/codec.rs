@@ -6,21 +6,29 @@ use crate::config::BitratePreset;
 
 pub const SAMPLE_RATE_HZ: usize = 48_000;
 pub const FRAME_SAMPLES: usize = 960; // Exact 20 ms at 48 kHz mono
+const OPUS_SET_DTX_REQUEST: i32 = 4016;
 
 pub struct OpusEncoder {
     inner: Encoder,
     current_preset: BitratePreset,
+    traffic_masking: bool,
 }
 
 impl OpusEncoder {
+    #[cfg(test)]
     pub fn new(preset: BitratePreset) -> Result<Self> {
+        Self::new_with_mode(preset, false)
+    }
+
+    pub fn new_with_mode(preset: BitratePreset, traffic_masking: bool) -> Result<Self> {
         let app = preset_application(preset);
         let mut enc = Encoder::new(SampleRate::Hz48000, Channels::Mono, app)
             .map_err(|e| anyhow!("create Opus encoder: {e:?}"))?;
-        configure_encoder(&mut enc, preset)?;
+        configure_encoder(&mut enc, preset, traffic_masking)?;
         Ok(Self {
             inner: enc,
             current_preset: preset,
+            traffic_masking,
         })
     }
 
@@ -35,8 +43,19 @@ impl OpusEncoder {
             self.inner = Encoder::new(SampleRate::Hz48000, Channels::Mono, app)
                 .map_err(|e| anyhow!("recreate Opus encoder for preset {preset:?}: {e:?}"))?;
         }
-        configure_encoder(&mut self.inner, preset)?;
+        configure_encoder(&mut self.inner, preset, self.traffic_masking)?;
         self.current_preset = preset;
+        Ok(())
+    }
+
+    /// Switches cleanly between Standard mode (VBR + DTX + FEC) and Traffic Masking mode
+    /// (CBR + no DTX + FEC) without resetting the persistent encoder when unnecessary.
+    pub fn set_traffic_masking(&mut self, enabled: bool) -> Result<()> {
+        if self.traffic_masking == enabled {
+            return Ok(());
+        }
+        self.traffic_masking = enabled;
+        configure_encoder(&mut self.inner, self.current_preset, enabled)?;
         Ok(())
     }
 
@@ -61,7 +80,7 @@ fn preset_application(preset: BitratePreset) -> Application {
     }
 }
 
-fn configure_encoder(enc: &mut Encoder, preset: BitratePreset) -> Result<()> {
+fn configure_encoder(enc: &mut Encoder, preset: BitratePreset, traffic_masking: bool) -> Result<()> {
     let signal = match preset {
         BitratePreset::Balanced | BitratePreset::High => Signal::Voice,
         BitratePreset::Studio => Signal::Auto,
@@ -70,13 +89,15 @@ fn configure_encoder(enc: &mut Encoder, preset: BitratePreset) -> Result<()> {
         .map_err(|e| anyhow!("set max bandwidth: {e:?}"))?;
     enc.set_signal(signal)
         .map_err(|e| anyhow!("set signal: {e:?}"))?;
-    enc.set_vbr(true)
-        .map_err(|e| anyhow!("enable VBR: {e:?}"))?;
+    enc.set_vbr(!traffic_masking)
+        .map_err(|e| anyhow!("set VBR: {e:?}"))?;
+    enc.set_encoder_ctl_request(OPUS_SET_DTX_REQUEST, i32::from(!traffic_masking))
+        .map_err(|e| anyhow!("set DTX: {e:?}"))?;
     enc.set_complexity(10)
         .map_err(|e| anyhow!("set complexity: {e:?}"))?;
     enc.set_inband_fec(true)
         .map_err(|e| anyhow!("enable inband FEC: {e:?}"))?;
-    enc.set_packet_loss_perc(5)
+    enc.set_packet_loss_perc(10)
         .map_err(|e| anyhow!("set packet loss perc: {e:?}"))?;
     enc.set_bitrate(Bitrate::BitsPerSecond(preset.bps()))
         .map_err(|e| anyhow!("set bitrate: {e:?}"))?;
@@ -162,5 +183,14 @@ mod tests {
         let mut out_plc = [0.0f32; FRAME_SAMPLES];
         let dec_plc = dec.decode_frame(None, &mut out_plc, false).unwrap();
         assert_eq!(dec_plc, FRAME_SAMPLES);
+
+        // Toggle Traffic Masking mode (CBR + no DTX + FEC)
+        enc.set_traffic_masking(true).unwrap();
+        assert!(!enc.inner.vbr().unwrap());
+        let len_cbr = enc.encode_frame(&frame_n, &mut pkt_n).unwrap();
+        assert!(len_cbr > 0 && len_cbr < 1024);
+
+        enc.set_traffic_masking(false).unwrap();
+        assert!(enc.inner.vbr().unwrap());
     }
 }

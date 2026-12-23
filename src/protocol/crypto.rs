@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Current wire protocol version verified immediately from the first 2 bytes of the binary hello.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// FIPS 203 ML-KEM-768 encapsulation key & ciphertext sizes.
 pub const MLKEM768_EK_LEN: usize = 1184;
@@ -27,9 +27,16 @@ pub const HOST_HELLO_LEN: usize = 2 + 32 + 16 + MLKEM768_EK_LEN;
 /// `[protocol_version(2 BE) | eph_x25519_pub(32) | nonce(16) | mlkem768_ct(1088)]`
 pub const CLIENT_HELLO_LEN: usize = 2 + 32 + 16 + MLKEM768_CT_LEN;
 
-/// Encrypted voice datagram header:
-/// `[sender_id(2 BE) | target_peer_id(2 BE) | key_epoch(2 BE) | audio_seq(4 BE) | flags(1)]`
+/// Encrypted voice datagram outer AAD header (carries ONLY routing metadata; `outer_flags` = `FLAG_WHISPER` only):
+/// `[sender_id(2 BE) | target_peer_id(2 BE) | key_epoch(2 BE) | audio_seq(4 BE) | outer_flags(1)]`
 pub const ENCRYPTED_VOICE_HEADER_LEN: usize = 11;
+/// Encrypted inner voice header inside ChaCha20-Poly1305 plaintext:
+/// `[inner_flags(1) | opus_len(2 BE) | opus_bytes(opus_len) | zero_padding(...)]`
+pub const VOICE_INNER_HEADER_LEN: usize = 3;
+pub const INNER_FLAG_END_OF_TALKSPURT: u8 = 0x01;
+pub const INNER_FLAG_DUMMY: u8 = 0x02;
+/// Chat plaintext padding bucket size (minimum 256 bytes, rounded up to next 256-byte multiple).
+pub const CHAT_PAD_BUCKET: usize = 256;
 pub const AEAD_TAG_LEN: usize = 16;
 
 struct KeyLen32;
@@ -711,7 +718,11 @@ impl RoomSessionCrypto {
     }
 
     pub fn rekey_next_epoch(&self) -> Result<Self> {
-        let next_epoch = self.epoch.wrapping_add(1).max(1);
+        let next_epoch = if self.epoch == u16::MAX {
+            1
+        } else {
+            self.epoch + 1
+        };
         let next_master = random_bytes_32()?;
         let next_salt = random_bytes_16()?;
         let psk_ref = self.room_psk.as_deref();
@@ -779,9 +790,8 @@ impl RoomSessionCrypto {
         Ok(out)
     }
 
-    /// Seals an Opus frame into a reusable `scratch` buffer.
-    /// Clears `scratch` first and derives a fresh unique `(salt, sender_id, epoch, audio_seq)` nonce.
-    /// `target_peer_id` is authenticated in the AEAD AAD header (`0` = broadcast, `> 0` = whisper).
+    /// Seals an Opus frame into a reusable `scratch` buffer with no extra padding.
+    #[cfg(test)]
     pub fn seal_voice_into(
         &self,
         sender_id: u16,
@@ -791,12 +801,79 @@ impl RoomSessionCrypto {
         opus_data: &[u8],
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
-        let header = make_voice_header(sender_id, target_peer_id, self.epoch, audio_seq, flags);
+        self.seal_voice_padded_into(
+            sender_id,
+            target_peer_id,
+            audio_seq,
+            flags,
+            opus_data,
+            0,
+            scratch,
+        )
+    }
+
+    /// Seals an Opus frame (or dummy cover frame) into `scratch` using Protocol v6 inner framing:
+    /// - Outer 11-byte AAD header carries ONLY `FLAG_WHISPER` in `outer_flags`.
+    /// - Encrypted inner plaintext: `[inner_flags(1) | opus_len(2 BE) | opus_bytes | zero_pad]`.
+    /// - When `pad_inner_len > 0` and fits within `MAX_VOICE_DATAGRAM_BYTES`, zero-pads to exact
+    ///   `pad_inner_len` bytes; if an encoded frame exceeds the bucket, falls back to exact `3 + opus_len`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_voice_padded_into(
+        &self,
+        sender_id: u16,
+        target_peer_id: u16,
+        audio_seq: u32,
+        flags: u8,
+        opus_data: &[u8],
+        pad_inner_len: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<()> {
+        use crate::protocol::messages::{
+            FLAG_DUMMY, FLAG_END_OF_TALKSPURT, FLAG_WHISPER, MAX_VOICE_DATAGRAM_BYTES,
+        };
+
+        let opus_len = opus_data.len();
+        if opus_len > u16::MAX as usize {
+            bail!("opus frame too large: {opus_len} bytes");
+        }
+        let outer_flags = if (flags & FLAG_WHISPER) != 0 {
+            FLAG_WHISPER
+        } else {
+            0
+        };
+        let mut inner_flags = 0u8;
+        if (flags & FLAG_END_OF_TALKSPURT) != 0 {
+            inner_flags |= INNER_FLAG_END_OF_TALKSPURT;
+        }
+        if (flags & FLAG_DUMMY) != 0 {
+            inner_flags |= INNER_FLAG_DUMMY;
+        }
+
+        let min_inner = VOICE_INNER_HEADER_LEN + opus_len;
+        let max_inner = MAX_VOICE_DATAGRAM_BYTES
+            .saturating_sub(ENCRYPTED_VOICE_HEADER_LEN + AEAD_TAG_LEN);
+        if min_inner > max_inner {
+            bail!(
+                "voice frame inner size {min_inner} exceeds max {max_inner}"
+            );
+        }
+        let inner_total = if pad_inner_len > min_inner && pad_inner_len <= max_inner {
+            pad_inner_len
+        } else {
+            min_inner
+        };
+
+        let header = make_voice_header(sender_id, target_peer_id, self.epoch, audio_seq, outer_flags);
         let nonce = make_voice_nonce(&self.session_salt, sender_id, self.epoch, audio_seq);
         scratch.clear();
-        scratch.reserve(ENCRYPTED_VOICE_HEADER_LEN + opus_data.len() + AEAD_TAG_LEN);
+        scratch.reserve(ENCRYPTED_VOICE_HEADER_LEN + inner_total + AEAD_TAG_LEN);
         scratch.extend_from_slice(&header);
+        scratch.push(inner_flags);
+        scratch.extend_from_slice(&(opus_len as u16).to_be_bytes());
         scratch.extend_from_slice(opus_data);
+        if inner_total > min_inner {
+            scratch.resize(ENCRYPTED_VOICE_HEADER_LEN + inner_total, 0u8);
+        }
         let tag = match self.voice_key.seal_in_place_separate_tag(
             nonce,
             Aad::from(&header),
@@ -822,21 +899,24 @@ impl RoomSessionCrypto {
         Ok((sender_id, target_peer_id, audio_seq, flags, buf))
     }
 
-    /// Verifies and decrypts a voice datagram into `scratch[..plain_len]`, returning
-    /// `(sender_id, target_peer_id, audio_seq, flags, plain_len)`. Clears/zeroizes `scratch` on any failure.
+    /// Verifies and decrypts a Protocol v6 voice datagram into `scratch[..opus_len]`, returning
+    /// `(sender_id, target_peer_id, audio_seq, reconstructed_flags, opus_len)`.
+    /// Clears/zeroizes `scratch` on any failure and zeroizes trailing padding bytes.
     pub fn open_voice_into(
         &self,
         raw: &[u8],
         scratch: &mut Vec<u8>,
     ) -> Result<(u16, u16, u32, u8, usize)> {
-        if raw.len() < ENCRYPTED_VOICE_HEADER_LEN + AEAD_TAG_LEN {
+        use crate::protocol::messages::{FLAG_DUMMY, FLAG_END_OF_TALKSPURT, FLAG_WHISPER};
+
+        if raw.len() < ENCRYPTED_VOICE_HEADER_LEN + VOICE_INNER_HEADER_LEN + AEAD_TAG_LEN {
             bail!("encrypted voice packet too short: {} bytes", raw.len());
         }
         let sender_id = u16::from_be_bytes([raw[0], raw[1]]);
         let target_peer_id = u16::from_be_bytes([raw[2], raw[3]]);
         let epoch = u16::from_be_bytes([raw[4], raw[5]]);
         let audio_seq = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]);
-        let flags = raw[10];
+        let outer_flags = raw[10];
         let aad_header = &raw[0..ENCRYPTED_VOICE_HEADER_LEN];
 
         let (key_ref, salt_ref) = if epoch == self.epoch {
@@ -862,21 +942,45 @@ impl RoomSessionCrypto {
                 bail!("voice AEAD authentication failed");
             }
         };
-        scratch.truncate(plain_len);
-        Ok((sender_id, target_peer_id, audio_seq, flags, plain_len))
+        if plain_len < VOICE_INNER_HEADER_LEN {
+            scratch.zeroize();
+            scratch.clear();
+            bail!("malformed inner voice payload: too short");
+        }
+        let inner_flags = scratch[0];
+        let opus_len = u16::from_be_bytes([scratch[1], scratch[2]]) as usize;
+        if VOICE_INNER_HEADER_LEN + opus_len > plain_len {
+            scratch.zeroize();
+            scratch.clear();
+            bail!("malformed inner voice payload: opus_len out of bounds");
+        }
+
+        let mut flags = outer_flags & FLAG_WHISPER;
+        if (inner_flags & INNER_FLAG_END_OF_TALKSPURT) != 0 {
+            flags |= FLAG_END_OF_TALKSPURT;
+        }
+        if (inner_flags & INNER_FLAG_DUMMY) != 0 {
+            flags |= FLAG_DUMMY;
+        }
+
+        scratch.copy_within(VOICE_INNER_HEADER_LEN..VOICE_INNER_HEADER_LEN + opus_len, 0);
+        scratch[opus_len..plain_len].zeroize();
+        scratch.truncate(opus_len);
+        Ok((sender_id, target_peer_id, audio_seq, flags, opus_len))
     }
 
     pub fn seal_chat_tx(&self, sender_id: u16, text: &str) -> Result<SealedPayload> {
         let nonce = random_bytes_12()?;
         let aad = make_chat_tx_aad(self.epoch, sender_id);
-        let mut buf = text.as_bytes().to_vec();
+        let mut buf = pad_chat_plaintext(text)?;
         self.chat_key
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&aad), &mut buf)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&aad), &mut *buf)
             .map_err(|_| anyhow!("chat AEAD seal failed"))?;
+        let ciphertext = std::mem::take(&mut *buf);
         Ok(SealedPayload {
             epoch: self.epoch,
             nonce,
-            ciphertext: buf,
+            ciphertext,
         })
     }
 
@@ -894,9 +998,9 @@ impl RoomSessionCrypto {
                 &mut buf,
             )
             .map_err(|_| anyhow!("chat AEAD authentication failed"))?;
-        let s = String::from_utf8(plain.to_vec()).map_err(|_| anyhow!("chat plaintext invalid UTF-8"))?;
+        let res = unpad_chat_plaintext(plain);
         buf.zeroize();
-        Ok(s)
+        res
     }
 
     pub fn seal_chat_broadcast(
@@ -909,14 +1013,15 @@ impl RoomSessionCrypto {
     ) -> Result<SealedPayload> {
         let nonce = random_bytes_12()?;
         let aad = make_chat_bcast_aad(self.epoch, msg_id, sender_id, sent_at_unix_ms, sender_node_id);
-        let mut buf = text.as_bytes().to_vec();
+        let mut buf = pad_chat_plaintext(text)?;
         self.chat_key
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&aad), &mut buf)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(&aad), &mut *buf)
             .map_err(|_| anyhow!("chat broadcast AEAD seal failed"))?;
+        let ciphertext = std::mem::take(&mut *buf);
         Ok(SealedPayload {
             epoch: self.epoch,
             nonce,
-            ciphertext: buf,
+            ciphertext,
         })
     }
 
@@ -947,9 +1052,9 @@ impl RoomSessionCrypto {
                 &mut buf,
             )
             .map_err(|_| anyhow!("chat broadcast AEAD authentication failed"))?;
-        let s = String::from_utf8(plain.to_vec()).map_err(|_| anyhow!("chat plaintext invalid UTF-8"))?;
+        let res = unpad_chat_plaintext(plain);
         buf.zeroize();
-        Ok(s)
+        res
     }
 
     pub fn seal_file_chunk(
@@ -1058,6 +1163,32 @@ fn make_file_chunk_aad(transfer_id: u64, epoch: u16, chunk_idx: u64) -> [u8; 18]
     aad[2..10].copy_from_slice(&transfer_id.to_be_bytes());
     aad[10..18].copy_from_slice(&chunk_idx.to_be_bytes());
     aad
+}
+
+fn pad_chat_plaintext(text: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let bytes = text.as_bytes();
+    if bytes.len() > u16::MAX as usize {
+        bail!("chat message too large for padding prefix: {} bytes", bytes.len());
+    }
+    let min_len = 2 + bytes.len();
+    let padded_len = min_len.div_ceil(CHAT_PAD_BUCKET) * CHAT_PAD_BUCKET;
+    let mut out = Zeroizing::new(Vec::with_capacity(padded_len + AEAD_TAG_LEN));
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out.resize(padded_len, 0u8);
+    Ok(out)
+}
+
+fn unpad_chat_plaintext(plain: &[u8]) -> Result<String> {
+    if plain.len() < 2 {
+        bail!("chat plaintext too short for length prefix");
+    }
+    let msg_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+    if 2 + msg_len > plain.len() {
+        bail!("chat plaintext length prefix out of bounds");
+    }
+    String::from_utf8(plain[2..2 + msg_len].to_vec())
+        .map_err(|_| anyhow!("chat plaintext invalid UTF-8"))
 }
 
 #[cfg(test)]
@@ -1260,7 +1391,7 @@ mod tests {
         assert_eq!(
             err.downcast_ref::<HandshakeError>().copied(),
             Some(HandshakeError::VersionMismatch {
-                local: 5,
+                local: PROTOCOL_VERSION,
                 remote: 4,
             })
         );
@@ -1287,7 +1418,7 @@ mod tests {
         assert_eq!(host_room.safety_code(), peer_room.safety_code());
         assert_eq!(host_room.safety_code().len(), 19);
 
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
 
         // Voice encryption roundtrip + tamper check
         let sealed_voice = peer_room.seal_voice(2, 0, 100, 1, b"opus-frame-data").unwrap();
@@ -1415,5 +1546,145 @@ mod tests {
         let sealed_f = room_a.seal_file_chunk(9, 0, b"secret file").unwrap();
         assert!(room_b.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
         assert!(room_none.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
+    }
+
+    #[test]
+    fn v6_inner_voice_framing_fixed_padding_and_malformed_rejection() {
+        use crate::protocol::messages::{FLAG_DUMMY, FLAG_END_OF_TALKSPURT, FLAG_WHISPER};
+
+        let host_id = [0x33u8; 32];
+        let psk = *random_bytes_32().unwrap();
+        let rc = RoomSessionCrypto::generate_new(host_id, Some(&psk)).unwrap();
+
+        let mut speech_buf = Vec::new();
+        let mut eot_buf = Vec::new();
+        let mut dummy_buf = Vec::new();
+        let bucket = 200usize;
+
+        rc.seal_voice_padded_into(2, 0, 10, 0, &[0xAB; 65], bucket, &mut speech_buf)
+            .unwrap();
+        rc.seal_voice_padded_into(
+            2,
+            0,
+            11,
+            FLAG_END_OF_TALKSPURT,
+            &[],
+            bucket,
+            &mut eot_buf,
+        )
+        .unwrap();
+        rc.seal_voice_padded_into(2, 0, 12, FLAG_DUMMY, &[], bucket, &mut dummy_buf)
+            .unwrap();
+
+        // Identical ciphertext lengths AND identical outer AAD flags (0x00 — never leaks EOT or DUMMY!)
+        let expected_wire_len = ENCRYPTED_VOICE_HEADER_LEN + bucket + AEAD_TAG_LEN;
+        assert_eq!(speech_buf.len(), expected_wire_len);
+        assert_eq!(eot_buf.len(), expected_wire_len);
+        assert_eq!(dummy_buf.len(), expected_wire_len);
+        assert_eq!(speech_buf[10], 0);
+        assert_eq!(eot_buf[10], 0);
+        assert_eq!(dummy_buf[10], 0);
+
+        // Decryption reconstructs exact flags & unpadded payload
+        let (_, _, _, f_sp, p_sp) = rc.open_voice(&speech_buf).unwrap();
+        assert_eq!(f_sp, 0);
+        assert_eq!(p_sp, vec![0xAB; 65]);
+
+        let (_, _, _, f_eot, p_eot) = rc.open_voice(&eot_buf).unwrap();
+        assert_eq!(f_eot, FLAG_END_OF_TALKSPURT);
+        assert!(p_eot.is_empty());
+
+        let (_, _, _, f_dum, p_dum) = rc.open_voice(&dummy_buf).unwrap();
+        assert_eq!(f_dum, FLAG_DUMMY);
+        assert!(p_dum.is_empty());
+
+        // Whisper sets FLAG_WHISPER in outer AAD while keeping EOT inside encrypted header
+        let mut whisper_eot = Vec::new();
+        rc.seal_voice_padded_into(
+            2,
+            5,
+            13,
+            FLAG_WHISPER | FLAG_END_OF_TALKSPURT,
+            &[],
+            bucket,
+            &mut whisper_eot,
+        )
+        .unwrap();
+        assert_eq!(whisper_eot[10], FLAG_WHISPER);
+        let (_, wt, _, wf, wp) = rc.open_voice(&whisper_eot).unwrap();
+        assert_eq!(wt, 5);
+        assert_eq!(wf, FLAG_WHISPER | FLAG_END_OF_TALKSPURT);
+        assert!(wp.is_empty());
+
+        // Oversized speech frame gracefully falls back to exact `3 + opus_len` instead of dropping audio
+        let big = vec![0xCD; 250];
+        let mut big_buf = Vec::new();
+        rc.seal_voice_padded_into(2, 0, 14, 0, &big, bucket, &mut big_buf)
+            .unwrap();
+        assert_eq!(
+            big_buf.len(),
+            ENCRYPTED_VOICE_HEADER_LEN + VOICE_INNER_HEADER_LEN + 250 + AEAD_TAG_LEN
+        );
+        assert_eq!(rc.open_voice(&big_buf).unwrap().4, big);
+
+        // Malformed inner opus_len (> plaintext length) MUST be rejected cleanly
+        let header = make_voice_header(2, 0, rc.epoch(), 99, 0);
+        let nonce = make_voice_nonce(&rc.session_salt, 2, rc.epoch(), 99);
+        let mut bad_plain = vec![0u8, 0x01, 0x00, 0xAA, 0xBB]; // claims 256 bytes, only 2 follow!
+        rc.voice_key
+            .seal_in_place_append_tag(nonce, Aad::from(&header), &mut bad_plain)
+            .unwrap();
+        let mut bad_wire = Vec::from(header);
+        bad_wire.extend_from_slice(&bad_plain);
+        let mut open_scratch = Vec::new();
+        assert!(rc.open_voice_into(&bad_wire, &mut open_scratch).is_err());
+        assert!(open_scratch.is_empty());
+    }
+
+    #[test]
+    fn v6_chat_256_byte_padding_and_rekey_preserves_psk_and_rollover() {
+        let host_id = [0x44u8; 32];
+        let psk = *random_bytes_32().unwrap();
+        let rc = RoomSessionCrypto::generate_new(host_id, Some(&psk)).unwrap();
+
+        let short_ct = rc.seal_chat_tx(2, "hi").unwrap();
+        assert_eq!(short_ct.ciphertext.len(), 256 + AEAD_TAG_LEN);
+        assert_eq!(rc.open_chat_tx(2, &short_ct).unwrap(), "hi");
+
+        let medium_text = "x".repeat(300);
+        let med_ct = rc.seal_chat_tx(2, &medium_text).unwrap();
+        assert_eq!(med_ct.ciphertext.len(), 512 + AEAD_TAG_LEN);
+        assert_eq!(rc.open_chat_tx(2, &med_ct).unwrap(), medium_text);
+
+        // Periodic rekey preserves room_psk & keeps previous voice epoch decryptable
+        let v_old = rc.seal_voice(2, 0, 1, 0, b"before-rekey").unwrap();
+        let rc2 = rc.rekey_next_epoch().unwrap();
+        assert_eq!(rc2.epoch(), 2);
+        assert_eq!(rc2.open_voice(&v_old).unwrap().4, b"before-rekey");
+        let wrong_psk_rc = RoomSessionCrypto::from_material(
+            rc2.epoch(),
+            rc2.master_key_bytes(),
+            rc2.session_salt(),
+            host_id,
+            None,
+            None,
+        )
+        .unwrap();
+        let v_new = rc2.seal_voice(1, 0, 2, 0, b"after-rekey").unwrap();
+        assert!(wrong_psk_rc.open_voice(&v_new).is_err());
+
+        // Epoch rollover skips 0 cleanly (u16::MAX -> 1)
+        let rc_max = RoomSessionCrypto::from_material(
+            u16::MAX,
+            rc.master_key_bytes(),
+            rc.session_salt(),
+            host_id,
+            Some(&psk),
+            None,
+        )
+        .unwrap();
+        let rc_wrapped = rc_max.rekey_next_epoch().unwrap();
+        assert_eq!(rc_wrapped.epoch(), 1);
+        assert!(rc_wrapped.room_psk.is_some());
     }
 }

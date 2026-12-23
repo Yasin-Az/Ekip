@@ -84,6 +84,10 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx.clone(),
                 shutdown_threads.clone(),
             );
+            crate::net::AudioBackendSink::on_traffic_masking(
+                audio_sup.as_ref(),
+                config.network.traffic_masking,
+            );
             let local_node_id = secret_key.public().to_string();
             spawn_network_supervisor(
                 secret_key,

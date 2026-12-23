@@ -19,7 +19,7 @@ use crate::net::events::{
     AppEvent, AttachmentKind, ChatEntry, NetworkMetrics, PathKind, PeerDisplay, SessionState,
 };
 use crate::net::host::HostMigrationSeed;
-use crate::net::ProcessCpuSampler;
+use crate::net::{AudioBackendSink, ProcessCpuSampler};
 use crate::protocol::auth::{compute_auth_proof, parse_room_key};
 use crate::protocol::crypto::{
     perform_link_handshake, HandshakeError, LinkRx, LinkTx, RoomSessionCrypto,
@@ -31,7 +31,7 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    MigrationSnapshot, VoiceDatagram, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, VoiceDatagram, FLAG_DUMMY, FLAG_END_OF_TALKSPURT, MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::{format_room_code, parse_room_code};
 use crate::protocol::types::{
@@ -67,6 +67,7 @@ pub enum ClientAction {
 pub struct ClientMigrationPlan {
     pub username: String,
     pub custom_relay_url: Option<String>,
+    pub relay_only: bool,
     pub initial_muted: bool,
     pub initial_deafened: bool,
     pub local_only: bool,
@@ -84,11 +85,13 @@ pub struct ClientLaunchParams {
     pub room_code: String,
     pub room_key: Option<String>,
     pub custom_relay_url: Option<String>,
+    pub relay_only: bool,
     pub initial_muted: bool,
     pub initial_deafened: bool,
     pub secret_key: SecretKey,
     pub local_only: bool,
     pub explicit_addr: Option<EndpointAddr>,
+    pub voice_pad_sink: Option<Arc<dyn AudioBackendSink>>,
 }
 
 pub async fn run_client_session(
@@ -141,6 +144,7 @@ pub async fn run_client_session(
     } else {
         EndpointProfile::Production {
             custom_relay_url: params.custom_relay_url.clone(),
+            relay_only: params.relay_only,
         }
     };
 
@@ -157,7 +161,10 @@ pub async fn run_client_session(
 
     let clean_username = sanitize_username(&params.username);
     let my_node_id = ep.id().to_string();
-    let (local_relay_hint, local_direct_addrs) = collect_local_endpoint_hints(&ep);
+    let (local_relay_hint, mut local_direct_addrs) = collect_local_endpoint_hints(&ep);
+    if params.relay_only {
+        local_direct_addrs.clear();
+    }
     let local_muted = Arc::new(AtomicBool::new(params.initial_muted));
     let local_deafened = Arc::new(AtomicBool::new(params.initial_deafened));
 
@@ -373,6 +380,7 @@ pub async fn run_client_session(
             &mut action_rx,
             &mut voice_out_rx,
             &voice_in_tx,
+            &params.voice_pad_sink,
             &local_muted,
             &local_deafened,
             &emit,
@@ -511,6 +519,7 @@ pub async fn run_client_session(
                         return ClientSessionOutcome::PromoteToHost(ClientMigrationPlan {
                             username: clean_username,
                             custom_relay_url: params.custom_relay_url,
+                            relay_only: params.relay_only,
                             initial_muted: local_muted.load(Ordering::Relaxed),
                             initial_deafened: local_deafened.load(Ordering::Relaxed),
                             local_only: params.local_only,
@@ -1068,6 +1077,7 @@ async fn run_connected_loop(
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
     voice_in_tx: &mpsc::Sender<Bytes>,
+    voice_pad_sink: &Option<Arc<dyn AudioBackendSink>>,
     local_muted: &AtomicBool,
     local_deafened: &AtomicBool,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
@@ -1118,6 +1128,7 @@ async fn run_connected_loop(
         action_rx,
         voice_out_rx,
         voice_in_tx,
+        voice_pad_sink,
         local_muted,
         local_deafened,
         emit,
@@ -1152,6 +1163,7 @@ async fn run_connected_loop_inner(
     action_rx: &mut mpsc::Receiver<ClientAction>,
     voice_out_rx: &mut mpsc::Receiver<Bytes>,
     voice_in_tx: &mpsc::Sender<Bytes>,
+    voice_pad_sink: &Option<Arc<dyn AudioBackendSink>>,
     local_muted: &AtomicBool,
     local_deafened: &AtomicBool,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
@@ -1369,16 +1381,20 @@ async fn run_connected_loop_inner(
             maybe_voice_out = voice_out_rx.recv() => {
                 if let Some(dgram) = maybe_voice_out {
                     if let Ok(dg) = VoiceDatagram::decode_bytes(dgram) {
+                        let pad_bucket = voice_pad_sink
+                            .as_ref()
+                            .map_or(0, |s| s.voice_pad_bucket());
                         let seal_res = shared_crypto
                             .read()
                             .map_err(|_| anyhow::anyhow!("crypto lock poisoned"))
                             .and_then(|c| {
-                                c.seal_voice_into(
+                                c.seal_voice_padded_into(
                                     my_peer_id,
                                     dg.target_peer_id,
                                     dg.audio_seq,
                                     dg.flags,
                                     &dg.opus_data,
+                                    pad_bucket,
                                     &mut seal_scratch,
                                 )
                             });
@@ -1399,7 +1415,12 @@ async fn run_connected_loop_inner(
                                 .ok()
                                 .and_then(|c| c.open_voice_into(&raw, &mut open_scratch).ok());
                             if let Some((sender_id, target_peer_id, audio_seq, flags, plain_len)) = opened {
-                                if sender_id != my_peer_id
+                                let is_dummy = (flags & FLAG_DUMMY) != 0;
+                                let is_empty_non_eot =
+                                    plain_len == 0 && (flags & FLAG_END_OF_TALKSPURT) == 0;
+                                if !is_dummy
+                                    && !is_empty_non_eot
+                                    && sender_id != my_peer_id
                                     && (target_peer_id == 0 || target_peer_id == my_peer_id)
                                 {
                                     if let Ok(plain_dg) = VoiceDatagram::encode_parts_into(
