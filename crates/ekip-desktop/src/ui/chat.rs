@@ -6,11 +6,11 @@ use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke
 use image::ImageEncoder;
 
 use crate::diagnostics::{phase as hb_phase, UiHeartbeat};
-use crate::net::events::{AttachmentInfo, AttachmentKind, ChatEntry, PeerDisplay, SessionState};
-use crate::protocol::file_transfer::{
+use ekip_core::net::events::{AttachmentInfo, AttachmentKind, ChatEntry, PeerDisplay, SessionState};
+use ekip_core::protocol::file_transfer::{
     format_bytes, validate_image_attachment, AttachmentCache, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION,
 };
-use crate::ui::bidi::{contains_arabic_or_persian, format_display_text, format_editor_text};
+use crate::ui::rtl::{contains_arabic_or_persian, format_display_text, format_editor_text};
 use crate::ui::icons::{
     draw_check_icon, draw_file_icon, draw_paperclip_icon, draw_shield_icon, draw_trash_icon,
     draw_whisper_icon,
@@ -1143,7 +1143,12 @@ fn ensure_image_texture(
         state.failed_image_decode.insert(transfer_id);
         return None;
     };
-    match image::load_from_memory_with_format(bytes, fmt) {
+    let img_fmt = match fmt {
+        ekip_core::protocol::file_transfer::EkipImageFormat::Png => image::ImageFormat::Png,
+        ekip_core::protocol::file_transfer::EkipImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ekip_core::protocol::file_transfer::EkipImageFormat::WebP => image::ImageFormat::WebP,
+    };
+    match image::load_from_memory_with_format(bytes, img_fmt) {
         Ok(dyn_img) => {
             let scaled = if dyn_img.width() > MAX_PREVIEW_TEXTURE_DIM
                 || dyn_img.height() > MAX_PREVIEW_TEXTURE_DIM
@@ -1930,28 +1935,7 @@ fn open_url_safely(url: &str) {
     if !is_safe_http_url(url) {
         return;
     }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-        let op: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = url;
-    }
+    crate::win32::open_url_safely(url);
 }
 
 fn format_local_hhmm(unix_ms: u64) -> String {
@@ -2316,7 +2300,7 @@ mod tests {
     fn persian_input_galley_stays_in_positive_bounds_and_visible() {
         let ctx = egui::Context::default();
         crate::ui::configure_fonts(&ctx);
-        for theme_id in crate::config::ThemeId::ALL {
+        for theme_id in crate::config_store::ThemeId::ALL {
             crate::ui::theme::set_active_theme(theme_id);
             crate::ui::theme::apply_theme(&ctx, crate::ui::theme::active_theme());
             let mut draft = "سلام، خوبی؟".to_string();

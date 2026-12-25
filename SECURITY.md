@@ -1,6 +1,6 @@
 # Security Policy & Architecture
 
-Ekip is a serverless peer-to-host voice and text chat application for Windows designed for trusted small groups. This document summarizes the implemented security architecture (`Protocol v6`), explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
+Ekip is a serverless peer-to-host voice and text chat application for Windows built as a Cargo workspace separating the platform-agnostic core engine (`crates/ekip-core`) from the Windows desktop shell (`crates/ekip-desktop`). This document summarizes the implemented security architecture (`Protocol v6`), explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
 
 ---
 
@@ -17,6 +17,7 @@ Ekip is a serverless peer-to-host voice and text chat application for Windows de
   - **Hide IP (Relay-Only):** When enabled, direct IP/UDP transports and portmapping are disabled on the `iroh` endpoint and direct addresses are omitted from control messages, routing all traffic through the configured relay server so peer IPs are not exposed to the Host or other members.
 - **AEAD-Bound Whisper Routing Isolation:** Private Whisper voice datagrams carry `target_peer_id` and `FLAG_WHISPER` inside the authenticated 11-byte AEAD associated-data (AAD) header. Tampering with routing metadata fails `ChaCha20-Poly1305` verification, and the host SFU enforces sender identity and forwards Whisper packets exclusively to the target peer.
 - **On-Demand Microphone Capture:** The microphone capture stream remains closed outside active rooms unless the user opens the live mic meter or runs the microphone loopback test in Settings.
+- **Image Header Validation Without Pixel Decoding in Core:** `crates/ekip-core/src/protocol/file_transfer.rs` validates magic bytes (`PNG`, `JPEG`, `WebP`) and parses header dimensions (`<= 4096×4096`) in pure Rust with zero dependency on the `image` crate before `ekip-desktop` decodes textures.
 - **Screen-Share Privacy & Sanitization:** The in-room **Copy Key** button never renders any characters of the 256-bit Room Key on screen, and `EkipID` QR codes encode only `ekip1:...` (never embedding the out-of-band Room Key). Clickable chat URLs are strictly restricted to sanitized `http://` and `https://` schemes launched via Win32 `ShellExecuteW` without shell interpolation. Network control frames enforce strict length limits before allocation. Image attachments are capped at 8 MiB, validated via magic bytes (`PNG`, `JPEG`, `WebP`), and checked for safe pixel dimensions (`<= 4096×4096`) before full decoding. Dangerous bidirectional-override and invisible control characters are stripped from usernames, filenames, and chat text while preserving Persian/RTL display.
 
 ---
@@ -50,7 +51,7 @@ Ekip is built for small, trusted friend groups and explicitly does **not** defen
 
 ## Local Secret Storage
 
-- **Primary Storage:** Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) stores the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember Room Key** is enabled, the 256-bit Room Key (`remembered_room_key`).
+- **Primary Storage (`crates/ekip-desktop/src/secrets_win.rs`):** Implements `ekip_core::secrets::SecretStore` using Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) to store the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember Room Key** is enabled, the 256-bit Room Key (`remembered_room_key`). `ekip-core` itself never touches OS keyrings or the filesystem.
 - **Fallback:** If Windows Credential Manager is unavailable or returns an error, Ekip stores the identity key in `identity.key` next to `config.toml` inside the local app config directory.
 - **No Plaintext Room Keys on Disk:** Room Keys are never written to `config.toml` or any plaintext file; if Credential Manager is unavailable, they remain in memory only (`Zeroizing`) and are scrubbed on disconnect or exit.
 

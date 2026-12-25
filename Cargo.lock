@@ -1378,31 +1378,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "ekip"
-version = "1.8.0"
+name = "ekip-core"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "audiopus",
+ "blake3",
+ "bytes",
+ "iroh",
+ "ml-kem",
+ "nnnoiseless",
+ "postcard",
+ "ring",
+ "ringbuf",
+ "rubato",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "ekip-desktop"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "arabic_reshaper",
  "arboard",
- "audiopus",
- "blake3",
  "bytes",
  "cpal",
  "directories",
  "eframe",
  "egui",
+ "ekip-core",
  "global-hotkey",
  "image",
  "iroh",
  "keyring",
- "ml-kem",
- "nnnoiseless",
- "postcard",
  "reqwest",
  "rfd",
  "ring",
  "ringbuf",
- "rubato",
  "rustls",
  "semver",
  "serde",

@@ -48,7 +48,7 @@ pub fn render_brand_logo(ui: &mut Ui, size: Vec2) {
     );
 }
 
-pub const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+pub const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon.png");
 
 /// Live green audio wave icon (3 concentric right-facing arcs) for speaking members.
 pub fn draw_audio_waves_icon(painter: &egui::Painter, rect: Rect, color: Color32) {

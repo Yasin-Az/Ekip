@@ -1,9 +1,9 @@
-pub mod bidi;
+pub mod rtl;
 pub mod chat;
 pub mod connect;
 pub mod header;
 pub mod icons;
-pub mod qr;
+
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
@@ -15,17 +15,17 @@ use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Color32, Rounding, Stroke};
-use tokio::sync::mpsc;
+use ekip_core::EkipEngine;
 use tracing::warn;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{AppConfig, AudioConfig, HotkeysConfig};
+use crate::config_store::{AppConfig, AudioConfig, HotkeysConfig};
 use crate::diagnostics::{phase as hb_phase, spawn_ui_heartbeat_watchdog, UiHeartbeat};
-use crate::net::events::{
+use ekip_core::net::events::{
     AppEvent, AttachmentInfo, AttachmentKind, ChatEntry, CueKind, KnockDecision, NetworkMetrics,
     PeerDisplay, SessionState, UiCommand,
 };
-use crate::protocol::file_transfer::{
+use ekip_core::protocol::file_transfer::{
     infer_attachment_kind, sanitize_file_name, validate_image_attachment, AttachmentCache,
     MAX_FILE_TRANSFER_BYTES, MAX_IMAGE_BYTES,
 };
@@ -185,7 +185,7 @@ pub trait AppHooks {
     fn on_hotkeys_updated(&mut self, _config: &AppConfig) -> Option<String> {
         None
     }
-    fn on_ptt_config_updated(&mut self, _mode: crate::config::VoiceMode, _ptt_key: &str) {}
+    fn on_ptt_config_updated(&mut self, _mode: crate::config_store::VoiceMode, _ptt_key: &str) {}
     fn on_whisper_config_updated(&mut self, _whisper_key: &str) {}
     fn on_whisper_target_updated(&mut self, _has_target: bool) {}
     fn poll_hotkey_events(&mut self) -> Vec<HotkeyTrigger> {
@@ -276,8 +276,7 @@ pub struct EkipApp {
     heartbeat: Arc<UiHeartbeat>,
     peer_prefs_dirty_until: Option<Instant>,
 
-    ui_tx: mpsc::Sender<UiCommand>,
-    app_rx: std_mpsc::Receiver<AppEvent>,
+    engine: EkipEngine,
     bg_action_tx: std_mpsc::Sender<BgUiAction>,
     bg_action_rx: std_mpsc::Receiver<BgUiAction>,
     updater: UpdaterController,
@@ -292,8 +291,7 @@ impl EkipApp {
         local_node_id: String,
         initial_room_key: String,
         warning_banner: Option<String>,
-        ui_tx: mpsc::Sender<UiCommand>,
-        app_rx: std_mpsc::Receiver<AppEvent>,
+        engine: EkipEngine,
         hooks: Box<dyn AppHooks>,
         shutdown_threads: Arc<AtomicBool>,
     ) -> Self {
@@ -308,7 +306,7 @@ impl EkipApp {
             cc.egui_ctx.clone(),
             config.clone(),
             audio_state,
-            ui_tx.clone(),
+            engine.command_sender(),
             force_quit.clone(),
             shutdown_threads.clone(),
         ) {
@@ -345,9 +343,9 @@ impl EkipApp {
         let last_preview_audio = config.audio.clone();
         let last_preview_hotkeys = config.hotkeys.clone();
         let (updater, updater_rx) =
-            UpdaterController::new(tokio::runtime::Handle::current(), cc.egui_ctx.clone());
+            UpdaterController::new(engine.runtime_handle(), cc.egui_ctx.clone());
 
-        let _ = ui_tx.try_send(UiCommand::RefreshDevices);
+        let _ = engine.send_command(UiCommand::RefreshDevices);
         let heartbeat = UiHeartbeat::new();
         spawn_ui_heartbeat_watchdog(
             heartbeat.clone(),
@@ -406,8 +404,7 @@ impl EkipApp {
             shutdown_threads,
             heartbeat,
             peer_prefs_dirty_until: None,
-            ui_tx,
-            app_rx,
+            engine,
             bg_action_tx,
             bg_action_rx,
             updater,
@@ -546,7 +543,7 @@ impl EkipApp {
     }
 
     fn send_cmd(&self, cmd: UiCommand) {
-        if let Err(err) = self.ui_tx.try_send(cmd) {
+        if let Err(err) = self.engine.send_command(cmd) {
             warn!("UiCommand channel full or closed: {}", err);
         }
     }
@@ -776,7 +773,7 @@ impl EkipApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.app_rx.try_recv() {
+        while let Some(ev) = self.engine.try_recv_event() {
             match ev {
                 AppEvent::SessionChanged(new_state) => {
                     let now_disconnected = matches!(new_state, SessionState::Disconnected);
@@ -2146,7 +2143,7 @@ impl eframe::App for EkipApp {
                 .show(ctx, |ui| {
                     ui.set_max_width(360.0);
                     for req in &self.pending_join_requests {
-                        let req_name = crate::ui::bidi::format_display_text(&req.username);
+                        let req_name = crate::ui::rtl::format_display_text(&req.username);
                         let short_id: String = req.node_id.chars().take(12).collect();
                         egui::Frame::none()
                             .fill(t.bg_surface)
@@ -2241,7 +2238,7 @@ impl eframe::App for EkipApp {
                 let t = active_theme();
                 let mut open = true;
                 let mut confirmed = false;
-                let display_name = crate::ui::bidi::format_display_text(&kick_username);
+                let display_name = crate::ui::rtl::format_display_text(&kick_username);
                 egui::Window::new("Confirm Kick")
                     .open(&mut open)
                     .collapsible(false)
@@ -2356,27 +2353,7 @@ impl eframe::App for EkipApp {
 }
 
 fn flash_taskbar_if_unfocused(ctx: &egui::Context, deafened: bool) {
-    if deafened || ctx.input(|i| i.focused) {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        if let Some(hwnd_val) = crate::tray::capture_ekip_hwnd() {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                FlashWindowEx, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
-            };
-            let info = FLASHWINFO {
-                cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                hwnd: hwnd_val as windows_sys::Win32::Foundation::HWND,
-                dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
-                uCount: 3,
-                dwTimeout: 0,
-            };
-            unsafe {
-                FlashWindowEx(&info);
-            }
-        }
-    }
+    crate::win32::flash_taskbar_if_unfocused(ctx, deafened);
 }
 
 fn clear_active_room_key_state(
@@ -2581,7 +2558,7 @@ fn active_monitor_work_area_logical(ctx: &egui::Context) -> egui::Rect {
 
         let ppp = ctx.pixels_per_point().max(1.0);
         unsafe {
-            let hmon = if let Some(hwnd) = crate::tray::capture_ekip_hwnd() {
+            let hmon = if let Some(hwnd) = crate::win32::capture_ekip_hwnd() {
                 MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
             } else {
                 MonitorFromWindow(0, MONITOR_DEFAULTTOPRIMARY)
@@ -2736,7 +2713,7 @@ mod tests {
 
     #[test]
     fn active_room_key_is_cleared_on_disconnect_reset() {
-        let key = crate::protocol::auth::generate_room_key().unwrap();
+        let key = ekip_core::protocol::auth::generate_room_key().unwrap();
         let mut room_key_active = true;
         let mut active_room_key = Some(key);
         let mut key_copied_until = Some(Instant::now() + std::time::Duration::from_secs(2));
@@ -2749,6 +2726,27 @@ mod tests {
         assert!(!room_key_active);
         assert!(active_room_key.is_none());
         assert!(key_copied_until.is_none());
+    }
+
+    #[test]
+    fn startup_updater_controller_via_engine_handle_works_without_ambient_tokio_runtime() {
+        // Guard against regressions where `Handle::current()` is called on the synchronous UI thread.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let engine = EkipEngine::new(
+            ekip_core::config::AudioConfig::default(),
+            std::collections::HashMap::new(),
+            false,
+            Arc::new(ekip_core::InMemorySecretStore::new()),
+            Arc::new(ekip_core::audio::NullAudioBackend::new()),
+            Arc::new(|| {}),
+        )
+        .expect("EkipEngine must initialize cleanly outside a Tokio runtime");
+
+        let ctx = egui::Context::default();
+        let (_updater, _updater_rx) = UpdaterController::new(engine.runtime_handle(), ctx);
+
+        engine.shutdown();
     }
 
     #[test]

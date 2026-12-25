@@ -1,11 +1,11 @@
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
-use crate::config::{
+use crate::config_store::{
     AppConfig, BitratePreset, NoiseSuppressionMode, SpatialAudioMode, ThemeId, VoiceMode,
 };
-use crate::net::events::AudioDeviceStatus;
-use crate::protocol::file_transfer::format_bytes;
-use crate::ui::bidi::format_display_text;
+use ekip_core::net::events::AudioDeviceStatus;
+use ekip_core::protocol::file_transfer::format_bytes;
+use crate::ui::rtl::format_display_text;
 use crate::ui::icons::{draw_check_icon, draw_github_icon, APP_VERSION, DEVELOPER_URL};
 use crate::ui::theme::{active_theme, theme_for_id};
 use crate::updater::{releases_page_url, ReleaseInfo};
@@ -1953,12 +1953,12 @@ mod tests {
                 crate::ui::theme::apply_theme(&ctx, theme_for_id(ThemeId::NordicFrost));
                 let mut cfg = AppConfig::default();
                 cfg.audio.voice_mode = mode;
-                cfg.trusted_peers.push(crate::config::TrustedPeer {
+                cfg.trusted_peers.push(crate::config_store::TrustedPeer {
                     node_id: "abcdef1234567890abcdef1234567890".into(),
                     display_name: "VeryLongPeerDisplayNameForWrappingTest".into(),
                     added_at: 1,
                 });
-                cfg.banned_peers.push(crate::config::BannedPeer {
+                cfg.banned_peers.push(crate::config_store::BannedPeer {
                     node_id: "1234567890abcdef1234567890abcdef".into(),
                     display_name: "BannedUserExampleName".into(),
                 });

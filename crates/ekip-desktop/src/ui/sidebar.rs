@@ -5,10 +5,10 @@ const MOUSE_WHISPER_HOLD_MS: u128 = 220;
 
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
-use crate::audio::spatial::{compute_spatial_pans, spatial_position_badge};
-use crate::config::{BitratePreset, PeerAudioPref, SpatialAudioMode};
-use crate::net::events::PeerDisplay;
-use crate::ui::bidi::format_display_text;
+use ekip_core::audio::spatial::{compute_spatial_pans, spatial_position_badge};
+use crate::config_store::{BitratePreset, PeerAudioPref, SpatialAudioMode};
+use ekip_core::net::events::PeerDisplay;
+use crate::ui::rtl::format_display_text;
 use crate::ui::icons::{
     draw_audio_waves_icon, draw_check_icon, draw_chevron_icon, draw_crown_icon,
     draw_headphone_icon, draw_lock_icon, draw_mic_icon, draw_sliders_icon, draw_sparkle_icon,
@@ -1413,7 +1413,7 @@ pub fn avatar_color(name: &str) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ThemeId;
+    use crate::config_store::ThemeId;
     use crate::ui::theme::{apply_theme, set_active_theme};
 
     fn make_peers(n: usize) -> Vec<PeerDisplay> {

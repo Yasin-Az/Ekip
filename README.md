@@ -7,7 +7,7 @@
 
 A lightweight, serverless P2P voice & text chat app for Windows — built to be fast, private, and completely install-free.
 
-I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. With Ekip, you run a single portable `.exe` (~19.6 MB), start a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
+I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. With Ekip, you run a single portable `.exe` (~19.8 MiB), start a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
 
 ---
 
@@ -43,15 +43,16 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 
 ---
 
-## Engineering & Optimization Snapshot (`v1.8.0`)
+## Engineering & Optimization Snapshot (`v1.9.0`)
 
 | Area | Optimization | Outcome |
 | :--- | :--- | :--- |
-| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v6`) + optional 256-bit out-of-band PSK + 10-minute automatic session rekeying | Continuous post-quantum forward secrecy with **no bloat** (~19.6 MB single `.exe`) |
+| **Workspace Architecture** | Split into platform-agnostic **`crates/ekip-core`** (UniFFI-friendly `EkipEngine`, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + thin **`crates/ekip-desktop`** shell | Ready for `v2.0.0` Android client with zero GUI/audio/keyring deps in core (**19.79 MiB** single `.exe`) |
+| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v6`) + optional 256-bit out-of-band PSK + 10-minute automatic session rekeying | Continuous post-quantum forward secrecy, 100% wire-compatible with `v1.8.0` |
 | **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
-| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **90+ offline unit & integration tests** |
+| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **86 offline unit & integration tests** (`ekip-core`: 51, `ekip-desktop`: 35; 1 live-network test ignored) |
 | **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`) | Stable RAM/VRAM across long sessions |
 
 ---

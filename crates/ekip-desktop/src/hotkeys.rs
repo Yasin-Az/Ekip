@@ -7,9 +7,9 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tokio::sync::mpsc;
 use tracing::warn;
 
-use crate::config::{AppConfig, VoiceMode};
-use crate::net::events::UiCommand;
-use crate::secrets;
+use crate::config_store::{AppConfig, VoiceMode};
+use ekip_core::net::events::UiCommand;
+use crate::secrets_win as secrets;
 use crate::ui::{AppHooks, HotkeyTrigger};
 
 #[derive(Debug, Clone, Copy)]

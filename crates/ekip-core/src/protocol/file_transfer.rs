@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -62,9 +61,17 @@ pub struct FileStreamHeader {
     pub sent_at_unix_ms: u64,
 }
 
+/// Allowed image container formats validated directly from magic bytes (zero `image` crate dep in core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EkipImageFormat {
+    Png,
+    Jpeg,
+    WebP,
+}
+
 /// Validates image size (<= 8 MiB), real magic bytes (PNG/JPEG/WebP), and image header
 /// dimensions (<= 4096x4096) BEFORE performing full pixel decoding (anti-decompression-bomb / anti-OOM).
-pub fn validate_image_attachment(bytes: &[u8]) -> Result<(u32, u32, image::ImageFormat)> {
+pub fn validate_image_attachment(bytes: &[u8]) -> Result<(u32, u32, EkipImageFormat)> {
     if bytes.is_empty() || (bytes.len() as u64) > MAX_IMAGE_BYTES {
         bail!(
             "Image size {} exceeds 8 MB limit ({} bytes)",
@@ -76,9 +83,7 @@ pub fn validate_image_attachment(bytes: &[u8]) -> Result<(u32, u32, image::Image
     let fmt = detect_image_magic(bytes)
         .context("Invalid or unsupported image magic header (allowed: PNG, JPEG, WebP)")?;
 
-    let reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
-    let (w, h) = reader
-        .into_dimensions()
+    let (w, h) = parse_image_dimensions(bytes, fmt)
         .context("Failed reading image header dimensions")?;
 
     if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
@@ -92,15 +97,98 @@ pub fn validate_image_attachment(bytes: &[u8]) -> Result<(u32, u32, image::Image
     Ok((w, h, fmt))
 }
 
-fn detect_image_magic(bytes: &[u8]) -> Option<image::ImageFormat> {
+fn detect_image_magic(bytes: &[u8]) -> Option<EkipImageFormat> {
     if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        Some(image::ImageFormat::Png)
+        Some(EkipImageFormat::Png)
     } else if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some(image::ImageFormat::Jpeg)
+        Some(EkipImageFormat::Jpeg)
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(image::ImageFormat::WebP)
+        Some(EkipImageFormat::WebP)
     } else {
         None
+    }
+}
+
+fn parse_image_dimensions(bytes: &[u8], fmt: EkipImageFormat) -> Option<(u32, u32)> {
+    match fmt {
+        EkipImageFormat::Png => {
+            if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+                return None;
+            }
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            Some((w, h))
+        }
+        EkipImageFormat::Jpeg => {
+            // Walk JPEG marker segments until SOF (0xC0..=0xCF excluding DHT=0xC4, JPG=0xC8, DAC=0xCC)
+            let mut i = 2usize;
+            while i + 1 < bytes.len() {
+                if bytes[i] != 0xFF {
+                    return None;
+                }
+                while i < bytes.len() && bytes[i] == 0xFF {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let marker = bytes[i];
+                i += 1;
+                if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD9) {
+                    continue;
+                }
+                if i + 2 > bytes.len() {
+                    return None;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    return None;
+                }
+                if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                    if seg_len < 7 {
+                        return None;
+                    }
+                    let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                    let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                    return Some((w, h));
+                }
+                i += seg_len;
+            }
+            None
+        }
+        EkipImageFormat::WebP => {
+            if bytes.len() < 20 {
+                return None;
+            }
+            match &bytes[12..16] {
+                b"VP8X" => {
+                    if bytes.len() < 30 {
+                        return None;
+                    }
+                    let w = 1 + (bytes[24] as u32 | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+                    let h = 1 + (bytes[27] as u32 | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+                    Some((w, h))
+                }
+                b"VP8L" => {
+                    if bytes.len() < 25 || bytes[20] != 0x2F {
+                        return None;
+                    }
+                    let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                    let w = (bits & 0x3FFF) + 1;
+                    let h = ((bits >> 14) & 0x3FFF) + 1;
+                    Some((w, h))
+                }
+                b"VP8 " => {
+                    if bytes.len() < 30 || &bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                        return None;
+                    }
+                    let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+                    let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+                    Some((w, h))
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -505,14 +593,17 @@ mod tests {
         // Reject fake extension / invalid magic bytes
         assert!(validate_image_attachment(b"not a real png file at all").is_err());
 
-        // Valid 1x1 PNG works
-        let tiny_img = image::DynamicImage::new_rgba8(1, 1);
-        let mut tiny_png = Vec::new();
-        tiny_img
-            .write_to(&mut Cursor::new(&mut tiny_png), image::ImageFormat::Png)
-            .unwrap();
+        // Valid 1x1 PNG header works without pulling in the `image` crate
+        let tiny_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, // width = 1
+            0x00, 0x00, 0x00, 0x01, // height = 1
+            0x08, 0x06, 0x00, 0x00, 0x00, // bit depth, RGBA, etc.
+            0x1F, 0x15, 0xC4, 0x89, // CRC32
+        ];
         let (w, h, fmt) = validate_image_attachment(&tiny_png).unwrap();
-        assert_eq!((w, h, fmt), (1, 1, image::ImageFormat::Png));
+        assert_eq!((w, h, fmt), (1, 1, EkipImageFormat::Png));
 
         // Synthesize a minimal PNG IHDR claiming 8192x8192 pixels (decompression bomb) in tiny payload
         let mut bomb_png = tiny_png.clone();

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use egui::{Color32, Rounding, Stroke, Visuals};
 
-use crate::config::ThemeId;
+use crate::config_store::ThemeId;
 
 #[derive(Debug, Clone, Copy)]
 pub struct EkipTheme {

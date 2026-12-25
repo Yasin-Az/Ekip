@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 
-use crate::config::BitratePreset;
-use crate::net::events::{NetworkMetrics, PathKind, SessionState};
+use crate::config_store::BitratePreset;
+use ekip_core::net::events::{NetworkMetrics, PathKind, SessionState};
 use crate::ui::icons::{
     draw_approval_icon, draw_check_icon, draw_copy_icon, draw_disconnect_icon, draw_key_icon,
     draw_lock_icon, draw_qr_icon, draw_win_close_icon, draw_win_maximize_icon,
@@ -802,7 +802,7 @@ pub fn render_ekip_qr_modal(
         keep_open = false;
     }
 
-    let qr_res = crate::ui::qr::QrMatrix::encode_m(room_code.as_bytes());
+    let qr_res = ekip_core::qr::QrMatrix::encode_m(room_code.as_bytes());
     let inner_w = 290.0_f32;
 
     egui::Window::new("EkipID QR Code")
@@ -985,7 +985,7 @@ pub fn render_ekip_qr_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ThemeId;
+    use crate::config_store::ThemeId;
     use crate::ui::theme::{apply_theme, set_active_theme, theme_for_id};
 
     #[test]

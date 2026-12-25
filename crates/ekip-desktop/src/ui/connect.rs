@@ -2,10 +2,10 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
 
-use crate::config::{HostAccessMode, SavedRoom};
-use crate::net::events::SessionState;
-use crate::protocol::auth::{generate_room_key, parse_room_key};
-use crate::ui::bidi::format_display_text;
+use crate::config_store::{HostAccessMode, SavedRoom};
+use ekip_core::net::events::SessionState;
+use ekip_core::protocol::auth::{generate_room_key, parse_room_key};
+use crate::ui::rtl::format_display_text;
 use crate::ui::icons::{
     draw_check_icon, draw_gear_icon, draw_refresh_icon, draw_win_close_icon,
     draw_win_minimize_icon, render_brand_logo, APP_VERSION, DEVELOPER_URL,
@@ -1394,7 +1394,7 @@ mod tests {
             },
         ];
 
-        for theme in crate::config::ThemeId::ALL {
+        for theme in crate::config_store::ThemeId::ALL {
             crate::ui::theme::set_active_theme(theme);
             crate::ui::theme::apply_theme(&ctx, active_theme());
             for status in [

@@ -129,14 +129,14 @@ pub fn spawn_network_supervisor(
     secret_key: SecretKey,
     mut ui_rx: mpsc::Receiver<UiCommand>,
     app_tx: std_mpsc::Sender<AppEvent>,
-    egui_ctx: egui::Context,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
     mut voice_out_rx: mpsc::Receiver<Bytes>,
     voice_in_tx: mpsc::Sender<Bytes>,
     audio_sink: std::sync::Arc<dyn AudioBackendSink>,
 ) {
     let emit = move |ev: AppEvent| {
         let _ = app_tx.send(ev);
-        egui_ctx.request_repaint();
+        (notify_ui)();
     };
 
     // Route outgoing encoded voice frames to whichever session is active.
@@ -1083,17 +1083,15 @@ mod tests {
             .expect("client roster join timeout");
         }
 
-        // Alice sends a valid PNG image + 128 KB file payload via dedicated uni stream -> Host + Bob receive them
-        let mut png_bytes = Vec::new();
-        {
-            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([16, 185, 129, 255]));
-            image::DynamicImage::ImageRgba8(img)
-                .write_to(
-                    &mut std::io::Cursor::new(&mut png_bytes),
-                    image::ImageFormat::Png,
-                )
-                .unwrap();
-        }
+        // Alice sends a valid PNG header image + 128 KB file payload via dedicated uni stream -> Host + Bob receive them
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x04, // width = 4
+            0x00, 0x00, 0x00, 0x04, // height = 4
+            0x08, 0x06, 0x00, 0x00, 0x00,
+            0xA9, 0xF1, 0x9E, 0x7E,
+        ];
         c1_act_tx
             .send(ClientAction::SendAttachment {
                 transfer_id: 777,
@@ -1371,16 +1369,14 @@ mod tests {
         }
 
         // Bob sends an attachment -> Host can delete it too
-        let mut bob_png = Vec::new();
-        {
-            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 255, 255, 255]));
-            image::DynamicImage::ImageRgba8(img)
-                .write_to(
-                    &mut std::io::Cursor::new(&mut bob_png),
-                    image::ImageFormat::Png,
-                )
-                .unwrap();
-        }
+        let bob_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x02, // width = 2
+            0x00, 0x00, 0x00, 0x02, // height = 2
+            0x08, 0x06, 0x00, 0x00, 0x00,
+            0x72, 0xB6, 0x0D, 0x24,
+        ];
         c2_act_tx
             .send(ClientAction::SendAttachment {
                 transfer_id: 9001,

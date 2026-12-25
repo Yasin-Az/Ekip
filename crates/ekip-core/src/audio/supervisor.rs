@@ -9,13 +9,13 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::audio::capture::{list_input_devices, open_capture_stream, CaptureResampler};
 use crate::audio::codec::{OpusDecoder, OpusEncoder, FRAME_SAMPLES};
 use crate::audio::cues::CuePlayer;
+use crate::audio::device::AudioDeviceBackend;
 use crate::audio::enhance::PeerEnhanceProcessor;
 use crate::audio::jitter::PeerJitterBuffer;
 use crate::audio::pipeline::{CapturePipeline, CaptureTxPacket};
-use crate::audio::playback::{list_output_devices, open_playback_stream, PlaybackResampler};
+use crate::audio::resample::{CaptureResampler, PlaybackResampler};
 use crate::audio::spatial::{compute_spatial_pans, PeerSpatialProcessor};
 use crate::config::{AudioConfig, PeerAudioPref, VoiceMode};
 use crate::net::events::{AppEvent, AudioDeviceStatus, CueKind};
@@ -56,18 +56,20 @@ struct SharedAudioState {
 
 pub struct AudioSupervisor {
     shared: Arc<SharedAudioState>,
+    backend: Arc<dyn AudioDeviceBackend>,
     app_tx: std_mpsc::Sender<AppEvent>,
-    egui_ctx: egui::Context,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl AudioSupervisor {
     pub fn start(
         initial_config: AudioConfig,
         initial_peer_prefs: HashMap<String, PeerAudioPref>,
+        backend: Arc<dyn AudioDeviceBackend>,
         voice_out_tx: mpsc::Sender<Bytes>,
         voice_in_rx: mpsc::Receiver<Bytes>,
         app_tx: std_mpsc::Sender<AppEvent>,
-        egui_ctx: egui::Context,
+        notify_ui: Arc<dyn Fn() + Send + Sync>,
         shutdown: Arc<AtomicBool>,
     ) -> Arc<Self> {
         let shared = Arc::new(SharedAudioState {
@@ -102,19 +104,21 @@ impl AudioSupervisor {
 
         let sup = Arc::new(Self {
             shared: shared.clone(),
+            backend: backend.clone(),
             app_tx: app_tx.clone(),
-            egui_ctx: egui_ctx.clone(),
+            notify_ui: notify_ui.clone(),
         });
 
         // Capture & Encode thread
         {
             let shared = shared.clone();
+            let backend = backend.clone();
             let app_tx = app_tx.clone();
-            let egui_ctx = egui_ctx.clone();
+            let notify_ui = notify_ui.clone();
             std::thread::Builder::new()
                 .name("ekip-audio-capture".into())
                 .spawn(move || {
-                    run_capture_loop(shared, voice_out_tx, loopback_prod, app_tx, egui_ctx);
+                    run_capture_loop(shared, backend, voice_out_tx, loopback_prod, app_tx, notify_ui);
                 })
                 .expect("spawn capture thread");
         }
@@ -122,12 +126,13 @@ impl AudioSupervisor {
         // Playback & Jitter Mixer thread
         {
             let shared = shared.clone();
+            let backend = backend.clone();
             let app_tx = app_tx.clone();
-            let egui_ctx = egui_ctx.clone();
+            let notify_ui = notify_ui.clone();
             std::thread::Builder::new()
                 .name("ekip-audio-playback".into())
                 .spawn(move || {
-                    run_playback_loop(shared, voice_in_rx, loopback_cons, app_tx, egui_ctx);
+                    run_playback_loop(shared, backend, voice_in_rx, loopback_cons, app_tx, notify_ui);
                 })
                 .expect("spawn playback thread");
         }
@@ -138,7 +143,7 @@ impl AudioSupervisor {
 
     fn emit(&self, ev: AppEvent) {
         let _ = self.app_tx.send(ev);
-        self.egui_ctx.request_repaint();
+        (self.notify_ui)();
     }
 
     fn emit_local_whisper_state(&self) {
@@ -286,8 +291,8 @@ impl AudioBackendSink for AudioSupervisor {
     }
 
     fn on_refresh_devices(&self) {
-        let inputs = list_input_devices();
-        let outputs = list_output_devices();
+        let inputs = self.backend.list_input_devices();
+        let outputs = self.backend.list_output_devices();
         self.emit(AppEvent::AudioDevicesEnumerated { inputs, outputs });
     }
 
@@ -391,12 +396,12 @@ impl AudioBackendSink for AudioSupervisor {
 fn emit_device_statuses(
     shared: &SharedAudioState,
     app_tx: &std_mpsc::Sender<AppEvent>,
-    egui_ctx: &egui::Context,
+    notify_ui: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let input = shared.input_status.lock().unwrap().clone();
     let output = shared.output_status.lock().unwrap().clone();
     let _ = app_tx.send(AppEvent::AudioDeviceStatusChanged { input, output });
-    egui_ctx.request_repaint();
+    (notify_ui)();
 }
 
 /// Advances the monotonic per-session voice sequence number without ever wrapping under a key epoch.
@@ -425,10 +430,11 @@ fn alloc_audio_seq(seq: &mut u32, warned: &mut bool) -> Option<u32> {
 
 fn run_capture_loop(
     shared: Arc<SharedAudioState>,
+    backend: Arc<dyn AudioDeviceBackend>,
     voice_out_tx: mpsc::Sender<Bytes>,
     mut loopback_prod: HeapProd<f32>,
     app_tx: std_mpsc::Sender<AppEvent>,
-    egui_ctx: egui::Context,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut cached_cfg = shared.config.read().unwrap().clone();
     let mut current_masking = shared.traffic_masking.load(Ordering::Acquire);
@@ -442,7 +448,7 @@ fn run_capture_loop(
             *shared.input_status.lock().unwrap() = AudioDeviceStatus::Error {
                 reason: "Opus encoder init failed".into(),
             };
-            emit_device_statuses(&shared, &app_tx, &egui_ctx);
+            emit_device_statuses(&shared, &app_tx, &notify_ui);
             return;
         }
     };
@@ -484,13 +490,13 @@ fn run_capture_loop(
         };
         shared.config_dirty_capture.store(false, Ordering::Release);
 
-        let stream_res = open_capture_stream(dev_pref.as_deref());
+        let stream_res = backend.open_capture(dev_pref.as_deref());
         let mut handle = match stream_res {
             Ok(h) => {
                 backoff = Duration::from_millis(500);
                 fallback_to_default = false;
                 *shared.input_status.lock().unwrap() = AudioDeviceStatus::Ok;
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 info!("Audio capture started ({} Hz)", h.sample_rate);
                 h
             }
@@ -499,7 +505,7 @@ fn run_capture_loop(
                 *shared.input_status.lock().unwrap() = AudioDeviceStatus::Recovering {
                     reason: format!("{err}"),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 std::thread::sleep(backoff);
                 backoff = Duration::from_secs(2);
                 continue;
@@ -512,7 +518,7 @@ fn run_capture_loop(
                 *shared.input_status.lock().unwrap() = AudioDeviceStatus::Error {
                     reason: format!("Resampler error: {err}"),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 std::thread::sleep(backoff);
                 continue;
             }
@@ -537,7 +543,7 @@ fn run_capture_loop(
                         speaking: false,
                         mic_level_db: -65.0,
                     });
-                    egui_ctx.request_repaint();
+                    (notify_ui)();
                 }
                 break;
             }
@@ -547,12 +553,12 @@ fn run_capture_loop(
                 *shared.input_status.lock().unwrap() = AudioDeviceStatus::Recovering {
                     reason: "Mic disconnected — falling back to System Default".into(),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 let _ = app_tx.send(AppEvent::NonBlockingWarning {
                     message: "Input device disconnected; switching to System Default...".into(),
                 });
-                let inputs = list_input_devices();
-                let outputs = list_output_devices();
+                let inputs = backend.list_input_devices();
+                let outputs = backend.list_output_devices();
                 let _ = app_tx.send(AppEvent::AudioDevicesEnumerated { inputs, outputs });
                 std::thread::sleep(backoff);
                 backoff = Duration::from_secs(2);
@@ -765,7 +771,7 @@ fn run_capture_loop(
                         speaking: effective_speaking,
                         mic_level_db: mic_db,
                     });
-                    egui_ctx.request_repaint();
+                    (notify_ui)();
                 }
             }
 
@@ -837,10 +843,11 @@ struct PeerPlaybackEntry {
 
 fn run_playback_loop(
     shared: Arc<SharedAudioState>,
+    backend: Arc<dyn AudioDeviceBackend>,
     mut voice_in_rx: mpsc::Receiver<Bytes>,
     mut loopback_cons: HeapCons<f32>,
     app_tx: std_mpsc::Sender<AppEvent>,
-    egui_ctx: egui::Context,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut peers: HashMap<u16, PeerPlaybackEntry> = HashMap::new();
     let mut cues = CuePlayer::new();
@@ -869,12 +876,12 @@ fn run_playback_loop(
         };
         shared.config_dirty_playback.store(false, Ordering::Release);
 
-        let mut handle = match open_playback_stream(dev_pref.as_deref()) {
+        let mut handle = match backend.open_playback(dev_pref.as_deref()) {
             Ok(h) => {
                 backoff = Duration::from_millis(500);
                 fallback_to_default = false;
                 *shared.output_status.lock().unwrap() = AudioDeviceStatus::Ok;
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 info!("Audio playback started ({} Hz)", h.sample_rate);
                 h
             }
@@ -883,7 +890,7 @@ fn run_playback_loop(
                 *shared.output_status.lock().unwrap() = AudioDeviceStatus::Recovering {
                     reason: format!("{err}"),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 std::thread::sleep(backoff);
                 backoff = Duration::from_secs(2);
                 continue;
@@ -896,7 +903,7 @@ fn run_playback_loop(
                 *shared.output_status.lock().unwrap() = AudioDeviceStatus::Error {
                     reason: format!("Playback resampler error: {err}"),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 std::thread::sleep(backoff);
                 continue;
             }
@@ -914,12 +921,12 @@ fn run_playback_loop(
                 *shared.output_status.lock().unwrap() = AudioDeviceStatus::Recovering {
                     reason: "Speaker disconnected — falling back to System Default".into(),
                 };
-                emit_device_statuses(&shared, &app_tx, &egui_ctx);
+                emit_device_statuses(&shared, &app_tx, &notify_ui);
                 let _ = app_tx.send(AppEvent::NonBlockingWarning {
                     message: "Output device disconnected; switching to System Default...".into(),
                 });
-                let inputs = list_input_devices();
-                let outputs = list_output_devices();
+                let inputs = backend.list_input_devices();
+                let outputs = backend.list_output_devices();
                 let _ = app_tx.send(AppEvent::AudioDevicesEnumerated { inputs, outputs });
                 std::thread::sleep(backoff);
                 backoff = Duration::from_secs(2);
@@ -1014,7 +1021,7 @@ fn run_playback_loop(
                         peer_id: pid,
                         speaking: active,
                     });
-                    egui_ctx.request_repaint();
+                    (notify_ui)();
                 }
 
                 let eff_whisper = active && is_whisper;
@@ -1027,7 +1034,7 @@ fn run_playback_loop(
                     if eff_whisper && sound_cues_enabled && !deafened {
                         cues.enqueue(CueKind::WhisperStart);
                     }
-                    egui_ctx.request_repaint();
+                    (notify_ui)();
                 }
 
                 if entry.whisper_this_tick {

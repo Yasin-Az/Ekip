@@ -7,8 +7,8 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::config::AppConfig;
-use crate::net::events::UiCommand;
+use crate::config_store::AppConfig;
+use ekip_core::net::events::UiCommand;
 use crate::ui::LocalAudioState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
