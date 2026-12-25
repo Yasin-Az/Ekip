@@ -25,7 +25,7 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Always-On Hybrid Post-Quantum Handshake:** Every peer connection uses an ephemeral **X25519 + ML-KEM-768 (FIPS 203)** hybrid key exchange + `HKDF-SHA256` transcript-bound link keys, with `ChaCha20-Poly1305` AEAD and domain-separated session keys (`media-voice`, `media-chat`, `media-file`).
 - **Two Clean Access Modes (No Weak Passwords):**
   - **Host Approval (Default):** Joining peers wait outside with zero encryption keys, chat history, or audio until the host explicitly accepts them.
-- **256-Bit Out-of-Band Room Key (PSK) (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with explicit Host-to-Client key confirmation in `JoinAccept`, fail-closed downgrade prevention on the client, and a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
+  - **256-Bit Out-of-Band Room Key (PSK) (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with explicit Host-to-Client key confirmation in `JoinAccept`, fail-closed downgrade prevention on the client, and a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
 - **Continuous Forward Secrecy & Replay Protection:** Active rooms automatically rotate session keys every 10 minutes (with a 5-second prior-voice grace TTL; kick/ban drops the previous voice epoch immediately). Incoming voice datagrams enforce a 128-bit sliding replay window, and file transfers use fresh random 16-byte per-transfer nonces.
 - **Traffic Masking & IP Privacy (Optional):**
   - **Traffic Masking (Constant-Rate):** Locks Opus to CBR, pads voice payloads to fixed buckets, emits encrypted dummy cover packets at 50 Hz during silence/mute, and hides talkspurt/dummy flags inside the encrypted payload. Chat messages are always padded to 256-byte multiples.
@@ -53,7 +53,7 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
 | **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **92 offline unit & integration tests** (`ekip-core`: 55, `ekip-desktop`: 37; 1 live-network test ignored) |
-| **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`) | Stable RAM/VRAM across long sessions |
+| **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`), plus off-thread image decoding with `image::Limits` | Stable RAM/VRAM & stutter-free UI across long sessions |
 
 ---
 
@@ -82,8 +82,8 @@ Requires the Rust toolchain (`cargo`) on Windows:
 ```bash
 git clone https://github.com/Yasin-Az/Ekip.git
 cd Ekip
-cargo test
-cargo build --release
+cargo test --workspace
+cargo build --release -p ekip-desktop
 ```
 
 ## Development Workflow
