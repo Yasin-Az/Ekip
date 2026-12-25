@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
     let (initial_room_key, key_store_warn) = if config.remember_room_key {
         secrets_win::load_remembered_room_key()
     } else {
-        (String::new(), None)
+        (zeroize::Zeroizing::new(String::new()), None)
     };
 
     let native_options = eframe::NativeOptions {

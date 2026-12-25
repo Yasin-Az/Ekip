@@ -389,10 +389,12 @@ fn run_tray_thread(
                     TrayAction::QuitApp => {
                         force_quit.store(true, Ordering::SeqCst);
                         shutdown_threads.store(true, Ordering::SeqCst);
-                        let _ = current_config.save();
+                        // Do NOT save tray's potentially stale config snapshot; EkipApp owns config.toml.
                         let _ = ui_tx.try_send(UiCommand::SetMicTest { enabled: false });
                         let _ = ui_tx.try_send(UiCommand::Disconnect);
                         drop(tray_icon);
+                        // Brief grace window so HostMigrating / Disconnect can flush over QUIC.
+                        std::thread::sleep(std::time::Duration::from_millis(200));
                         std::process::exit(0);
                     }
                 }
@@ -410,8 +412,10 @@ fn run_tray_thread(
                 TrayAction::QuitApp => {
                     force_quit.store(true, Ordering::SeqCst);
                     shutdown_threads.store(true, Ordering::SeqCst);
+                    let _ = ui_tx.try_send(UiCommand::SetMicTest { enabled: false });
                     let _ = ui_tx.try_send(UiCommand::Disconnect);
                     drop(tray_icon);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                     std::process::exit(0);
                 }
                 _ => {}

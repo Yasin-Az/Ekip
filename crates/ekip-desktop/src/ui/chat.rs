@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Instant;
 
+use bytes::Bytes;
 use egui::{Align, Color32, Layout, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use image::ImageEncoder;
 
@@ -22,6 +25,24 @@ use crate::ui::theme::active_theme;
 const MAX_CACHED_TEXTURES: usize = 32;
 const MAX_SHAPED_TEXT_CACHE: usize = 256;
 const MAX_PREVIEW_TEXTURE_DIM: u32 = 1600;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB strict cap
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
+
+enum DecodedImageResult {
+    Ready {
+        transfer_id: u64,
+        color_image: egui::ColorImage,
+    },
+    Failed {
+        transfer_id: u64,
+    },
+}
+
+struct ImageDecodeJob {
+    transfer_id: u64,
+    bytes: Bytes,
+    ctx: egui::Context,
+}
 
 #[derive(Default)]
 pub struct ShapedTextCache {
@@ -73,6 +94,9 @@ pub struct ChatUiState {
     pub textures: HashMap<u64, egui::TextureHandle>,
     pub texture_order: VecDeque<u64>,
     pub failed_image_decode: HashSet<u64>,
+    pub decoding_in_flight: HashSet<u64>,
+    decode_tx: std_mpsc::SyncSender<ImageDecodeJob>,
+    decode_rx: std_mpsc::Receiver<DecodedImageResult>,
     pub transfer_progress: HashMap<u64, (u64, u64)>,
     pub modal_preview_transfer_id: Option<u64>,
     pub shaped_cache: ShapedTextCache,
@@ -80,6 +104,28 @@ pub struct ChatUiState {
 
 impl Default for ChatUiState {
     fn default() -> Self {
+        let (job_tx, job_rx) = std_mpsc::sync_channel::<ImageDecodeJob>(16);
+        let (res_tx, res_rx) = std_mpsc::channel::<DecodedImageResult>();
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+        for idx in 0..MAX_CONCURRENT_IMAGE_DECODES {
+            let rx = shared_rx.clone();
+            let tx = res_tx.clone();
+            std::thread::Builder::new()
+                .name(format!("ekip-img-decode-{idx}"))
+                .spawn(move || loop {
+                    let job = match rx.lock() {
+                        Ok(guard) => match guard.recv() {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    };
+                    let outcome = decode_image_bytes_bounded(job.transfer_id, &job.bytes);
+                    let _ = tx.send(outcome);
+                    job.ctx.request_repaint();
+                })
+                .ok();
+        }
         Self {
             draft: String::new(),
             stick_to_bottom: true,
@@ -89,9 +135,84 @@ impl Default for ChatUiState {
             textures: HashMap::new(),
             texture_order: VecDeque::new(),
             failed_image_decode: HashSet::new(),
+            decoding_in_flight: HashSet::new(),
+            decode_tx: job_tx,
+            decode_rx: res_rx,
             transfer_progress: HashMap::new(),
             modal_preview_transfer_id: None,
             shaped_cache: ShapedTextCache::default(),
+        }
+    }
+}
+
+fn decode_image_bytes_bounded(transfer_id: u64, bytes: &[u8]) -> DecodedImageResult {
+    let Ok((_w, _h, fmt)) = validate_image_attachment(bytes) else {
+        return DecodedImageResult::Failed { transfer_id };
+    };
+    let img_fmt = match fmt {
+        ekip_core::protocol::file_transfer::EkipImageFormat::Png => image::ImageFormat::Png,
+        ekip_core::protocol::file_transfer::EkipImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ekip_core::protocol::file_transfer::EkipImageFormat::WebP => image::ImageFormat::WebP,
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), img_fmt);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    match reader.decode() {
+        Ok(dyn_img) => {
+            let scaled = if dyn_img.width() > MAX_PREVIEW_TEXTURE_DIM
+                || dyn_img.height() > MAX_PREVIEW_TEXTURE_DIM
+            {
+                dyn_img.resize(
+                    MAX_PREVIEW_TEXTURE_DIM,
+                    MAX_PREVIEW_TEXTURE_DIM,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                dyn_img
+            };
+            let rgba = scaled.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            DecodedImageResult::Ready {
+                transfer_id,
+                color_image,
+            }
+        }
+        Err(_) => DecodedImageResult::Failed { transfer_id },
+    }
+}
+
+fn drain_decoded_images(ctx: &egui::Context, state: &mut ChatUiState) {
+    while let Ok(res) = state.decode_rx.try_recv() {
+        match res {
+            DecodedImageResult::Ready {
+                transfer_id,
+                color_image,
+            } => {
+                state.decoding_in_flight.remove(&transfer_id);
+                let tex = ctx.load_texture(
+                    format!("ekip_att_{transfer_id}"),
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                while state.textures.len() >= MAX_CACHED_TEXTURES {
+                    if let Some(evicted_id) = state.texture_order.pop_front() {
+                        state.textures.remove(&evicted_id);
+                    } else {
+                        break;
+                    }
+                }
+                state.texture_order.push_back(transfer_id);
+                state.textures.insert(transfer_id, tex);
+            }
+            DecodedImageResult::Failed { transfer_id } => {
+                state.decoding_in_flight.remove(&transfer_id);
+                state.failed_image_decode.insert(transfer_id);
+            }
         }
     }
 }
@@ -132,6 +253,7 @@ pub fn render_chat_area(
 ) -> ChatAction {
     let mut action = ChatAction::None;
     let t = active_theme();
+    drain_decoded_images(ui.ctx(), state);
 
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, Rounding::ZERO, t.bg_main);
@@ -290,7 +412,7 @@ pub fn render_chat_area(
                                 t.accent_voice,
                                 t.live_pill_bg,
                                 t.live_pill_border,
-                                "Post-Quantum Hybrid + Out-of-Band Room Key (Protocol v5)\nX25519 + ML-KEM-768 (FIPS 203) + 256-bit Room Key PSK + ChaCha20-Poly1305\nThe Room Key is never transmitted over the network.",
+                                "Post-Quantum Hybrid + Out-of-Band Room Key (Protocol v7)\nX25519 + ML-KEM-768 (FIPS 203) + 256-bit Room Key PSK + ChaCha20-Poly1305\nThe Room Key is never transmitted over the network.",
                             )
                         } else {
                             (
@@ -298,7 +420,7 @@ pub fn render_chat_area(
                                 t.accent_text,
                                 t.accent_bg,
                                 t.border_subtle,
-                                "Post-Quantum Hybrid Encryption (Protocol v5)\nX25519 + ML-KEM-768 (FIPS 203) + ChaCha20-Poly1305\nAccess mode: Host Approval",
+                                "Post-Quantum Hybrid Encryption (Protocol v7)\nX25519 + ML-KEM-768 (FIPS 203) + ChaCha20-Poly1305\nAccess mode: Host Approval",
                             )
                         };
                         let pq_galley = ui.painter().layout_no_wrap(
@@ -1116,6 +1238,8 @@ pub fn render_chat_area(
                 if close_lightbox {
                     state.modal_preview_transfer_id = None;
                 }
+            } else if state.decoding_in_flight.contains(&modal_id) {
+                // Still decoding off-thread; keep modal open cleanly.
             } else {
                 state.modal_preview_transfer_id = None;
             }
@@ -1131,60 +1255,28 @@ fn ensure_image_texture(
     ctx: &egui::Context,
     state: &mut ChatUiState,
     transfer_id: u64,
-    bytes: &[u8],
+    bytes: &Bytes,
 ) -> Option<egui::TextureHandle> {
     if let Some(tex) = state.textures.get(&transfer_id) {
         return Some(tex.clone());
     }
-    if state.failed_image_decode.contains(&transfer_id) {
+    if state.failed_image_decode.contains(&transfer_id)
+        || state.decoding_in_flight.contains(&transfer_id)
+    {
         return None;
     }
-    let Ok((_w, _h, fmt)) = validate_image_attachment(bytes) else {
-        state.failed_image_decode.insert(transfer_id);
-        return None;
-    };
-    let img_fmt = match fmt {
-        ekip_core::protocol::file_transfer::EkipImageFormat::Png => image::ImageFormat::Png,
-        ekip_core::protocol::file_transfer::EkipImageFormat::Jpeg => image::ImageFormat::Jpeg,
-        ekip_core::protocol::file_transfer::EkipImageFormat::WebP => image::ImageFormat::WebP,
-    };
-    match image::load_from_memory_with_format(bytes, img_fmt) {
-        Ok(dyn_img) => {
-            let scaled = if dyn_img.width() > MAX_PREVIEW_TEXTURE_DIM
-                || dyn_img.height() > MAX_PREVIEW_TEXTURE_DIM
-            {
-                dyn_img.resize(
-                    MAX_PREVIEW_TEXTURE_DIM,
-                    MAX_PREVIEW_TEXTURE_DIM,
-                    image::imageops::FilterType::Triangle,
-                )
-            } else {
-                dyn_img
-            };
-            let rgba = scaled.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-            let tex = ctx.load_texture(
-                format!("ekip_att_{transfer_id}"),
-                color_img,
-                egui::TextureOptions::LINEAR,
-            );
-            while state.textures.len() >= MAX_CACHED_TEXTURES {
-                if let Some(evicted_id) = state.texture_order.pop_front() {
-                    state.textures.remove(&evicted_id);
-                } else {
-                    break;
-                }
-            }
-            state.texture_order.push_back(transfer_id);
-            state.textures.insert(transfer_id, tex.clone());
-            Some(tex)
-        }
-        Err(_) => {
-            state.failed_image_decode.insert(transfer_id);
-            None
-        }
+    if state
+        .decode_tx
+        .try_send(ImageDecodeJob {
+            transfer_id,
+            bytes: bytes.clone(),
+            ctx: ctx.clone(),
+        })
+        .is_ok()
+    {
+        state.decoding_in_flight.insert(transfer_id);
     }
+    None
 }
 
 fn try_read_clipboard_image(ctx: &egui::Context) -> Option<StagedImage> {
@@ -1495,6 +1587,10 @@ fn render_attachment_card(
         None
     };
 
+    let image_decoding = attachment.kind == AttachmentKind::Image
+        && image_tex.is_none()
+        && state.decoding_in_flight.contains(&attachment.transfer_id);
+
     let progress_opt = state
         .transfer_progress
         .get(&attachment.transfer_id)
@@ -1604,6 +1700,16 @@ fn render_attachment_card(
                     if ui.small_button("Save As...").clicked() {
                         act = Some(ChatAction::SaveAttachmentAs(attachment.transfer_id));
                     }
+                });
+            } else if image_decoding {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Loading image...")
+                            .size(12.0)
+                            .color(bubble_sub),
+                    );
                 });
             } else if cached_opt.is_some() {
                 ui.horizontal(|ui| {
@@ -1871,26 +1977,7 @@ pub(crate) enum ChatSegment<'a> {
     Url(&'a str),
 }
 
-pub(crate) fn is_safe_http_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
-        return false;
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if host_end == 0 {
-        return false;
-    }
-    !url.chars().any(|c| {
-        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\')
-    })
-}
+pub(crate) use crate::win32::is_safe_http_url;
 
 pub(crate) fn parse_chat_segments(text: &str) -> Vec<ChatSegment<'_>> {
     let mut out = Vec::new();

@@ -43,7 +43,35 @@ pub fn flash_taskbar_if_unfocused(ctx: &egui::Context, deafened: bool) {
     }
 }
 
+/// Strict defense-in-depth URL validator enforced directly at the Win32 shell sink.
+/// Permits only `http://` and `https://` URLs with a non-empty host and blocks control
+/// characters, whitespace, quotes, angle brackets, and backslashes (preventing UNC paths,
+/// non-HTTP(S) schemes, and argument injection).
+pub fn is_safe_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if host_end == 0 {
+        return false;
+    }
+    !url.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\')
+    })
+}
+
 pub fn open_url_safely(url: &str) {
+    if !is_safe_http_url(url) {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -65,5 +93,24 @@ pub fn open_url_safely(url: &str) {
     #[cfg(not(windows))]
     {
         let _ = url;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_sink_accepts_http_https_and_blocks_unsafe_schemes_unc_and_controls() {
+        assert!(is_safe_http_url("https://github.com/Yasin-Az/Ekip"));
+        assert!(is_safe_http_url("http://example.com/path?a=1"));
+        assert!(!is_safe_http_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_http_url(r"\\evil-server\share\payload.exe"));
+        assert!(!is_safe_http_url("https://evil.com\\path"));
+        assert!(!is_safe_http_url("ms-msdt:/id"));
+        assert!(!is_safe_http_url("https://example.com\nfoo"));
+        assert!(!is_safe_http_url("https://bad url.com"));
+        assert!(!is_safe_http_url("https://example.com\" --arg"));
+        assert!(!is_safe_http_url("https://"));
     }
 }

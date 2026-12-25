@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
@@ -295,19 +296,20 @@ where
         bail!("FileStreamHeader too large: {} bytes", hdr_bytes.len());
     }
 
-    let rnd = random_bytes_16()?;
-    let hdr_stream_id = u64::from_be_bytes(rnd[..8].try_into().unwrap());
-    let sealed_hdr = crypto.seal_file_chunk(hdr_stream_id, u64::MAX, &hdr_bytes)?;
+    let hdr_nonce = random_bytes_16()?;
+    let transfer_nonce = random_bytes_16()?;
+    let sealed_hdr = crypto.seal_file_chunk(&hdr_nonce, u64::MAX, &hdr_bytes)?;
     let max_wire_hdr = MAX_FILE_HEADER_BYTES + AEAD_TAG_LEN;
     if sealed_hdr.len() > max_wire_hdr {
         bail!("sealed file header exceeds max bound");
     }
 
-    // Prefix: [epoch(2 BE) | hdr_stream_id(8 BE) | sealed_len(4 BE)]
-    let mut prefix = [0u8; 14];
+    // Prefix (38 bytes): [epoch(2 BE) | hdr_nonce(16) | transfer_nonce(16) | sealed_len(4 BE)]
+    let mut prefix = [0u8; 38];
     prefix[0..2].copy_from_slice(&crypto.epoch().to_be_bytes());
-    prefix[2..10].copy_from_slice(&hdr_stream_id.to_be_bytes());
-    prefix[10..14].copy_from_slice(&(sealed_hdr.len() as u32).to_be_bytes());
+    prefix[2..18].copy_from_slice(&hdr_nonce);
+    prefix[18..34].copy_from_slice(&transfer_nonce);
+    prefix[34..38].copy_from_slice(&(sealed_hdr.len() as u32).to_be_bytes());
     send.write_all(&prefix)
         .await
         .context("write encrypted file header prefix")?;
@@ -319,7 +321,7 @@ where
     let mut last_reported: u64 = 0;
     on_progress(0);
     for (chunk_idx, plain_chunk) in payload.chunks(FILE_CHUNK_SIZE).enumerate() {
-        let sealed_chunk = crypto.seal_file_chunk(header.transfer_id, chunk_idx as u64, plain_chunk)?;
+        let sealed_chunk = crypto.seal_file_chunk(&transfer_nonce, chunk_idx as u64, plain_chunk)?;
         let len_bytes = (sealed_chunk.len() as u32).to_be_bytes();
         send.write_all(&len_bytes)
             .await
@@ -364,16 +366,19 @@ pub async fn send_encrypted_attachment_bytes_on_conn(
 pub async fn read_encrypted_file_header(
     recv: &mut RecvStream,
     crypto: &RoomSessionCrypto,
-) -> Result<FileStreamHeader> {
-    let mut prefix = [0u8; 14];
+) -> Result<(FileStreamHeader, [u8; 16])> {
+    let mut prefix = [0u8; 38];
     timeout(STREAM_CHUNK_TIMEOUT, recv.read_exact(&mut prefix))
         .await
         .context("timed out reading encrypted file header prefix")?
         .context("read encrypted file header prefix")?;
 
     let epoch = u16::from_be_bytes([prefix[0], prefix[1]]);
-    let hdr_stream_id = u64::from_be_bytes(prefix[2..10].try_into().unwrap());
-    let hdr_len = u32::from_be_bytes(prefix[10..14].try_into().unwrap()) as usize;
+    let mut hdr_nonce = [0u8; 16];
+    hdr_nonce.copy_from_slice(&prefix[2..18]);
+    let mut transfer_nonce = [0u8; 16];
+    transfer_nonce.copy_from_slice(&prefix[18..34]);
+    let hdr_len = u32::from_be_bytes(prefix[34..38].try_into().unwrap()) as usize;
     let max_wire = MAX_FILE_HEADER_BYTES + AEAD_TAG_LEN;
     if hdr_len <= AEAD_TAG_LEN || hdr_len > max_wire {
         bail!("invalid encrypted file header length: {hdr_len} bytes");
@@ -385,9 +390,11 @@ pub async fn read_encrypted_file_header(
         .context("timed out reading encrypted file header")?
         .context("read encrypted file header bytes")?;
 
-    let plain_hdr = crypto.open_file_chunk(epoch, hdr_stream_id, u64::MAX, &mut sealed_hdr)?;
-    let mut header: FileStreamHeader =
-        postcard::from_bytes(&plain_hdr).context("deserialize encrypted FileStreamHeader")?;
+    let mut plain_hdr = crypto.open_file_chunk(epoch, &hdr_nonce, u64::MAX, &mut sealed_hdr)?;
+    let header_res: Result<FileStreamHeader> =
+        postcard::from_bytes(&plain_hdr).context("deserialize encrypted FileStreamHeader");
+    plain_hdr.zeroize();
+    let mut header = header_res?;
 
     let max_allowed = match header.kind {
         WireAttachmentKind::Image => MAX_IMAGE_BYTES,
@@ -403,13 +410,14 @@ pub async fn read_encrypted_file_header(
     }
     header.key_epoch = epoch;
     header.file_name = sanitize_file_name(&header.file_name);
-    Ok(header)
+    Ok((header, transfer_nonce))
 }
 
 pub async fn read_encrypted_file_payload_streaming<F>(
     recv: &mut RecvStream,
     crypto: &RoomSessionCrypto,
     header: &FileStreamHeader,
+    transfer_nonce: &[u8; 16],
     mut on_progress: F,
 ) -> Result<Vec<u8>>
 where
@@ -451,12 +459,14 @@ where
             .context("timed out reading encrypted file chunk")?
             .context("attachment stream truncated reading chunk")?;
 
-        let plain_chunk =
-            crypto.open_file_chunk(header.key_epoch, header.transfer_id, chunk_idx, &mut sealed_chunk)?;
+        let mut plain_chunk =
+            crypto.open_file_chunk(header.key_epoch, transfer_nonce, chunk_idx, &mut sealed_chunk)?;
         if out.len() + plain_chunk.len() > target {
+            plain_chunk.zeroize();
             bail!("decrypted attachment exceeded declared size {}", header.size_bytes);
         }
         out.extend_from_slice(&plain_chunk);
+        plain_chunk.zeroize();
         chunk_idx = chunk_idx.saturating_add(1);
 
         let now = out.len() as u64;
@@ -484,11 +494,10 @@ where
 #[derive(Debug, Clone)]
 pub struct CachedAttachment {
     pub info: AttachmentInfo,
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
 }
 
-/// Session-scoped FIFO/LRU cache capped at `150 MB`, evicting the oldest attachments first
-/// and actively wiping evicted/cleared attachment payloads with `zeroize`.
+/// Session-scoped FIFO/LRU cache capped at `150 MB`, evicting the oldest attachments first.
 pub struct AttachmentCache {
     entries: HashMap<u64, CachedAttachment>,
     order: VecDeque<u64>,
@@ -518,14 +527,13 @@ impl AttachmentCache {
         }
     }
 
-    pub fn insert(&mut self, info: AttachmentInfo, bytes: Vec<u8>) -> bool {
+    pub fn insert(&mut self, info: AttachmentInfo, bytes: Bytes) -> bool {
         if bytes.len() > self.cap_bytes {
             return false;
         }
         let id = info.transfer_id;
-        if let Some(mut prev) = self.entries.remove(&id) {
+        if let Some(prev) = self.entries.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
-            prev.bytes.zeroize();
             self.order.retain(|&x| x != id);
         }
 
@@ -533,9 +541,8 @@ impl AttachmentCache {
             let Some(oldest_id) = self.order.pop_front() else {
                 break;
             };
-            if let Some(mut removed) = self.entries.remove(&oldest_id) {
+            if let Some(removed) = self.entries.remove(&oldest_id) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-                removed.bytes.zeroize();
             }
         }
 
@@ -550,17 +557,14 @@ impl AttachmentCache {
     }
 
     pub fn remove(&mut self, transfer_id: u64) {
-        if let Some(mut prev) = self.entries.remove(&transfer_id) {
+        if let Some(prev) = self.entries.remove(&transfer_id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
-            prev.bytes.zeroize();
             self.order.retain(|&x| x != transfer_id);
         }
     }
 
     pub fn clear(&mut self) {
-        for (_, mut entry) in self.entries.drain() {
-            entry.bytes.zeroize();
-        }
+        self.entries.clear();
         self.order.clear();
         self.total_bytes = 0;
     }
@@ -647,7 +651,7 @@ mod tests {
                     size_bytes: sz as u64,
                     kind: AttachmentKind::File,
                 },
-                vec![1u8; sz],
+                Bytes::from(vec![1u8; sz]),
             )
         };
         let (i1, b1) = mk(1, 60);

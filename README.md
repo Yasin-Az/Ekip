@@ -7,7 +7,7 @@
 
 A lightweight, serverless P2P voice & text chat app for Windows — built to be fast, private, and completely install-free.
 
-I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. With Ekip, you run a single portable `.exe` (~19.8 MiB), start a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
+I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. With Ekip, you run a single portable `.exe` (~19.9 MiB), start a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
 
 ---
 
@@ -21,12 +21,12 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Per-Peer RX Voice Enhancement:** Listener-side cleanup toggle for any individual peer with a noisy or muddy mic. Lazily allocates a dedicated RNNoise denoiser, 90 Hz Butterworth HPF, +3.5 dB 3 kHz presence EQ, and auto-leveler only while active — zero overhead when off.
 - **On-Demand Microphone Capture:** The microphone device stays completely closed on the Login screen and releases automatically when you leave a room (opening only while inside a room or running Mic Test in Settings).
 
-### Post-Quantum Privacy & End-to-End Encryption (`Protocol v6`)
+### Post-Quantum Privacy & End-to-End Encryption (`Protocol v7`)
 - **Always-On Hybrid Post-Quantum Handshake:** Every peer connection uses an ephemeral **X25519 + ML-KEM-768 (FIPS 203)** hybrid key exchange + `HKDF-SHA256` transcript-bound link keys, with `ChaCha20-Poly1305` AEAD and domain-separated session keys (`media-voice`, `media-chat`, `media-file`).
 - **Two Clean Access Modes (No Weak Passwords):**
   - **Host Approval (Default):** Joining peers wait outside with zero encryption keys, chat history, or audio until the host explicitly accepts them.
-  - **256-Bit Out-of-Band Room Key (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
-- **Continuous Forward Secrecy (Auto-Rekeying):** Active rooms automatically rotate session keys every 10 minutes in the background without interrupting voice or spamming chat.
+- **256-Bit Out-of-Band Room Key (PSK) (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with explicit Host-to-Client key confirmation in `JoinAccept`, fail-closed downgrade prevention on the client, and a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
+- **Continuous Forward Secrecy & Replay Protection:** Active rooms automatically rotate session keys every 10 minutes (with a 5-second prior-voice grace TTL; kick/ban drops the previous voice epoch immediately). Incoming voice datagrams enforce a 128-bit sliding replay window, and file transfers use fresh random 16-byte per-transfer nonces.
 - **Traffic Masking & IP Privacy (Optional):**
   - **Traffic Masking (Constant-Rate):** Locks Opus to CBR, pads voice payloads to fixed buckets, emits encrypted dummy cover packets at 50 Hz during silence/mute, and hides talkspurt/dummy flags inside the encrypted payload. Chat messages are always padded to 256-byte multiples.
   - **Hide IP (Relay-Only):** Disables direct IP/UDP transports and strips direct addresses from control frames so your IP is hidden from the Host and peers.
@@ -39,7 +39,7 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Automatic Host Migration:** If the host leaves or drops offline, the oldest remaining peer deterministically takes over as host, room locks, ban lists, and local Room Keys persist seamlessly, peers reconnect automatically in the background, and the `EkipID` updates for new invites.
 - **Streamlined Ephemeral Rooms:** No unnecessary room names — just pick your display name, choose an access mode, and share your `EkipID` (or scannable QR code). Brief drops preserve chat history and auto-reconnect with exponential backoff.
 - **Desktop Polish & Persian/RTL Support:** Custom taskbar-friendly borderless window, `Segoe UI Semibold` typography, crisp vector icons, 4 themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`), drag-and-drop / `Ctrl+V` encrypted image & file sharing, safe clickable `http(s)://` links in chat, non-intrusive taskbar flash alerts for background messages/knocks, and cached Persian/RTL text shaping.
-- **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with `SHA-256` verification against `SHA256SUMS.txt`, atomic self-replacement on Windows, and monorepo-aware release filtering (automatically skips non-Windows/mobile-only releases).
+- **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with **fail-closed `SHA-256` verification** against `SHA256SUMS.txt`, atomic self-replacement on Windows, repo-pinned URLs, and monorepo-aware release filtering (automatically skips non-Windows/mobile-only releases).
 
 ---
 
@@ -47,12 +47,12 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 
 | Area | Optimization | Outcome |
 | :--- | :--- | :--- |
-| **Workspace Architecture** | Split into platform-agnostic **`crates/ekip-core`** (UniFFI-friendly `EkipEngine`, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + thin **`crates/ekip-desktop`** shell | Ready for `v2.0.0` Android client with zero GUI/audio/keyring deps in core (**19.79 MiB** single `.exe`) |
-| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v6`) + optional 256-bit out-of-band PSK + 10-minute automatic session rekeying | Continuous post-quantum forward secrecy, 100% wire-compatible with `v1.8.0` |
+| **Workspace Architecture** | Split into platform-agnostic **`crates/ekip-core`** (UniFFI-friendly `EkipEngine`, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + thin **`crates/ekip-desktop`** shell | Ready for `v2.0.0` Android client with zero GUI/audio/keyring deps in core (**19.90 MiB** single `.exe`) |
+| **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v7`) + optional 256-bit out-of-band PSK + Host key confirmation + 10-min auto-rekey + random file nonces | Hardened via internal security & stability review |
 | **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
-| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **86 offline unit & integration tests** (`ekip-core`: 51, `ekip-desktop`: 35; 1 live-network test ignored) |
+| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **92 offline unit & integration tests** (`ekip-core`: 55, `ekip-desktop`: 37; 1 live-network test ignored) |
 | **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`) | Stable RAM/VRAM across long sessions |
 
 ---

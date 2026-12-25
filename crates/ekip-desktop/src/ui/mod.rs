@@ -273,6 +273,7 @@ pub struct EkipApp {
     tray: Option<TrayController>,
     force_quit: Arc<AtomicBool>,
     shutdown_threads: Arc<AtomicBool>,
+    was_hidden_in_tray: bool,
     heartbeat: Arc<UiHeartbeat>,
     peer_prefs_dirty_until: Option<Instant>,
 
@@ -289,7 +290,7 @@ impl EkipApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         local_node_id: String,
-        initial_room_key: String,
+        initial_room_key: Zeroizing<String>,
         warning_banner: Option<String>,
         engine: EkipEngine,
         hooks: Box<dyn AppHooks>,
@@ -329,7 +330,7 @@ impl EkipApp {
             tab: ConnectTab::Join,
             host_access_mode: config.host_access_mode,
             room_code: config.last_room_code.clone(),
-            room_key: initial_room_key,
+            room_key: initial_room_key.as_str().to_string(),
             show_room_key: false,
             remember_room_key: config.remember_room_key,
             require_approval: initial_require_approval,
@@ -402,6 +403,7 @@ impl EkipApp {
             tray,
             force_quit,
             shutdown_threads,
+            was_hidden_in_tray: false,
             heartbeat,
             peer_prefs_dirty_until: None,
             engine,
@@ -421,6 +423,19 @@ impl EkipApp {
     fn request_window_close(&mut self, ctx: &egui::Context, from_os_close_request: bool) {
         if !self.force_quit.load(Ordering::SeqCst) && self.config.minimize_to_tray {
             self.heartbeat.set_visible(false);
+            self.was_hidden_in_tray = true;
+            // Flush any pending debounced peer_prefs save before hiding to tray.
+            if self.peer_prefs_dirty_until.take().is_some() {
+                if let Err(e) = self.config.save() {
+                    warn!("Failed flushing config on minimize to tray: {}", e);
+                }
+            }
+            // Keep microphone closed while hidden in the System Tray (outside active rooms).
+            if self.settings_modal.mic_test_enabled {
+                self.settings_modal.mic_test_enabled = false;
+                self.send_cmd(UiCommand::SetMicTest { enabled: false });
+            }
+            self.send_cmd(UiCommand::SetMicMeterActive(false));
             if from_os_close_request {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -636,9 +651,14 @@ impl EkipApp {
         self.chat_state.textures.clear();
         self.chat_state.texture_order.clear();
         self.chat_state.failed_image_decode.clear();
+        self.chat_state.decoding_in_flight.clear();
         self.chat_state.transfer_progress.clear();
         self.chat_state.shaped_cache.clear();
         self.chat_state.modal_preview_transfer_id = None;
+        if self.settings_modal.mic_test_enabled {
+            self.settings_modal.mic_test_enabled = false;
+            self.send_cmd(UiCommand::SetMicTest { enabled: false });
+        }
         self.send_cmd(UiCommand::SetMicMeterActive(false));
         self.chat_state.draft.zeroize();
         if let Some(mut staged) = self.chat_state.staged_image.take() {
@@ -1049,6 +1069,7 @@ impl EkipApp {
                         self.chat_state.textures.remove(&tid);
                         self.chat_state.texture_order.retain(|&x| x != tid);
                         self.chat_state.failed_image_decode.remove(&tid);
+                        self.chat_state.decoding_in_flight.remove(&tid);
                         self.chat_state.transfer_progress.remove(&tid);
                         if self.chat_state.modal_preview_transfer_id == Some(tid) {
                             self.chat_state.modal_preview_transfer_id = None;
@@ -1466,6 +1487,12 @@ impl eframe::App for EkipApp {
         self.heartbeat.enter_update(1);
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.heartbeat.set_visible(!is_minimized);
+        if self.was_hidden_in_tray && !is_minimized {
+            self.was_hidden_in_tray = false;
+            if self.settings_modal.open {
+                self.send_cmd(UiCommand::SetMicMeterActive(true));
+            }
+        }
 
         self.drain_events(ctx);
         self.sync_window_mode(ctx);

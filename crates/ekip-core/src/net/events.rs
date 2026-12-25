@@ -308,7 +308,7 @@ pub enum AppEvent {
         file_name: String,
         mime_type: String,
         kind: AttachmentKind,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         sent_at_unix_ms: u64,
     },
     AttachmentFailed {

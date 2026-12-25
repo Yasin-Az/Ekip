@@ -1118,6 +1118,9 @@ mod tests {
         assert_eq!(host_img.0, "shot.png");
         assert_eq!(host_img.1, png_bytes);
 
+        // Respect per-peer 1s upload cooldown before sending a second attachment from Alice
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
         let payload = vec![0xABu8; 128 * 1024];
         c1_act_tx
             .send(ClientAction::SendAttachment {
@@ -3381,5 +3384,250 @@ mod tests {
 
         bob_cancel.cancel();
         ah_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn room_key_approval_rejection_does_not_poison_trusted_peers_and_psk_client_fails_closed() {
+        use std::time::Duration;
+        let room_key = crate::protocol::auth::generate_room_key().unwrap().to_string();
+        let host_sk = SecretKey::generate();
+        let host_id = host_sk.public();
+        let peer_sk = SecretKey::generate();
+        let peer_id_str = peer_sk.public().to_string();
+
+        let (host_ev_tx, mut host_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (host_act_tx, host_act_rx) = mpsc::channel(32);
+        let (_host_vout_tx, host_vout_rx) = mpsc::channel::<Bytes>(32);
+        let (host_vin_tx, _host_vin_rx) = mpsc::channel::<Bytes>(32);
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let host_cancel = CancellationToken::new();
+
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "Host".into(),
+                room_key: Some(room_key.clone()),
+                custom_relay_url: None,
+                relay_only: false,
+                voice_pad_sink: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: host_sk,
+                local_only: true,
+                ready_addr_tx: Some(addr_tx),
+                require_approval: true,
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                migration_seed: None,
+                existing_endpoint: None,
+            },
+            host_act_rx,
+            host_vout_rx,
+            host_vin_tx,
+            move |ev| {
+                let _ = host_ev_tx.send(ev);
+            },
+            host_cancel.clone(),
+        ));
+        let host_addr = tokio::time::timeout(Duration::from_secs(5), addr_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let room_code = crate::protocol::room_code::format_room_code(host_id, None);
+
+        // Attempt 1: Peer presents valid Room Key, host REJECTS approval request.
+        let (c1_ev_tx, mut c1_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c1_act_tx, c1_act_rx) = mpsc::channel(16);
+        let (_c1_vout_tx, c1_vout_rx) = mpsc::channel::<Bytes>(16);
+        let (c1_vin_tx, _c1_vin_rx) = mpsc::channel::<Bytes>(16);
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Mallory".into(),
+                room_code: room_code.clone(),
+                room_key: Some(room_key.clone()),
+                custom_relay_url: None,
+                relay_only: false,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: peer_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr.clone()),
+                voice_pad_sink: None,
+            },
+            c1_act_rx,
+            c1_vout_rx,
+            c1_vin_tx,
+            move |ev| {
+                let _ = c1_ev_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+
+        let req_id_1 = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                match ev {
+                    AppEvent::AccessListsUpdated { trusted_peers, .. } => {
+                        assert!(
+                            !trusted_peers.iter().any(|t| t.node_id == peer_id_str),
+                            "peer must NOT be added to trusted_peers before host approval!"
+                        );
+                    }
+                    AppEvent::JoinRequestReceived { request_id, node_id, .. }
+                        if node_id == peer_id_str =>
+                    {
+                        return request_id;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("host did not receive first knock");
+        })
+        .await
+        .unwrap();
+
+        host_act_tx
+            .send(HostAction::RespondJoinRequest {
+                request_id: req_id_1,
+                decision: crate::net::events::KnockDecision::Reject,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = c1_ev_rx.recv().await {
+                if matches!(ev, AppEvent::AuthRejected { .. }) {
+                    return;
+                }
+            }
+            panic!("peer did not receive rejection");
+        })
+        .await
+        .unwrap();
+
+        // Attempt 2: Same peer reconnects — MUST still require host approval (not bypassed!)
+        let (c2_ev_tx, mut c2_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_c2_act_tx, c2_act_rx) = mpsc::channel(16);
+        let (_c2_vout_tx, c2_vout_rx) = mpsc::channel::<Bytes>(16);
+        let (c2_vin_tx, _c2_vin_rx) = mpsc::channel::<Bytes>(16);
+        let c2_cancel = CancellationToken::new();
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "Mallory".into(),
+                room_code: room_code.clone(),
+                room_key: Some(room_key.clone()),
+                custom_relay_url: None,
+                relay_only: false,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: peer_sk.clone(),
+                local_only: true,
+                explicit_addr: Some(host_addr),
+                voice_pad_sink: None,
+            },
+            c2_act_rx,
+            c2_vout_rx,
+            c2_vin_tx,
+            move |ev| {
+                let _ = c2_ev_tx.send(ev);
+            },
+            c2_cancel.clone(),
+        ));
+
+        let req_id_2 = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = host_ev_rx.recv().await {
+                if let AppEvent::JoinRequestReceived { request_id, node_id, .. } = ev {
+                    if node_id == peer_id_str {
+                        return request_id;
+                    }
+                }
+            }
+            panic!("rejected peer bypassed approval on reconnect!");
+        })
+        .await
+        .unwrap();
+        assert_ne!(req_id_1, req_id_2);
+        c2_cancel.cancel();
+        let _ = &mut c2_ev_rx;
+        host_cancel.cancel();
+
+        // Fail-closed test: client supplying a Room Key rejects host running without Room Key
+        let open_host_sk = SecretKey::generate();
+        let open_host_id = open_host_sk.public();
+        let (oh_ev_tx, _oh_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_oh_act_tx, oh_act_rx) = mpsc::channel(16);
+        let (_oh_vout_tx, oh_vout_rx) = mpsc::channel::<Bytes>(16);
+        let (oh_vin_tx, _oh_vin_rx) = mpsc::channel::<Bytes>(16);
+        let (oh_addr_tx, oh_addr_rx) = tokio::sync::oneshot::channel();
+        let oh_cancel = CancellationToken::new();
+        tokio::spawn(run_host_session(
+            HostLaunchParams {
+                username: "OpenHost".into(),
+                room_key: None,
+                custom_relay_url: None,
+                relay_only: false,
+                voice_pad_sink: None,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: open_host_sk,
+                local_only: true,
+                ready_addr_tx: Some(oh_addr_tx),
+                require_approval: false,
+                trusted_peers: Vec::new(),
+                banned_peers: Vec::new(),
+                migration_seed: None,
+                existing_endpoint: None,
+            },
+            oh_act_rx,
+            oh_vout_rx,
+            oh_vin_tx,
+            move |ev| {
+                let _ = oh_ev_tx.send(ev);
+            },
+            oh_cancel.clone(),
+        ));
+        let oh_addr = tokio::time::timeout(Duration::from_secs(5), oh_addr_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let (fc_ev_tx, mut fc_ev_rx) = mpsc::unbounded_channel::<AppEvent>();
+        let (_fc_act_tx, fc_act_rx) = mpsc::channel(16);
+        let (_fc_vout_tx, fc_vout_rx) = mpsc::channel::<Bytes>(16);
+        let (fc_vin_tx, _fc_vin_rx) = mpsc::channel::<Bytes>(16);
+        tokio::spawn(run_client_session(
+            ClientLaunchParams {
+                username: "StrictClient".into(),
+                room_code: crate::protocol::room_code::format_room_code(open_host_id, None),
+                room_key: Some(room_key),
+                custom_relay_url: None,
+                relay_only: false,
+                initial_muted: false,
+                initial_deafened: false,
+                secret_key: SecretKey::generate(),
+                local_only: true,
+                explicit_addr: Some(oh_addr),
+                voice_pad_sink: None,
+            },
+            fc_act_rx,
+            fc_vout_rx,
+            fc_vin_tx,
+            move |ev| {
+                let _ = fc_ev_tx.send(ev);
+            },
+            CancellationToken::new(),
+        ));
+        let fc_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = fc_ev_rx.recv().await {
+                if let AppEvent::AuthRejected { reason } = ev {
+                    return reason;
+                }
+                if matches!(ev, AppEvent::SessionChanged(SessionState::Connected)) {
+                    panic!("client with Room Key must NOT connect to host without Room Key!");
+                }
+            }
+            panic!("client channel closed without AuthRejected");
+        })
+        .await
+        .unwrap();
+        assert!(fc_reason.contains("refusing downgrade"));
+        oh_cancel.cancel();
     }
 }

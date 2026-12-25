@@ -1,8 +1,37 @@
 use anyhow::{bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use iroh::endpoint::{RecvStream, SendStream};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// 32-byte sensitive field wrapper that serializes transparently as `[u8; 32]`,
+/// redacts its `Debug` representation, and zeroizes memory automatically on drop.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SecretKey32(pub [u8; 32]);
+
+impl SecretKey32 {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretKey32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretKey32([REDACTED])")
+    }
+}
+
+impl Serialize for SecretKey32 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretKey32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <[u8; 32]>::deserialize(deserializer).map(SecretKey32)
+    }
+}
 
 use crate::protocol::crypto::{LinkRx, LinkTx, SealedPayload, AEAD_TAG_LEN};
 use crate::protocol::types::{LeaveReason, PeerId, PeerInfo, MAX_ROOM_PEERS};
@@ -30,12 +59,12 @@ pub struct MigrationSnapshot {
 pub enum ControlMessage {
     /// Step 1 (Host -> Client): sent over hybrid PQ link cipher immediately after HostHello/ClientHello
     AuthChallenge {
-        challenge: [u8; 32],
+        challenge: SecretKey32,
     },
     /// Step 2 (Client -> Host): proves knowledge of 256-bit Room Key PSK + sends profile & reachability hints
     AuthResponse {
-        proof: [u8; 32],  // Keyed BLAKE3 MAC using 256-bit Room Key PSK
-        username: String, // Sanitized, no control/bidi spoofing chars, max 24 chars
+        proof: SecretKey32, // Keyed BLAKE3 MAC using 256-bit Room Key PSK
+        username: String,   // Sanitized, no control/bidi spoofing chars, max 24 chars
         muted: bool,
         deafened: bool,
         relay_url: Option<String>,
@@ -46,8 +75,10 @@ pub enum ControlMessage {
         your_peer_id: PeerId,
         roster: Vec<PeerInfo>,
         key_epoch: u16,
-        room_master_key: [u8; 32],
+        room_master_key: SecretKey32,
         session_salt: [u8; 16],
+        /// Keyed BLAKE3 confirmation MAC proving the host holds `room_psk` when `room_key_required == true`.
+        host_psk_proof: Option<SecretKey32>,
         room_locked: bool,
         require_approval: bool,
         migration_snapshot: MigrationSnapshot,
@@ -124,8 +155,10 @@ pub enum ControlMessage {
     /// Host Session Key Rotation (e.g., immediately after kicking a peer for post-compromise forward secrecy)
     SessionRekey {
         key_epoch: u16,
-        master_key: [u8; 32],
+        master_key: SecretKey32,
         session_salt: [u8; 16],
+        /// When `true` (e.g., Kick/Ban), peers immediately drop `previous_voice` with zero grace window.
+        drop_previous_voice: bool,
     },
 
     /// Room Lock state change notification
@@ -419,8 +452,9 @@ mod tests {
                 direct_addrs: vec![],
             }],
             key_epoch: 1,
-            room_master_key: [0x55u8; 32],
+            room_master_key: SecretKey32([0x55u8; 32]),
             session_salt: [0x22u8; 16],
+            host_psk_proof: Some(SecretKey32([0x33u8; 32])),
             room_locked: false,
             require_approval: true,
             migration_snapshot: MigrationSnapshot {

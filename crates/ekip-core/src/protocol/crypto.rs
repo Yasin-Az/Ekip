@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, bail, Result};
 use iroh::endpoint::{RecvStream, SendStream};
 use ml_kem::{
@@ -13,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Current wire protocol version verified immediately from the first 2 bytes of the binary hello.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
+
+/// Wall-clock TTL for retaining the previous epoch's voice key during periodic rekeys.
+pub const PREVIOUS_VOICE_TTL: Duration = Duration::from_secs(5);
 
 /// FIPS 203 ML-KEM-768 encapsulation key & ciphertext sizes.
 pub const MLKEM768_EK_LEN: usize = 1184;
@@ -581,6 +587,71 @@ pub fn derive_safety_code(
     )
 }
 
+#[derive(Clone)]
+struct PreviousVoiceKey {
+    epoch: u16,
+    session_salt: [u8; 16],
+    key: LessSafeKey,
+    raw: Zeroizing<[u8; 32]>,
+    expires_at: Instant,
+}
+
+/// Sliding 128-bit replay protection window per `(sender_id, epoch)` for incoming voice datagrams.
+/// Rejects exact duplicates and packets older than 128 frames while permitting legitimate
+/// out-of-order jitter delivery within the window.
+#[derive(Debug, Default)]
+pub struct VoiceReplayFilter {
+    windows: HashMap<(u16, u16), (u32, u128)>,
+}
+
+impl VoiceReplayFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn check_and_record(&mut self, sender_id: u16, epoch: u16, audio_seq: u32) -> bool {
+        if self.windows.len() > 64 {
+            self.windows.retain(|&(_, ep), _| ep == epoch);
+        }
+        let entry = self.windows.entry((sender_id, epoch)).or_insert((0, 0));
+        let (highest, bitmap) = *entry;
+        if bitmap == 0 && highest == 0 {
+            *entry = (audio_seq, 1u128);
+            return true;
+        }
+        if audio_seq > highest {
+            let diff = audio_seq - highest;
+            let shifted = if diff >= 128 {
+                0u128
+            } else {
+                bitmap << diff
+            };
+            *entry = (audio_seq, shifted | 1u128);
+            true
+        } else {
+            let diff = highest - audio_seq;
+            if diff >= 128 {
+                return false;
+            }
+            let mask = 1u128 << diff;
+            if (bitmap & mask) != 0 {
+                return false;
+            }
+            *entry = (highest, bitmap | mask);
+            true
+        }
+    }
+
+    pub fn remove_sender(&mut self, sender_id: u16) {
+        self.windows.retain(|&(sid, _), _| sid != sender_id);
+    }
+
+    pub fn retain_epoch(&mut self, current_epoch: u16, prev_epoch: Option<u16>) {
+        self.windows
+            .retain(|&(_, ep), _| ep == current_epoch || prev_epoch == Some(ep));
+    }
+}
+
 /// Room-wide ephemeral E2EE session keys derived via HKDF-SHA256 (mixing optional out-of-band
 /// 256-bit Room Key PSK WireGuard-style) and used with ChaCha20-Poly1305.
 #[derive(Clone)]
@@ -597,7 +668,7 @@ pub struct RoomSessionCrypto {
     chat_key: LessSafeKey,
     file_key: LessSafeKey,
     safety_code: String,
-    previous_voice: Option<(u16, [u8; 16], LessSafeKey, Zeroizing<[u8; 32]>)>,
+    previous_voice: Option<PreviousVoiceKey>,
 }
 
 impl Zeroize for RoomSessionCrypto {
@@ -614,10 +685,10 @@ impl Zeroize for RoomSessionCrypto {
         self.chat_raw.zeroize();
         self.file_raw.zeroize();
         self.safety_code.zeroize();
-        if let Some((ep, salt, _, raw)) = &mut self.previous_voice {
-            *ep = 0;
-            salt.zeroize();
-            raw.zeroize();
+        if let Some(prev) = &mut self.previous_voice {
+            prev.epoch = 0;
+            prev.session_salt.zeroize();
+            prev.raw.zeroize();
         }
         self.previous_voice = None;
     }
@@ -690,13 +761,12 @@ impl RoomSessionCrypto {
             &host_endpoint_bytes,
             &session_salt,
         );
-        let previous_voice = previous.map(|p| {
-            (
-                p.epoch,
-                p.session_salt,
-                p.voice_key.clone(),
-                p.voice_raw.clone(),
-            )
+        let previous_voice = previous.map(|p| PreviousVoiceKey {
+            epoch: p.epoch,
+            session_salt: p.session_salt,
+            key: p.voice_key.clone(),
+            raw: p.voice_raw.clone(),
+            expires_at: Instant::now() + PREVIOUS_VOICE_TTL,
         });
         let stored_psk = room_psk.map(|p| Zeroizing::new(*p));
 
@@ -718,6 +788,10 @@ impl RoomSessionCrypto {
     }
 
     pub fn rekey_next_epoch(&self) -> Result<Self> {
+        self.rekey_next_epoch_with_grace(true)
+    }
+
+    pub fn rekey_next_epoch_with_grace(&self, keep_previous_voice: bool) -> Result<Self> {
         let next_epoch = if self.epoch == u16::MAX {
             1
         } else {
@@ -732,7 +806,7 @@ impl RoomSessionCrypto {
             next_salt,
             self.host_endpoint_bytes,
             psk_ref,
-            Some(self),
+            if keep_previous_voice { Some(self) } else { None },
         )
     }
 
@@ -741,6 +815,7 @@ impl RoomSessionCrypto {
         epoch: u16,
         master_key: Zeroizing<[u8; 32]>,
         session_salt: [u8; 16],
+        drop_previous_voice: bool,
     ) -> Result<Self> {
         let psk_ref = self.room_psk.as_deref();
         Self::from_material(
@@ -749,8 +824,22 @@ impl RoomSessionCrypto {
             session_salt,
             self.host_endpoint_bytes,
             psk_ref,
-            Some(self),
+            if drop_previous_voice { None } else { Some(self) },
         )
+    }
+
+    pub fn previous_voice_epoch(&self) -> Option<u16> {
+        self.previous_voice
+            .as_ref()
+            .filter(|p| Instant::now() <= p.expires_at)
+            .map(|p| p.epoch)
+    }
+
+    #[cfg(test)]
+    pub fn expire_previous_voice_for_test(&mut self) {
+        if let Some(prev) = &mut self.previous_voice {
+            prev.expires_at = Instant::now() - Duration::from_secs(1);
+        }
     }
 
     pub fn epoch(&self) -> u16 {
@@ -921,11 +1010,11 @@ impl RoomSessionCrypto {
 
         let (key_ref, salt_ref) = if epoch == self.epoch {
             (&self.voice_key, &self.session_salt)
-        } else if let Some((prev_ep, prev_salt, prev_key, _)) = &self.previous_voice {
-            if epoch == *prev_ep {
-                (prev_key, prev_salt)
+        } else if let Some(prev) = &self.previous_voice {
+            if epoch == prev.epoch && Instant::now() <= prev.expires_at {
+                (&prev.key, &prev.session_salt)
             } else {
-                bail!("unexpected voice key epoch {epoch}");
+                bail!("unexpected or expired voice key epoch {epoch}");
             }
         } else {
             bail!("unexpected voice key epoch {epoch}");
@@ -1059,12 +1148,12 @@ impl RoomSessionCrypto {
 
     pub fn seal_file_chunk(
         &self,
-        transfer_id: u64,
+        transfer_nonce: &[u8; 16],
         chunk_idx: u64,
         plaintext: &[u8],
     ) -> Result<Vec<u8>> {
-        let nonce = make_file_chunk_nonce(&self.session_salt, transfer_id, self.epoch, chunk_idx);
-        let aad = make_file_chunk_aad(transfer_id, self.epoch, chunk_idx);
+        let nonce = make_file_chunk_nonce(&self.session_salt, transfer_nonce, self.epoch, chunk_idx);
+        let aad = make_file_chunk_aad(transfer_nonce, self.epoch, chunk_idx);
         let mut out = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
         out.extend_from_slice(plaintext);
         self.file_key
@@ -1076,23 +1165,29 @@ impl RoomSessionCrypto {
     pub fn open_file_chunk(
         &self,
         epoch: u16,
-        transfer_id: u64,
+        transfer_nonce: &[u8; 16],
         chunk_idx: u64,
         ciphertext_and_tag: &mut [u8],
     ) -> Result<Vec<u8>> {
         if epoch != self.epoch {
+            ciphertext_and_tag.zeroize();
             bail!("file key epoch mismatch ({epoch} != {})", self.epoch);
         }
         if ciphertext_and_tag.len() < AEAD_TAG_LEN {
+            ciphertext_and_tag.zeroize();
             bail!("encrypted file chunk too short");
         }
-        let nonce = make_file_chunk_nonce(&self.session_salt, transfer_id, epoch, chunk_idx);
-        let aad = make_file_chunk_aad(transfer_id, epoch, chunk_idx);
-        let plain = self
+        let nonce = make_file_chunk_nonce(&self.session_salt, transfer_nonce, epoch, chunk_idx);
+        let aad = make_file_chunk_aad(transfer_nonce, epoch, chunk_idx);
+        let res = match self
             .file_key
             .open_in_place(nonce, Aad::from(&aad), ciphertext_and_tag)
-            .map_err(|_| anyhow!("file chunk AEAD authentication failed"))?;
-        Ok(plain.to_vec())
+        {
+            Ok(plain) => Ok(plain.to_vec()),
+            Err(_) => Err(anyhow!("file chunk AEAD authentication failed")),
+        };
+        ciphertext_and_tag.zeroize();
+        res
     }
 }
 
@@ -1145,11 +1240,16 @@ fn make_chat_bcast_aad(
     aad
 }
 
-fn make_file_chunk_nonce(salt: &[u8; 16], transfer_id: u64, epoch: u16, chunk_idx: u64) -> Nonce {
+fn make_file_chunk_nonce(
+    salt: &[u8; 16],
+    transfer_nonce: &[u8; 16],
+    epoch: u16,
+    chunk_idx: u64,
+) -> Nonce {
     let mut hasher = blake3::Hasher::new();
     hasher.update(salt);
     hasher.update(&epoch.to_be_bytes());
-    hasher.update(&transfer_id.to_be_bytes());
+    hasher.update(transfer_nonce);
     hasher.update(&chunk_idx.to_be_bytes());
     let h = hasher.finalize();
     let mut n = [0u8; NONCE_LEN];
@@ -1157,11 +1257,11 @@ fn make_file_chunk_nonce(salt: &[u8; 16], transfer_id: u64, epoch: u16, chunk_id
     Nonce::assume_unique_for_key(n)
 }
 
-fn make_file_chunk_aad(transfer_id: u64, epoch: u16, chunk_idx: u64) -> [u8; 18] {
-    let mut aad = [0u8; 18];
+fn make_file_chunk_aad(transfer_nonce: &[u8; 16], epoch: u16, chunk_idx: u64) -> [u8; 26] {
+    let mut aad = [0u8; 26];
     aad[0..2].copy_from_slice(&epoch.to_be_bytes());
-    aad[2..10].copy_from_slice(&transfer_id.to_be_bytes());
-    aad[10..18].copy_from_slice(&chunk_idx.to_be_bytes());
+    aad[2..18].copy_from_slice(transfer_nonce);
+    aad[18..26].copy_from_slice(&chunk_idx.to_be_bytes());
     aad
 }
 
@@ -1187,8 +1287,15 @@ fn unpad_chat_plaintext(plain: &[u8]) -> Result<String> {
     if 2 + msg_len > plain.len() {
         bail!("chat plaintext length prefix out of bounds");
     }
-    String::from_utf8(plain[2..2 + msg_len].to_vec())
-        .map_err(|_| anyhow!("chat plaintext invalid UTF-8"))
+    let mut copy = Zeroizing::new(plain[2..2 + msg_len].to_vec());
+    match String::from_utf8(std::mem::take(&mut *copy)) {
+        Ok(s) => Ok(s),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            Err(anyhow!("chat plaintext invalid UTF-8"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1418,7 +1525,7 @@ mod tests {
         assert_eq!(host_room.safety_code(), peer_room.safety_code());
         assert_eq!(host_room.safety_code().len(), 19);
 
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
 
         // Voice encryption roundtrip + tamper check
         let sealed_voice = peer_room.seal_voice(2, 0, 100, 1, b"opus-frame-data").unwrap();
@@ -1461,13 +1568,16 @@ mod tests {
             .open_chat_broadcast(99, 2, 123456, "spoof", &sealed_bc)
             .is_err());
 
-        // File chunk encryption roundtrip
-        let mut ct_chunk = peer_room.seal_file_chunk(77, 0, b"filebytes").unwrap();
+        // File chunk encryption roundtrip with random 16-byte per-transfer nonce
+        let tf_nonce = random_bytes_16().unwrap();
+        let mut ct_chunk = peer_room.seal_file_chunk(&tf_nonce, 0, b"filebytes").unwrap();
         assert_ne!(ct_chunk, b"filebytes");
         let pt_chunk = host_room
-            .open_file_chunk(host_room.epoch(), 77, 0, &mut ct_chunk)
+            .open_file_chunk(host_room.epoch(), &tf_nonce, 0, &mut ct_chunk)
             .unwrap();
         assert_eq!(pt_chunk, b"filebytes");
+        // Buffer passed to open_file_chunk is zeroized after copying
+        assert!(ct_chunk.iter().all(|&b| b == 0));
 
         // Rekey changes safety code and rejects kicked peers from new frames while keeping 1 prior epoch for in-flight audio
         let host_rekeyed = host_room.rekey_next_epoch().unwrap();
@@ -1543,9 +1653,10 @@ mod tests {
         assert!(room_none.open_chat_tx(2, &sealed_c).is_err());
 
         // File isolation
-        let sealed_f = room_a.seal_file_chunk(9, 0, b"secret file").unwrap();
-        assert!(room_b.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
-        assert!(room_none.open_file_chunk(room_a.epoch(), 9, 0, &mut sealed_f.clone()).is_err());
+        let tf_iso = random_bytes_16().unwrap();
+        let sealed_f = room_a.seal_file_chunk(&tf_iso, 0, b"secret file").unwrap();
+        assert!(room_b.open_file_chunk(room_a.epoch(), &tf_iso, 0, &mut sealed_f.clone()).is_err());
+        assert!(room_none.open_file_chunk(room_a.epoch(), &tf_iso, 0, &mut sealed_f.clone()).is_err());
     }
 
     #[test]
@@ -1686,5 +1797,72 @@ mod tests {
         let rc_wrapped = rc_max.rekey_next_epoch().unwrap();
         assert_eq!(rc_wrapped.epoch(), 1);
         assert!(rc_wrapped.room_psk.is_some());
+    }
+
+    #[test]
+    fn v7_replay_window_kick_zero_grace_ttl_expiry_and_random_file_nonces() {
+        // 1. Sliding 128-bit replay filter allows out-of-order in window & rejects duplicates/old
+        let mut rf = VoiceReplayFilter::new();
+        assert!(rf.check_and_record(2, 1, 10));
+        assert!(rf.check_and_record(2, 1, 12));
+        assert!(rf.check_and_record(2, 1, 11)); // out-of-order in window
+        assert!(!rf.check_and_record(2, 1, 11)); // duplicate rejected
+        assert!(!rf.check_and_record(2, 1, 12)); // duplicate rejected
+        assert!(rf.check_and_record(2, 1, 200));
+        assert!(!rf.check_and_record(2, 1, 10)); // older than 128-frame window rejected
+        assert!(rf.check_and_record(2, 2, 10)); // new epoch starts fresh
+
+        // 2. Kick rekey drops previous_voice immediately (zero grace window)
+        let host_id = [0x55u8; 32];
+        let psk = *random_bytes_32().unwrap();
+        let rc1 = RoomSessionCrypto::generate_new(host_id, Some(&psk)).unwrap();
+        let old_pkt = rc1.seal_voice(2, 0, 1, 0, b"before-kick").unwrap();
+        let rc_kick = rc1.rekey_next_epoch_with_grace(false).unwrap();
+        assert!(rc_kick.previous_voice_epoch().is_none());
+        assert!(rc_kick.open_voice(&old_pkt).is_err());
+
+        // 3. Periodic rekey keeps previous_voice only until 5s TTL expires
+        let mut rc_periodic = rc1.rekey_next_epoch_with_grace(true).unwrap();
+        assert!(rc_periodic.open_voice(&old_pkt).is_ok());
+        rc_periodic.expire_previous_voice_for_test();
+        assert!(rc_periodic.previous_voice_epoch().is_none());
+        assert!(rc_periodic.open_voice(&old_pkt).is_err());
+
+        // 4. Random per-transfer file nonces produce distinct ciphertexts for identical plaintext
+        let n1 = random_bytes_16().unwrap();
+        let n2 = random_bytes_16().unwrap();
+        assert_ne!(n1, n2);
+        let c1 = rc1.seal_file_chunk(&n1, 0, b"same-payload").unwrap();
+        let c2 = rc1.seal_file_chunk(&n2, 0, b"same-payload").unwrap();
+        assert_ne!(c1, c2);
+
+        // 5. Traffic Masking Balanced preset produces identical wire sizes for 48kbps CBR & dummy
+        let enc = crate::audio::codec::OpusEncoder::new_with_mode(
+            crate::config::BitratePreset::Balanced,
+            true,
+        )
+        .unwrap();
+        let mut pcm = [0.0f32; crate::audio::codec::FRAME_SAMPLES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = 0.25 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 48000.0).sin();
+        }
+        let mut opus_buf = [0u8; 400];
+        let opus_len = enc.encode_frame(&pcm, &mut opus_buf).unwrap();
+        let bucket = crate::config::BitratePreset::Balanced.traffic_masking_bucket();
+        let mut speech_wire = Vec::new();
+        let mut dummy_wire = Vec::new();
+        rc1.seal_voice_padded_into(2, 0, 1, 0, &opus_buf[..opus_len], bucket, &mut speech_wire)
+            .unwrap();
+        rc1.seal_voice_padded_into(
+            2,
+            0,
+            2,
+            crate::protocol::messages::FLAG_DUMMY,
+            &[],
+            bucket,
+            &mut dummy_wire,
+        )
+        .unwrap();
+        assert_eq!(speech_wire.len(), dummy_wire.len());
     }
 }

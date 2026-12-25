@@ -608,7 +608,9 @@ fn run_capture_loop(
                                 &[],
                                 &mut voice_scratch,
                             ) {
-                                let _ = voice_out_tx.try_send(encoded);
+                                if voice_out_tx.try_send(encoded).is_ok() {
+                                    sent_voice_this_tick = true;
+                                }
                             }
                         }
                     }
@@ -625,7 +627,9 @@ fn run_capture_loop(
                             &[],
                             &mut voice_scratch,
                         ) {
-                            let _ = voice_out_tx.try_send(encoded);
+                            if voice_out_tx.try_send(encoded).is_ok() {
+                                sent_voice_this_tick = true;
+                            }
                         }
                     }
                     pipeline.flush_silence_state();
@@ -670,7 +674,9 @@ fn run_capture_loop(
                                     &[],
                                     &mut voice_scratch,
                                 ) {
-                                    let _ = voice_out_tx.try_send(encoded);
+                                    if voice_out_tx.try_send(encoded).is_ok() {
+                                        sent_voice_this_tick = true;
+                                    }
                                 }
                             }
                         }
@@ -685,7 +691,9 @@ fn run_capture_loop(
                                 &[],
                                 &mut voice_scratch,
                             ) {
-                                let _ = voice_out_tx.try_send(encoded);
+                                if voice_out_tx.try_send(encoded).is_ok() {
+                                    sent_voice_this_tick = true;
+                                }
                             }
                         }
                         pipeline.flush_silence_state();
@@ -752,7 +760,9 @@ fn run_capture_loop(
                                         &[],
                                         &mut voice_scratch,
                                     ) {
-                                        let _ = voice_out_tx.try_send(encoded);
+                                        if voice_out_tx.try_send(encoded).is_ok() {
+                                            sent_voice_this_tick = true;
+                                        }
                                     }
                                 }
                             }

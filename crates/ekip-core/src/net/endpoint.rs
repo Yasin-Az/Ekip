@@ -47,7 +47,11 @@ pub async fn build_ekip_endpoint(
                 if !trimmed.is_empty() {
                     let relay_url =
                         RelayUrl::from_str(trimmed).context("Invalid custom relay URL")?;
-                    builder = builder.relay_mode(RelayMode::custom([relay_url]));
+                    // Clear public n0 DNS/Pkarr address lookup so private custom relays
+                    // never publish EndpointIds or relay URLs to `dns.iroh.link`.
+                    builder = builder
+                        .clear_address_lookup()
+                        .relay_mode(RelayMode::custom([relay_url]));
                 }
             }
             if relay_only {

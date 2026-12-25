@@ -1594,7 +1594,11 @@ fn render_update_status_body(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
+                    if crate::updater::is_allowed_update_url_str(&rel.html_url) {
+                        ctx.open_url(egui::OpenUrl::new_tab(&rel.html_url));
+                    } else {
+                        ctx.open_url(egui::OpenUrl::new_tab(releases_page_url()));
+                    }
                 }
             });
         }
@@ -1751,7 +1755,11 @@ fn render_update_status_body(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    ctx.open_url(egui::OpenUrl::new_tab(open_url));
+                    if crate::updater::is_allowed_update_url_str(&open_url) {
+                        ctx.open_url(egui::OpenUrl::new_tab(open_url));
+                    } else {
+                        ctx.open_url(egui::OpenUrl::new_tab(releases_page_url()));
+                    }
                 }
             });
         }

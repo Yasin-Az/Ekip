@@ -40,7 +40,7 @@ impl BitratePreset {
     /// Fixed inner plaintext bucket size (in bytes) for constant-rate Traffic Masking.
     pub fn traffic_masking_bucket(self) -> usize {
         match self {
-            BitratePreset::Balanced => 112,
+            BitratePreset::Balanced => 136,
             BitratePreset::High => 200,
             BitratePreset::Studio => 280,
         }
@@ -149,7 +149,14 @@ impl Default for AudioConfig {
 
 impl AudioConfig {
     /// Clamps numeric fields into safe runtime ranges after loading from disk.
+    /// Replaces non-finite floats (NaN / Inf) with safe defaults before clamping.
     pub fn clamp_in_place(&mut self) {
+        if !self.mic_gain_db.is_finite() {
+            self.mic_gain_db = 0.0;
+        }
+        if !self.vad_threshold_db.is_finite() {
+            self.vad_threshold_db = -45.0;
+        }
         self.mic_gain_db = self.mic_gain_db.clamp(-6.0, 30.0);
         self.vad_threshold_db = self.vad_threshold_db.clamp(-65.0, -15.0);
         if self.ptt_key.trim().is_empty() {
@@ -174,20 +181,23 @@ pub struct NetworkConfig {
     pub traffic_masking: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct TrustedPeer {
     pub node_id: String,
     pub display_name: String,
     pub added_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct BannedPeer {
     pub node_id: String,
     pub display_name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct SavedRoom {
     pub room_name: String,
     pub room_code: String,
@@ -213,5 +223,29 @@ pub fn short_ekip_id(room_code: &str) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_in_place_resets_nan_and_inf_and_balanced_bucket_fits_cbr() {
+        let mut cfg = AudioConfig::default();
+        cfg.mic_gain_db = f32::NAN;
+        cfg.vad_threshold_db = f32::INFINITY;
+        cfg.clamp_in_place();
+        assert_eq!(cfg.mic_gain_db, 0.0);
+        assert_eq!(cfg.vad_threshold_db, -45.0);
+
+        cfg.mic_gain_db = -99.0;
+        cfg.vad_threshold_db = 10.0;
+        cfg.clamp_in_place();
+        assert_eq!(cfg.mic_gain_db, -6.0);
+        assert_eq!(cfg.vad_threshold_db, -15.0);
+
+        // 48 kbps * 20 ms / 8 = 120 B + 3 B inner header = 123 B; bucket MUST exceed 123 B
+        assert!(BitratePreset::Balanced.traffic_masking_bucket() >= 136);
     }
 }

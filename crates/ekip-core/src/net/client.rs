@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{EndpointAddr, SecretKey};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -20,9 +20,9 @@ use crate::net::events::{
 };
 use crate::net::host::HostMigrationSeed;
 use crate::net::{AudioBackendSink, ProcessCpuSampler};
-use crate::protocol::auth::{compute_auth_proof, parse_room_key};
+use crate::protocol::auth::{compute_auth_proof, parse_room_key, verify_host_psk_proof};
 use crate::protocol::crypto::{
-    perform_link_handshake, HandshakeError, LinkRx, LinkTx, RoomSessionCrypto,
+    perform_link_handshake, HandshakeError, LinkRx, LinkTx, RoomSessionCrypto, VoiceReplayFilter,
 };
 use crate::protocol::file_transfer::{
     read_encrypted_file_header, read_encrypted_file_payload_streaming, sanitize_file_name,
@@ -31,7 +31,8 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    MigrationSnapshot, VoiceDatagram, FLAG_DUMMY, FLAG_END_OF_TALKSPURT, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, SecretKey32, VoiceDatagram, FLAG_DUMMY, FLAG_END_OF_TALKSPURT,
+    MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::{format_room_code, parse_room_code};
 use crate::protocol::types::{
@@ -40,6 +41,7 @@ use crate::protocol::types::{
 };
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_CONCURRENT_UPLOADS: usize = 3;
 const KNOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(125);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -904,7 +906,7 @@ async fn perform_auth(
 
                 let proof = compute_auth_proof(
                     psk,
-                    &challenge,
+                    challenge.as_bytes(),
                     &host_endpoint_bytes,
                     &client_endpoint_bytes,
                 );
@@ -913,7 +915,7 @@ async fn perform_auth(
                     &mut send_stream,
                     &mut link_tx,
                     &ControlMessage::AuthResponse {
-                        proof,
+                        proof: SecretKey32(proof),
                         username,
                         muted,
                         deafened,
@@ -1022,21 +1024,46 @@ async fn perform_auth(
             key_epoch,
             room_master_key,
             session_salt,
+            host_psk_proof,
             room_locked,
             require_approval,
             migration_snapshot,
         } => {
+            // Fail closed if the user supplied a Room Key but the host is not running in Room Key mode.
+            if room_psk.is_some() && !migration_snapshot.room_key_required {
+                return Ok(AuthOutcome::Rejected(
+                    "Host does not require a Room Key — refusing downgrade.".to_string(),
+                ));
+            }
             let eff_psk = if migration_snapshot.room_key_required {
-                if room_psk.is_none() {
+                let Some(psk) = room_psk else {
                     bail!("server accepted Room Key session without local Room Key");
+                };
+                let Some(proof) = host_psk_proof else {
+                    return Ok(AuthOutcome::Rejected(
+                        "Host failed Room Key confirmation check (missing proof).".to_string(),
+                    ));
+                };
+                if !verify_host_psk_proof(
+                    psk,
+                    &session_salt,
+                    key_epoch,
+                    &host_endpoint_bytes,
+                    &client_endpoint_bytes,
+                    room_master_key.as_bytes(),
+                    proof.as_bytes(),
+                ) {
+                    return Ok(AuthOutcome::Rejected(
+                        "Host failed Room Key confirmation check (invalid proof).".to_string(),
+                    ));
                 }
-                room_psk
+                Some(psk)
             } else {
                 None
             };
             let room_crypto = RoomSessionCrypto::from_material(
                 key_epoch,
-                Zeroizing::new(room_master_key),
+                Zeroizing::new(*room_master_key.as_bytes()),
                 session_salt,
                 host_endpoint_bytes,
                 eff_psk,
@@ -1084,12 +1111,14 @@ async fn run_connected_loop(
     cancel: &CancellationToken,
 ) -> (ConnectedExit, Vec<PeerInfo>, MigrationSnapshot) {
     let shared_crypto = Arc::new(std::sync::RwLock::new(Arc::new(room_crypto)));
+    let upload_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
 
     let uni_cancel = cancel.child_token();
     let uni_handle = tokio::spawn({
         let conn = conn.clone();
         let emit = emit.clone();
         let crypto = shared_crypto.clone();
+        let upload_sem = upload_sem.clone();
         let uni_cancel = uni_cancel.clone();
         async move {
             loop {
@@ -1098,9 +1127,14 @@ async fn run_connected_loop(
                     res = conn.accept_uni() => {
                         match res {
                             Ok(recv) => {
+                                let Ok(permit) = upload_sem.clone().try_acquire_owned() else {
+                                    debug!("Dropped incoming file stream: max concurrent uploads reached");
+                                    continue;
+                                };
                                 let emit = emit.clone();
                                 let crypto = crypto.clone();
                                 tokio::spawn(async move {
+                                    let _p = permit;
                                     handle_client_incoming_file(recv, crypto, emit).await;
                                 });
                             }
@@ -1184,6 +1218,7 @@ async fn run_connected_loop_inner(
     let mut seal_scratch = Vec::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
     let mut open_scratch = Vec::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
     let mut dgram_scratch = bytes::BytesMut::with_capacity(MAX_VOICE_DATAGRAM_BYTES);
+    let mut replay_filter = VoiceReplayFilter::new();
 
     loop {
         tokio::select! {
@@ -1327,7 +1362,7 @@ async fn run_connected_loop_inner(
                                         file_name: clean_file,
                                         mime_type,
                                         kind,
-                                        bytes,
+                                        bytes: Bytes::from(bytes),
                                         sent_at_unix_ms: ts,
                                     });
                                 }
@@ -1409,16 +1444,19 @@ async fn run_connected_loop_inner(
                 match dgram_res {
                     Ok(raw) => {
                         last_host_rx = Instant::now();
-                        if raw.len() <= MAX_VOICE_DATAGRAM_BYTES && !local_deafened.load(Ordering::Relaxed) {
+                        if raw.len() >= 6 && raw.len() <= MAX_VOICE_DATAGRAM_BYTES && !local_deafened.load(Ordering::Relaxed) {
+                            let pkt_epoch = u16::from_be_bytes([raw[4], raw[5]]);
                             let opened = shared_crypto
                                 .read()
                                 .ok()
                                 .and_then(|c| c.open_voice_into(&raw, &mut open_scratch).ok());
                             if let Some((sender_id, target_peer_id, audio_seq, flags, plain_len)) = opened {
+                                let fresh = replay_filter.check_and_record(sender_id, pkt_epoch, audio_seq);
                                 let is_dummy = (flags & FLAG_DUMMY) != 0;
                                 let is_empty_non_eot =
                                     plain_len == 0 && (flags & FLAG_END_OF_TALKSPURT) == 0;
-                                if !is_dummy
+                                if fresh
+                                    && !is_dummy
                                     && !is_empty_non_eot
                                     && sender_id != my_peer_id
                                     && (target_peer_id == 0 || target_peer_id == my_peer_id)
@@ -1524,16 +1562,21 @@ async fn run_connected_loop_inner(
                             key_epoch,
                             master_key,
                             session_salt,
+                            drop_previous_voice,
                         } => {
                             if let Ok(mut guard) = shared_crypto.write() {
                                 match guard.rotate_to(
                                     key_epoch,
-                                    Zeroizing::new(master_key),
+                                    Zeroizing::new(*master_key.as_bytes()),
                                     session_salt,
+                                    drop_previous_voice,
                                 ) {
                                     Ok(rotated) => {
+                                        let ep = rotated.epoch();
+                                        let prev_ep = rotated.previous_voice_epoch();
                                         let code = rotated.safety_code().to_string();
                                         *guard = Arc::new(rotated);
+                                        replay_filter.retain_epoch(ep, prev_ep);
                                         emit(AppEvent::SafetyCodeUpdated(Some(code)));
                                     }
                                     Err(err) => {
@@ -1649,7 +1692,7 @@ async fn handle_client_incoming_file(
         Err(_) => return,
     };
 
-    let header = match read_encrypted_file_header(&mut recv, &crypto_arc).await {
+    let (header, transfer_nonce) = match read_encrypted_file_header(&mut recv, &crypto_arc).await {
         Ok(h) => h,
         Err(err) => {
             warn!("Rejected incoming attachment stream: {err:#}");
@@ -1683,7 +1726,7 @@ async fn handle_client_incoming_file(
     });
 
     let header_ref = header.clone();
-    let mut bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_arc, &header, |done| {
+    let mut bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_arc, &header, &transfer_nonce, |done| {
         emit(AppEvent::AttachmentProgress {
             transfer_id: header_ref.transfer_id,
             sender_id: header_ref.sender_id,
@@ -1730,7 +1773,7 @@ async fn handle_client_incoming_file(
         file_name: header.file_name,
         mime_type: header.mime_type,
         kind,
-        bytes,
+        bytes: Bytes::from(bytes),
         sent_at_unix_ms: header.sent_at_unix_ms,
     });
 }

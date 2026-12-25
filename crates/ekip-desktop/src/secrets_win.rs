@@ -24,12 +24,49 @@ fn load_key_file(path: &PathBuf) -> Option<Zeroizing<String>> {
 }
 
 fn save_key_file(path: &PathBuf, hex_key: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("identity.{}.{}.tmp", std::process::id(), nanos));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(hex_key.trim().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn securely_remove_key_file(path: &PathBuf) {
+    use std::io::{Seek, SeekFrom, Write};
+    if !path.exists() {
+        return;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len().min(4096) as usize;
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; len.max(64)];
+            let _ = f.seek(SeekFrom::Start(0));
+            let _ = f.write_all(&zeros);
+            let _ = f.sync_all();
         }
     }
-    fs::write(path, hex_key.trim())
+    let _ = fs::remove_file(path);
 }
 
 /// Windows implementation of [`ekip_core::secrets::SecretStore`] backed by Windows Credential
@@ -53,6 +90,10 @@ impl SecretStore for WinSecretStore {
                 Ok(hex_str) => {
                     let hex_zero = Zeroizing::new(hex_str);
                     if decode_hex_32(&hex_zero).is_some() {
+                        // Clean up any leftover plaintext fallback key file once Credential Manager has a valid copy.
+                        if key_file.exists() {
+                            securely_remove_key_file(&key_file);
+                        }
                         return Ok(Some(Zeroizing::new(hex_zero.trim().to_string())));
                     }
                     warn!("Corrupt identity key in Credential Manager; checking local key file");
@@ -60,7 +101,14 @@ impl SecretStore for WinSecretStore {
                 Err(KeyringError::NoEntry) => {
                     // Adopt existing identity.key from prior keyring fallback if present.
                     if let Some(existing) = load_key_file(&key_file) {
-                        let _ = entry.set_password(&existing);
+                        if entry.set_password(&existing).is_ok() {
+                            if let Ok(readback) = entry.get_password() {
+                                let rb_zero = Zeroizing::new(readback);
+                                if rb_zero.trim() == existing.as_str() {
+                                    securely_remove_key_file(&key_file);
+                                }
+                            }
+                        }
                         return Ok(Some(existing));
                     }
                     return Ok(None);
@@ -128,12 +176,12 @@ impl SecretStore for WinSecretStore {
     }
 }
 
-pub fn load_remembered_room_key() -> (String, Option<String>) {
+pub fn load_remembered_room_key() -> (Zeroizing<String>, Option<String>) {
     let store = WinSecretStore::new();
     match store.load_remembered_room_key() {
-        Ok(Some(k)) => (k.as_str().to_string(), None),
-        Ok(None) => (String::new(), None),
-        Err(err) => (String::new(), Some(err.to_string())),
+        Ok(Some(k)) => (k, None),
+        Ok(None) => (Zeroizing::new(String::new()), None),
+        Err(err) => (Zeroizing::new(String::new()), Some(err.to_string())),
     }
 }
 

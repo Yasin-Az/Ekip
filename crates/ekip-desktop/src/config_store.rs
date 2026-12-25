@@ -173,13 +173,35 @@ impl AppConfig {
     }
 
     pub fn save_to(&self, path: &PathBuf) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).context("create config dir")?;
-            }
-        }
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        fs::create_dir_all(parent).context("create config dir")?;
+
         let body = toml::to_string_pretty(self).context("serialize config.toml")?;
-        fs::write(path, body).context("write config.toml")?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = parent.join(format!("config.{}.{}.tmp", std::process::id(), nanos));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err).context("atomically write config.toml");
+        }
         Ok(())
     }
 

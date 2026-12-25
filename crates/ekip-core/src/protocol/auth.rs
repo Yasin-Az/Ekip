@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 use crate::protocol::crypto::random_bytes_32;
 
 const AUTH_DOMAIN_TAG: &[u8] = b"ekip-v5-auth-proof";
+const HOST_PSK_CONFIRM_DOMAIN_TAG: &[u8] = b"ekip-v7-host-psk-confirm";
 pub const ROOM_KEY_PREFIX: &str = "ekipk1:";
 pub const ROOM_KEY_B64_LEN: usize = 43; // 32 bytes in unpadded URL-safe Base64
 
@@ -151,6 +152,47 @@ pub fn verify_auth_proof(
     blake3::Hash::from_bytes(expected) == blake3::Hash::from_bytes(*received_proof)
 }
 
+/// Computes the Host-to-Client key-confirmation MAC included in `JoinAccept` when Room Key
+/// mode is enabled, proving the host actually possesses the 256-bit `room_psk`.
+pub fn compute_host_psk_proof(
+    room_psk: &[u8; 32],
+    session_salt: &[u8; 16],
+    epoch: u16,
+    host_endpoint_id: &[u8; 32],
+    client_endpoint_id: &[u8; 32],
+    room_master_key: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(room_psk);
+    hasher.update(HOST_PSK_CONFIRM_DOMAIN_TAG);
+    hasher.update(session_salt);
+    hasher.update(&epoch.to_be_bytes());
+    hasher.update(host_endpoint_id);
+    hasher.update(client_endpoint_id);
+    hasher.update(room_master_key);
+    *hasher.finalize().as_bytes()
+}
+
+/// Verifies `received_proof` from `JoinAccept` in constant time via `blake3::Hash`.
+pub fn verify_host_psk_proof(
+    room_psk: &[u8; 32],
+    session_salt: &[u8; 16],
+    epoch: u16,
+    host_endpoint_id: &[u8; 32],
+    client_endpoint_id: &[u8; 32],
+    room_master_key: &[u8; 32],
+    received_proof: &[u8; 32],
+) -> bool {
+    let expected = compute_host_psk_proof(
+        room_psk,
+        session_salt,
+        epoch,
+        host_endpoint_id,
+        client_endpoint_id,
+        room_master_key,
+    );
+    blake3::Hash::from_bytes(expected) == blake3::Hash::from_bytes(*received_proof)
+}
+
 #[derive(Debug, Clone)]
 struct AuthAttemptRecord {
     failures: u32,
@@ -165,13 +207,27 @@ pub struct AuthRateLimiter {
 }
 
 impl AuthRateLimiter {
-    pub fn check_allowed(&mut self, peer_key: &str, now: Instant) -> Result<(), u64> {
-        // Evict stale entries older than 15 minutes when table grows
-        if self.entries.len() >= MAX_TRACKED_AUTH_PEERS {
-            self.entries.retain(|_, rec| {
-                now.saturating_duration_since(rec.last_attempt) < Duration::from_secs(900)
-            });
+    fn enforce_cap(&mut self, now: Instant) {
+        if self.entries.len() < MAX_TRACKED_AUTH_PEERS {
+            return;
         }
+        self.entries.retain(|_, rec| {
+            now.saturating_duration_since(rec.last_attempt) < Duration::from_secs(900)
+        });
+        while self.entries.len() >= MAX_TRACKED_AUTH_PEERS {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, rec)| rec.last_attempt)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+
+    pub fn check_allowed(&mut self, peer_key: &str, now: Instant) -> Result<(), u64> {
         if let Some(rec) = self.entries.get(peer_key) {
             if let Some(until) = rec.blocked_until {
                 if now < until {
@@ -184,6 +240,9 @@ impl AuthRateLimiter {
     }
 
     pub fn record_failure(&mut self, peer_key: &str, now: Instant) -> Duration {
+        if !self.entries.contains_key(peer_key) {
+            self.enforce_cap(now);
+        }
         let rec = self
             .entries
             .entry(peer_key.to_string())
@@ -222,6 +281,47 @@ impl AuthRateLimiter {
 
     pub fn record_success(&mut self, peer_key: &str) {
         self.entries.remove(peer_key);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Global token-bucket rate limiter protecting pre-auth connection acceptance and knock queues
+/// against bursts from freshly generated Ed25519 identities.
+#[derive(Debug)]
+pub struct PreAuthTokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl PreAuthTokenBucket {
+    pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
+        let cap = capacity.max(1) as f64;
+        Self {
+            tokens: cap,
+            capacity: cap,
+            refill_per_sec: refill_per_sec.max(0.1),
+            last_refill: Instant::now(),
+        }
+    }
+
+    pub fn try_acquire(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -391,5 +491,37 @@ mod tests {
             chat_rl.check_and_record(t0 + Duration::from_secs(4)),
             ChatRateDecision::Allow
         );
+    }
+
+    #[test]
+    fn host_psk_proof_confirmation_and_rate_limiter_hard_cap_and_bucket() {
+        let psk = *parse_room_key(&generate_room_key().unwrap()).unwrap();
+        let wrong_psk = *parse_room_key(&generate_room_key().unwrap()).unwrap();
+        let salt = [0x12u8; 16];
+        let host_id = [0xAAu8; 32];
+        let cli_id = [0xBBu8; 32];
+        let mk = [0xCCu8; 32];
+
+        let proof = compute_host_psk_proof(&psk, &salt, 1, &host_id, &cli_id, &mk);
+        assert!(verify_host_psk_proof(&psk, &salt, 1, &host_id, &cli_id, &mk, &proof));
+        assert!(!verify_host_psk_proof(&wrong_psk, &salt, 1, &host_id, &cli_id, &mk, &proof));
+        assert!(!verify_host_psk_proof(&psk, &salt, 2, &host_id, &cli_id, &mk, &proof));
+        assert!(!verify_host_psk_proof(&psk, &salt, 1, &host_id, &host_id, &mk, &proof));
+
+        // Hard cap holds even when all failures happen inside the same second (< 900s)
+        let mut limiter = AuthRateLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..(MAX_TRACKED_AUTH_PEERS + 50) {
+            limiter.record_failure(&format!("peer_{i}"), t0 + Duration::from_millis(i as u64));
+        }
+        assert!(limiter.len() <= MAX_TRACKED_AUTH_PEERS);
+
+        let mut bucket = PreAuthTokenBucket::new(3, 1.0);
+        let tb = Instant::now();
+        assert!(bucket.try_acquire(tb));
+        assert!(bucket.try_acquire(tb));
+        assert!(bucket.try_acquire(tb));
+        assert!(!bucket.try_acquire(tb));
+        assert!(bucket.try_acquire(tb + Duration::from_secs(1)));
     }
 }

@@ -21,11 +21,11 @@ use crate::net::events::{
 };
 use crate::net::{AudioBackendSink, ProcessCpuSampler};
 use crate::protocol::auth::{
-    generate_challenge, parse_room_key, verify_auth_proof, AuthRateLimiter, ChatRateDecision,
-    ChatRateLimiter,
+    compute_host_psk_proof, generate_challenge, parse_room_key, verify_auth_proof,
+    AuthRateLimiter, ChatRateDecision, ChatRateLimiter, PreAuthTokenBucket,
 };
 use crate::protocol::crypto::{
-    perform_link_handshake, LinkRx, LinkTx, RoomSessionCrypto, AEAD_TAG_LEN,
+    perform_link_handshake, LinkRx, LinkTx, RoomSessionCrypto, VoiceReplayFilter, AEAD_TAG_LEN,
     ENCRYPTED_VOICE_HEADER_LEN,
 };
 use crate::protocol::file_transfer::{
@@ -35,7 +35,8 @@ use crate::protocol::file_transfer::{
 };
 use crate::protocol::messages::{
     read_encrypted_control_message, write_encrypted_control_message, ControlMessage,
-    MigrationSnapshot, VoiceDatagram, FLAG_DUMMY, FLAG_WHISPER, MAX_VOICE_DATAGRAM_BYTES,
+    MigrationSnapshot, SecretKey32, VoiceDatagram, FLAG_DUMMY, FLAG_WHISPER,
+    MAX_VOICE_DATAGRAM_BYTES,
 };
 use crate::protocol::room_code::format_room_code;
 use crate::protocol::types::{
@@ -45,6 +46,9 @@ use crate::protocol::types::{
 
 const MAX_UNAUTH_CONNS: usize = 8;
 const MAX_PENDING_KNOCKS: usize = 12;
+const MAX_CONCURRENT_UPLOADS: usize = 3;
+const UPLOAD_COOLDOWN: Duration = Duration::from_secs(1);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(6);
 const KNOCK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_FAIL_DELAY: Duration = Duration::from_millis(300);
@@ -157,6 +161,7 @@ struct ConnectedPeer {
     info: PeerInfo,
     ctrl_tx: mpsc::Sender<ControlMessage>,
     conn: Connection,
+    media_cancel: CancellationToken,
 }
 
 struct RoomState {
@@ -165,6 +170,7 @@ struct RoomState {
     next_peer_id: PeerId,
     next_join_order: u64,
     chat_owners: HashMap<u64, String>,
+    seen_uploads: HashSet<(u16, u64)>,
 }
 
 impl RoomState {
@@ -336,6 +342,7 @@ pub async fn run_host_session(
         next_peer_id: initial_next_peer_id,
         next_join_order: initial_next_join_order,
         chat_owners: HashMap::new(),
+        seen_uploads: HashSet::new(),
     }));
 
     let mut initial_trusted = params.trusted_peers;
@@ -399,6 +406,10 @@ pub async fn run_host_session(
     info!("Host listening with EkipID: {}", room_code);
 
     let pre_auth_sem = Arc::new(Semaphore::new(MAX_UNAUTH_CONNS));
+    let global_upload_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS));
+    let pre_auth_bucket = Arc::new(tokio::sync::Mutex::new(PreAuthTokenBucket::new(16, 4.0)));
+    let knock_bucket = Arc::new(tokio::sync::Mutex::new(PreAuthTokenBucket::new(8, 0.5)));
+    let replay_filter = Arc::new(RwLock::new(VoiceReplayFilter::new()));
     let voice_pkts_sec = Arc::new(AtomicU64::new(0));
     let host_deafened = Arc::new(AtomicBool::new(params.initial_deafened));
 
@@ -466,6 +477,7 @@ pub async fn run_host_session(
         const PERIODIC_REKEY_INTERVAL: Duration = Duration::from_secs(600);
         let state = state.clone();
         let room_crypto = room_crypto.clone();
+        let replay_filter = replay_filter.clone();
         let emit = emit.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
@@ -485,15 +497,21 @@ pub async fn run_host_session(
                         };
                         let rekey_msg_opt = {
                             let mut rc = room_crypto.write().await;
-                            match rc.rekey_next_epoch() {
+                            match rc.rekey_next_epoch_with_grace(true) {
                                 Ok(next_rc) => {
+                                    let ep = next_rc.epoch();
+                                    let prev_ep = next_rc.previous_voice_epoch();
                                     let msg = ControlMessage::SessionRekey {
-                                        key_epoch: next_rc.epoch(),
-                                        master_key: *next_rc.master_key_bytes(),
+                                        key_epoch: ep,
+                                        master_key: SecretKey32(*next_rc.master_key_bytes()),
                                         session_salt: next_rc.session_salt(),
+                                        drop_previous_voice: false,
                                     };
                                     let new_code = next_rc.safety_code().to_string();
                                     *rc = next_rc;
+                                    drop(rc);
+                                    replay_filter.write().await.retain_epoch(ep, prev_ep);
+                                    state.write().await.seen_uploads.retain(|&(e, _)| e == ep);
                                     emit(AppEvent::SafetyCodeUpdated(Some(new_code)));
                                     Some(msg)
                                 }
@@ -523,6 +541,7 @@ pub async fn run_host_session(
         let room_locked = room_locked.clone();
         let require_approval = require_approval.clone();
         let room_crypto = room_crypto.clone();
+        let replay_filter = replay_filter.clone();
         let pending_knocks = pending_knocks.clone();
         let next_msg_id = next_msg_id.clone();
         let emit = emit.clone();
@@ -629,6 +648,8 @@ pub async fn run_host_session(
                                     guard.peers.remove(&target_id)
                                 };
                                 if let Some(peer) = removed {
+                                    // Immediately stop kicked peer's voice/file handlers BEFORE the 120ms Kicked frame close.
+                                    peer.media_cancel.cancel();
                                     session_kicked.write().await.insert(peer.info.endpoint_id.clone());
                                     session_admitted.write().await.remove(&peer.info.endpoint_id);
                                     {
@@ -649,18 +670,28 @@ pub async fn run_host_session(
                                         conn_to_close.close(3u32.into(), b"kicked");
                                     });
 
-                                    // Rotate session keys immediately so the kicked peer cannot read future chat/voice
+                                    // Rotate session keys immediately with ZERO previous-voice grace window
+                                    // so the kicked peer cannot read future chat/voice or inject old-epoch frames.
                                     let rekey_msg_opt = {
                                         let mut rc = room_crypto.write().await;
-                                        match rc.rekey_next_epoch() {
+                                        match rc.rekey_next_epoch_with_grace(false) {
                                             Ok(next_rc) => {
+                                                let ep = next_rc.epoch();
                                                 let msg = ControlMessage::SessionRekey {
-                                                    key_epoch: next_rc.epoch(),
-                                                    master_key: *next_rc.master_key_bytes(),
+                                                    key_epoch: ep,
+                                                    master_key: SecretKey32(*next_rc.master_key_bytes()),
                                                     session_salt: next_rc.session_salt(),
+                                                    drop_previous_voice: true,
                                                 };
                                                 let new_code = next_rc.safety_code().to_string();
                                                 *rc = next_rc;
+                                                drop(rc);
+                                                {
+                                                    let mut rf = replay_filter.write().await;
+                                                    rf.remove_sender(target_id);
+                                                    rf.retain_epoch(ep, None);
+                                                }
+                                                state.write().await.seen_uploads.retain(|&(e, _)| e == ep);
                                                 emit(AppEvent::SafetyCodeUpdated(Some(new_code)));
                                                 Some(msg)
                                             }
@@ -875,7 +906,7 @@ pub async fn run_host_session(
                                     kind: kind.into(),
                                     sent_at_unix_ms: ts,
                                 };
-                                let payload = Bytes::from(bytes.clone());
+                                let payload = Bytes::from(bytes);
                                 emit(AppEvent::AttachmentCompleted {
                                     transfer_id,
                                     sender_id: HOST_PEER_ID,
@@ -884,7 +915,7 @@ pub async fn run_host_session(
                                     file_name: clean_file.clone(),
                                     mime_type,
                                     kind,
-                                    bytes,
+                                    bytes: payload.clone(),
                                     sent_at_unix_ms: ts,
                                 });
                                 for peer_conn in peer_conns {
@@ -1013,6 +1044,11 @@ pub async fn run_host_session(
             _ = cancel.cancelled() => break,
             maybe_incoming = ep.accept() => {
                 let Some(incoming) = maybe_incoming else { break; };
+                if !pre_auth_bucket.lock().await.try_acquire(Instant::now()) {
+                    warn!("Refusing connection: global pre-auth rate limit reached");
+                    incoming.refuse();
+                    continue;
+                }
                 let Ok(permit) = pre_auth_sem.clone().try_acquire_owned() else {
                     warn!("Refusing connection: max unauthenticated concurrent connections ({}) reached", MAX_UNAUTH_CONNS);
                     incoming.refuse();
@@ -1025,6 +1061,9 @@ pub async fn run_host_session(
                 let session_kicked = session_kicked.clone();
                 let session_admitted = session_admitted.clone();
                 let auth_rate_limiter = auth_rate_limiter.clone();
+                let knock_bucket = knock_bucket.clone();
+                let global_upload_sem = global_upload_sem.clone();
+                let replay_filter = replay_filter.clone();
                 let room_locked = room_locked.clone();
                 let require_approval = require_approval.clone();
                 let room_crypto = room_crypto.clone();
@@ -1050,6 +1089,9 @@ pub async fn run_host_session(
                         session_kicked,
                         session_admitted,
                         auth_rate_limiter,
+                        knock_bucket,
+                        global_upload_sem,
+                        replay_filter,
                         room_locked,
                         require_approval,
                         room_crypto,
@@ -1142,6 +1184,9 @@ async fn handle_incoming_peer(
     session_kicked: Arc<RwLock<HashSet<String>>>,
     session_admitted: Arc<RwLock<HashSet<String>>>,
     auth_rate_limiter: Arc<RwLock<AuthRateLimiter>>,
+    knock_bucket: Arc<tokio::sync::Mutex<PreAuthTokenBucket>>,
+    global_upload_sem: Arc<Semaphore>,
+    replay_filter: Arc<RwLock<VoiceReplayFilter>>,
     room_locked: Arc<AtomicBool>,
     require_approval: Arc<AtomicBool>,
     room_crypto: Arc<RwLock<RoomSessionCrypto>>,
@@ -1155,15 +1200,14 @@ async fn handle_incoming_peer(
     cancel: CancellationToken,
     peer_shutdown: CancellationToken,
 ) -> Result<()> {
-    let auth_result = timeout(AUTH_TIMEOUT, async {
+    // Split initial handshake/hello timeout (3s) from interactive credential reply timeout (6s).
+    let hello_result = timeout(HELLO_TIMEOUT, async {
         let conn = incoming.await.context("QUIC handshake")?;
         let client_id = conn.remote_id();
-        let client_id_str = client_id.to_string();
         let (mut send_stream, mut recv_stream) =
             conn.open_bi().await.context("open control stream")?;
 
-        // Always-on Hybrid Post-Quantum X25519 + ML-KEM-768 link handshake + immediate v5 check
-        let mut cipher = perform_link_handshake(
+        let cipher = perform_link_handshake(
             true,
             &host_endpoint_bytes,
             client_id.as_bytes(),
@@ -1171,6 +1215,24 @@ async fn handle_incoming_peer(
             &mut recv_stream,
         )
         .await?;
+        Ok::<_, anyhow::Error>((conn, send_stream, recv_stream, cipher, client_id))
+    })
+    .await;
+
+    let (conn, mut send_stream, mut recv_stream, mut cipher, client_id) = match hello_result {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            drop(permit);
+            return Err(e);
+        }
+        Err(_) => {
+            drop(permit);
+            bail!("peer hello handshake timed out after {:?}", HELLO_TIMEOUT);
+        }
+    };
+
+    let auth_result = timeout(AUTH_TIMEOUT, async {
+        let client_id_str = client_id.to_string();
 
         let is_session_kicked = session_kicked.read().await.contains(&client_id_str);
         let (is_banned, is_trusted) = {
@@ -1188,7 +1250,7 @@ async fn handle_incoming_peer(
             )
             .await;
             let _ = send_stream.finish();
-            return Ok((conn, send_stream, recv_stream, cipher, client_id, AuthBranchResult::RejectedEarly));
+            return Ok(AuthBranchResult::RejectedEarly);
         }
 
         let is_session_admitted = session_admitted.read().await.contains(&client_id_str);
@@ -1205,7 +1267,7 @@ async fn handle_incoming_peer(
             )
             .await;
             let _ = send_stream.finish();
-            return Ok((conn, send_stream, recv_stream, cipher, client_id, AuthBranchResult::RejectedEarly));
+            return Ok(AuthBranchResult::RejectedEarly);
         }
 
         if let Err(retry_secs) = auth_rate_limiter
@@ -1224,7 +1286,7 @@ async fn handle_incoming_peer(
             )
             .await;
             let _ = send_stream.finish();
-            return Ok((conn, send_stream, recv_stream, cipher, client_id, AuthBranchResult::RejectedEarly));
+            return Ok(AuthBranchResult::RejectedEarly);
         }
 
         if room_key_required {
@@ -1236,7 +1298,9 @@ async fn handle_incoming_peer(
             write_encrypted_control_message(
                 &mut send_stream,
                 &mut cipher.tx,
-                &ControlMessage::AuthChallenge { challenge },
+                &ControlMessage::AuthChallenge {
+                    challenge: SecretKey32(challenge),
+                },
             )
             .await?;
 
@@ -1252,23 +1316,16 @@ async fn handle_incoming_peer(
                     deafened,
                     relay_url,
                     direct_addrs,
-                } => Ok((
-                    conn,
-                    send_stream,
-                    recv_stream,
-                    cipher,
-                    client_id,
-                    AuthBranchResult::RoomKeyCheck {
-                        challenge,
-                        proof,
-                        username,
-                        muted,
-                        deafened,
-                        relay_url,
-                        direct_addrs,
-                        needs_approval,
-                    },
-                )),
+                } => Ok(AuthBranchResult::RoomKeyCheck {
+                    challenge,
+                    proof: *proof.as_bytes(),
+                    username,
+                    muted,
+                    deafened,
+                    relay_url,
+                    direct_addrs,
+                    needs_approval,
+                }),
                 ControlMessage::Disconnect => {
                     bail!("peer disconnected without providing required Room Key")
                 }
@@ -1294,20 +1351,13 @@ async fn handle_incoming_peer(
                         deafened,
                         relay_url,
                         direct_addrs,
-                    } => Ok((
-                        conn,
-                        send_stream,
-                        recv_stream,
-                        cipher,
-                        client_id,
-                        AuthBranchResult::AdmittedDirectly {
-                            username,
-                            muted,
-                            deafened,
-                            relay_url,
-                            direct_addrs,
-                        },
-                    )),
+                    } => Ok(AuthBranchResult::AdmittedDirectly {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
+                    }),
                     _ => bail!("expected TrustedJoin from trusted peer"),
                 }
             } else if approval_needed {
@@ -1328,21 +1378,14 @@ async fn handle_incoming_peer(
                         deafened,
                         relay_url,
                         direct_addrs,
-                    } => Ok((
-                        conn,
-                        send_stream,
-                        recv_stream,
-                        cipher,
-                        client_id,
-                        AuthBranchResult::KnockPending {
-                            username,
-                            muted,
-                            deafened,
-                            relay_url,
-                            direct_addrs,
-                            notify_waiting: false,
-                        },
-                    )),
+                    } => Ok(AuthBranchResult::KnockPending {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
+                        notify_waiting: false,
+                    }),
                     _ => bail!("expected KnockRequest"),
                 }
             } else {
@@ -1363,20 +1406,13 @@ async fn handle_incoming_peer(
                         deafened,
                         relay_url,
                         direct_addrs,
-                    } => Ok((
-                        conn,
-                        send_stream,
-                        recv_stream,
-                        cipher,
-                        client_id,
-                        AuthBranchResult::AdmittedDirectly {
-                            username,
-                            muted,
-                            deafened,
-                            relay_url,
-                            direct_addrs,
-                        },
-                    )),
+                    } => Ok(AuthBranchResult::AdmittedDirectly {
+                        username,
+                        muted,
+                        deafened,
+                        relay_url,
+                        direct_addrs,
+                    }),
                     _ => bail!("expected DirectJoin"),
                 }
             }
@@ -1384,7 +1420,7 @@ async fn handle_incoming_peer(
     })
     .await;
 
-    let (conn, mut send_stream, mut recv_stream, mut cipher, client_id, branch) = match auth_result {
+    let branch = match auth_result {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             drop(permit);
@@ -1463,18 +1499,19 @@ async fn handle_incoming_peer(
             }
 
             auth_rate_limiter.write().await.record_success(&client_id_str);
-            let clean = sanitize_username(&username);
-            {
-                let mut acc = access.write().await;
-                acc.trust(client_id_str.clone(), clean);
-                emit(AppEvent::AccessListsUpdated {
-                    trusted_peers: acc.trusted.clone(),
-                    banned_peers: acc.banned.clone(),
-                });
-            }
             if needs_approval {
+                // Do NOT persist trust before Host Approval; trust only happens if Host clicks Accept & Trust.
                 Err((username, muted, deafened, relay_url, direct_addrs, true))
             } else {
+                let clean = sanitize_username(&username);
+                {
+                    let mut acc = access.write().await;
+                    acc.trust(client_id_str.clone(), clean);
+                    emit(AppEvent::AccessListsUpdated {
+                        trusted_peers: acc.trusted.clone(),
+                        banned_peers: acc.banned.clone(),
+                    });
+                }
                 session_admitted.write().await.insert(client_id_str);
                 Ok((username, muted, deafened, relay_url, direct_addrs))
             }
@@ -1501,6 +1538,21 @@ async fn handle_incoming_peer(
         Err((username, muted, deafened, relay_url, direct_addrs, notify_waiting)) => {
             let clean_knock_name = sanitize_username(&username);
             let client_node_id = client_id.to_string();
+
+            if !knock_bucket.lock().await.try_acquire(Instant::now()) {
+                let _ = write_encrypted_control_message(
+                    &mut send_stream,
+                    &mut cipher.tx,
+                    &ControlMessage::JoinReject {
+                        reason: "Too many join requests — please retry shortly".to_string(),
+                    },
+                )
+                .await;
+                let _ = send_stream.finish();
+                tokio::time::sleep(AUTH_FAIL_DELAY).await;
+                conn.close(2u32.into(), b"knock rate limited");
+                bail!("global knock rate limit exceeded");
+            }
 
             if notify_waiting {
                 if let Err(err) = write_encrypted_control_message(
@@ -1687,6 +1739,7 @@ async fn handle_incoming_peer(
         remove_peer_and_broadcast(old_pid, LeaveReason::Quit, &state, &emit).await;
     }
 
+    let media_cancel = peer_shutdown.child_token();
     let (peer_id, peer_info, roster, existing_txs) = {
         let mut guard = state.write().await;
         if guard.peers.len() + 1 >= MAX_ROOM_PEERS {
@@ -1737,6 +1790,7 @@ async fn handle_incoming_peer(
                 info: info.clone(),
                 ctrl_tx: ctrl_tx.clone(),
                 conn: conn.clone(),
+                media_cancel: media_cancel.clone(),
             },
         );
 
@@ -1754,10 +1808,24 @@ async fn handle_incoming_peer(
     )
     .await;
 
-    // Send encrypted JoinAccept delivering ephemeral E2EE room session keys & migration snapshot
+    // Send encrypted JoinAccept delivering ephemeral E2EE room session keys, optional Host PSK confirmation, & migration snapshot
     let (key_epoch, room_master_key, session_salt) = {
         let rc = room_crypto.read().await;
         (rc.epoch(), rc.master_key_bytes(), rc.session_salt())
+    };
+    let host_psk_proof = if room_key_required {
+        room_psk.as_deref().map(|psk| {
+            SecretKey32(compute_host_psk_proof(
+                psk,
+                &session_salt,
+                key_epoch,
+                &host_endpoint_bytes,
+                client_id.as_bytes(),
+                &room_master_key,
+            ))
+        })
+    } else {
+        None
     };
     if let Err(err) = write_encrypted_control_message(
         &mut send_stream,
@@ -1766,8 +1834,9 @@ async fn handle_incoming_peer(
             your_peer_id: peer_id,
             roster,
             key_epoch,
-            room_master_key: *room_master_key,
+            room_master_key: SecretKey32(*room_master_key),
             session_salt,
+            host_psk_proof,
             room_locked: room_locked.load(Ordering::Acquire),
             require_approval: require_approval.load(Ordering::Acquire),
             migration_snapshot: migration_snapshot.clone(),
@@ -1810,12 +1879,13 @@ async fn handle_incoming_peer(
         }
     });
 
-    // Verified E2EE datagram SFU forwarder task for this peer
-    let dgram_cancel = peer_shutdown.child_token();
+    // Verified E2EE datagram SFU forwarder task for this peer (cancelled immediately on KickPeer)
+    let dgram_cancel = media_cancel.child_token();
     let dgram_handle = tokio::spawn({
         let conn = conn.clone();
         let state = state.clone();
         let room_crypto = room_crypto.clone();
+        let replay_filter = replay_filter.clone();
         let voice_in_tx = voice_in_tx.clone();
         let voice_pkts_sec = voice_pkts_sec.clone();
         let host_deafened = host_deafened.clone();
@@ -1839,6 +1909,7 @@ async fn handle_incoming_peer(
                                 if claimed_sender != peer_id {
                                     continue;
                                 }
+                                let pkt_epoch = u16::from_be_bytes([raw[4], raw[5]]);
                                 let opened = {
                                     let rc = room_crypto.read().await;
                                     rc.open_voice_into(&raw, &mut open_scratch)
@@ -1846,6 +1917,11 @@ async fn handle_incoming_peer(
                                 let Ok((sid, target_peer_id, seq, flags, plain_len)) = opened else {
                                     continue;
                                 };
+                                if !replay_filter.write().await.check_and_record(sid, pkt_epoch, seq) {
+                                    open_scratch.zeroize();
+                                    open_scratch.clear();
+                                    continue;
+                                }
                                 if target_peer_id == 0 && (flags & FLAG_WHISPER) != 0 {
                                     open_scratch.zeroize();
                                     open_scratch.clear();
@@ -1913,7 +1989,10 @@ async fn handle_incoming_peer(
 
     // Dedicated unidirectional QUIC stream listener for E2EE file/image attachments
     let client_node_id_str = client_id.to_string();
-    let uni_cancel = peer_shutdown.child_token();
+    let uni_cancel = media_cancel.child_token();
+    let peer_upload_sem = Arc::new(Semaphore::new(1));
+    let peer_last_upload: Arc<tokio::sync::Mutex<Option<Instant>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
     let uni_handle = tokio::spawn({
         let conn = conn.clone();
         let state = state.clone();
@@ -1921,6 +2000,9 @@ async fn handle_incoming_peer(
         let emit = emit.clone();
         let sender_name = clean_name.clone();
         let sender_node_id = client_node_id_str.clone();
+        let global_upload_sem = global_upload_sem.clone();
+        let peer_upload_sem = peer_upload_sem.clone();
+        let peer_last_upload = peer_last_upload.clone();
         let uni_cancel = uni_cancel.clone();
         async move {
             loop {
@@ -1929,12 +2011,34 @@ async fn handle_incoming_peer(
                     res = conn.accept_uni() => {
                         match res {
                             Ok(recv) => {
+                                let Ok(peer_permit) = peer_upload_sem.clone().try_acquire_owned() else {
+                                    debug!("Dropped concurrent upload from peer {peer_id}");
+                                    continue;
+                                };
+                                let Ok(global_permit) = global_upload_sem.clone().try_acquire_owned() else {
+                                    debug!("Dropped upload from peer {peer_id}: global upload limit reached");
+                                    drop(peer_permit);
+                                    continue;
+                                };
+                                {
+                                    let mut last = peer_last_upload.lock().await;
+                                    let now = Instant::now();
+                                    if last.is_some_and(|t| now.saturating_duration_since(t) < UPLOAD_COOLDOWN) {
+                                        debug!("Dropped upload from peer {peer_id}: cooldown active");
+                                        drop(global_permit);
+                                        drop(peer_permit);
+                                        continue;
+                                    }
+                                    *last = Some(now);
+                                }
                                 let state = state.clone();
                                 let rc = room_crypto.clone();
                                 let emit = emit.clone();
                                 let sender_name = sender_name.clone();
                                 let sender_node_id = sender_node_id.clone();
                                 tokio::spawn(async move {
+                                    let _p = peer_permit;
+                                    let _g = global_permit;
                                     handle_host_incoming_file(
                                         peer_id,
                                         sender_node_id,
@@ -1992,7 +2096,7 @@ async fn handle_host_incoming_file(
     emit: Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) {
     let crypto_snap = room_crypto.read().await.clone();
-    let mut header = match read_encrypted_file_header(&mut recv, &crypto_snap).await {
+    let (mut header, transfer_nonce) = match read_encrypted_file_header(&mut recv, &crypto_snap).await {
         Ok(h) => h,
         Err(err) => {
             warn!("Rejected incoming encrypted attachment stream from peer {sender_id}: {err:#}");
@@ -2014,6 +2118,14 @@ async fn handle_host_incoming_file(
                 return;
             }
         }
+        // Reject duplicate transfer_id within the same epoch even from the same peer (defense-in-depth).
+        if !guard.seen_uploads.insert((header.key_epoch, header.transfer_id)) {
+            warn!(
+                "Rejected duplicate attachment transfer_id={} in epoch {} from peer {}",
+                header.transfer_id, header.key_epoch, sender_id
+            );
+            return;
+        }
         guard
             .chat_owners
             .insert(header.transfer_id, verified_sender_node_id);
@@ -2034,7 +2146,7 @@ async fn handle_host_incoming_file(
     });
 
     let header_ref = header.clone();
-    let bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_snap, &header, |done| {
+    let bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_snap, &header, &transfer_nonce, |done| {
         emit(AppEvent::AttachmentProgress {
             transfer_id: header_ref.transfer_id,
             sender_id: header_ref.sender_id,
@@ -2061,7 +2173,7 @@ async fn handle_host_incoming_file(
         }
     };
 
-    let relay_payload = Bytes::from(bytes.clone());
+    let relay_payload = Bytes::from(bytes);
     emit(AppEvent::AttachmentCompleted {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
@@ -2070,7 +2182,7 @@ async fn handle_host_incoming_file(
         file_name: header.file_name.clone(),
         mime_type: header.mime_type.clone(),
         kind,
-        bytes,
+        bytes: relay_payload.clone(),
         sent_at_unix_ms: header.sent_at_unix_ms,
     });
 

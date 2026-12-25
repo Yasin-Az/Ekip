@@ -1,12 +1,14 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, USER_AGENT};
 use reqwest::{redirect, Client, StatusCode, Url};
 use ring::digest::{Context, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
 use semver::Version;
 use serde::Deserialize;
 use tokio::runtime::Handle;
@@ -32,12 +34,10 @@ const CHECK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CHECK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
-const TEMP_UPDATE_FILE_NAME: &str = "ekip_update.tmp";
 
-const ALLOWED_UPDATE_HOSTS: &[&str] = &[
-    "github.com",
-    "api.github.com",
+const ALLOWED_ASSET_CDN_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
@@ -130,7 +130,8 @@ pub struct UpdaterController {
     runtime: Handle,
     tx: std_mpsc::Sender<UpdaterEvent>,
     ctx: egui::Context,
-    active_download_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    next_download_id: Arc<AtomicU64>,
+    active_download_cancel: Arc<std::sync::Mutex<Option<(u64, CancellationToken)>>>,
 }
 
 impl UpdaterController {
@@ -140,6 +141,7 @@ impl UpdaterController {
             runtime,
             tx,
             ctx,
+            next_download_id: Arc::new(AtomicU64::new(1)),
             active_download_cancel: Arc::new(std::sync::Mutex::new(None)),
         };
         (ctrl, rx)
@@ -163,10 +165,11 @@ impl UpdaterController {
     }
 
     pub fn start_download_and_apply(&self, release: ReleaseInfo) {
+        let download_id = self.next_download_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
         {
             let mut guard = self.active_download_cancel.lock().unwrap();
-            if let Some(prev) = guard.replace(cancel.clone()) {
+            if let Some((_, prev)) = guard.replace((download_id, cancel.clone())) {
                 prev.cancel();
             }
         }
@@ -180,10 +183,7 @@ impl UpdaterController {
             let res = download_verify_and_apply(&release, &cancel, &tx, &ctx).await;
             {
                 let mut guard = cancel_slot.lock().unwrap();
-                if guard
-                    .as_ref()
-                    .is_some_and(|tok| tok.is_cancelled() == cancel.is_cancelled())
-                {
+                if guard.as_ref().is_some_and(|(id, _)| *id == download_id) {
                     *guard = None;
                 }
             }
@@ -207,7 +207,7 @@ impl UpdaterController {
 
     pub fn cancel_download(&self) {
         if let Ok(guard) = self.active_download_cancel.lock() {
-            if let Some(tok) = guard.as_ref() {
+            if let Some((_, tok)) = guard.as_ref() {
                 tok.cancel();
             }
         }
@@ -232,6 +232,10 @@ pub fn parse_semver_tag(tag: &str) -> Option<Version> {
     Version::parse(stripped).ok()
 }
 
+pub fn is_allowed_update_url_str(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|u| is_allowed_update_url(&u))
+}
+
 pub fn is_allowed_update_url(url: &Url) -> bool {
     if url.scheme() != "https" {
         return false;
@@ -239,8 +243,17 @@ pub fn is_allowed_update_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let lower = host.to_ascii_lowercase();
-    ALLOWED_UPDATE_HOSTS.iter().any(|allowed| *allowed == lower)
+    let lower_host = host.to_ascii_lowercase();
+    let lower_path = url.path().to_ascii_lowercase();
+    if lower_host == "github.com" {
+        let repo_prefix = format!("/{GITHUB_OWNER}/{GITHUB_REPO}").to_ascii_lowercase();
+        return lower_path == repo_prefix || lower_path.starts_with(&format!("{repo_prefix}/"));
+    }
+    if lower_host == "api.github.com" {
+        let api_prefix = format!("/repos/{GITHUB_OWNER}/{GITHUB_REPO}").to_ascii_lowercase();
+        return lower_path == api_prefix || lower_path.starts_with(&format!("{api_prefix}/"));
+    }
+    ALLOWED_ASSET_CDN_HOSTS.iter().any(|allowed| *allowed == lower_host)
 }
 
 pub fn old_exe_path(current_exe: &Path) -> PathBuf {
@@ -253,7 +266,44 @@ pub fn temp_update_path_for(current_exe: &Path) -> Result<PathBuf, String> {
     let dir = current_exe
         .parent()
         .ok_or_else(|| "Unable to determine application directory for update.".to_string())?;
-    Ok(dir.join(TEMP_UPDATE_FILE_NAME))
+    let mut rnd = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut rnd)
+        .map_err(|_| "OS CSPRNG failed generating temporary update filename.".to_string())?;
+    let name = format!("ekip_update_{}.tmp", hex_encode_lower(&rnd));
+    Ok(dir.join(name))
+}
+
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes || len > max_bytes as u64 {
+            return Err(format!("Response exceeds maximum allowed size ({max_bytes} bytes)."));
+        }
+    }
+    let mut out = Vec::new();
+    loop {
+        let chunk_res = if let Some(tok) = cancel {
+            tokio::select! {
+                _ = tok.cancelled() => return Err("__CANCELLED__".to_string()),
+                r = resp.chunk() => r,
+            }
+        } else {
+            resp.chunk().await
+        };
+        let chunk = chunk_res.map_err(|e| format!("Failed reading HTTP response: {e}"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response exceeds maximum allowed size ({max_bytes} bytes)."));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 /// Remove any leftover `<current_exe>.old` left behind by a prior self-update.
@@ -371,10 +421,7 @@ pub async fn check_github_releases_at(
 
     let status = resp.status();
     let headers = resp.headers().clone();
-    let body_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading GitHub response: {e}"))?;
+    let body_bytes = read_response_capped(resp, MAX_API_RESPONSE_BYTES, None).await?;
 
     if !status.is_success() {
         let snippet = String::from_utf8_lossy(&body_bytes);
@@ -474,12 +521,18 @@ fn build_release_info(rel: GitHubRelease, version: Version) -> ReleaseInfo {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| rel.tag_name.clone());
 
+    let safe_html_url = Url::parse(&rel.html_url)
+        .ok()
+        .filter(is_allowed_update_url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(releases_page_url);
+
     ReleaseInfo {
         tag_name: rel.tag_name,
         version,
         name: display_name,
         body: rel.body.unwrap_or_default().trim().to_string(),
-        html_url: rel.html_url,
+        html_url: safe_html_url,
         prerelease: rel.prerelease,
         exe_asset,
         checksum_asset,
@@ -566,13 +619,14 @@ async fn stream_release_binary(
     tx: &std_mpsc::Sender<UpdaterEvent>,
     ctx: &egui::Context,
 ) -> Result<(u64, String), DownloadApplyOutcome> {
-    // Open temp file early so write-protected directories (e.g., Program Files) fail fast
-    if tmp_path.exists() {
-        let _ = fs::remove_file(tmp_path);
-    }
-    let tmp_file = File::create(tmp_path).map_err(|err| {
-        DownloadApplyOutcome::Error(format_fs_permission_error("write temporary update file", err))
-    })?;
+    // Create temp file atomically with create_new(true) to eliminate symlink/TOCTOU races.
+    let tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp_path)
+        .map_err(|err| {
+            DownloadApplyOutcome::Error(format_fs_permission_error("write temporary update file", err))
+        })?;
     let mut writer = BufWriter::new(tmp_file);
 
     let mut resp = tokio::select! {
@@ -702,53 +756,55 @@ async fn download_verify_and_apply(
     let _ = tx.send(UpdaterEvent::Verifying);
     ctx.request_repaint();
 
-    // Optional SHA-256 verification from release assets
-    let expected_sha256 = if let Some(cs_asset) = &release.checksum_asset {
-        let cs_url = Url::parse(&cs_asset.download_url)
-            .map_err(|e| DownloadApplyOutcome::Error(format!("Invalid checksum asset URL: {e}")))?;
-        if !is_allowed_update_url(&cs_url) {
-            return Err(DownloadApplyOutcome::Error(
-                "Checksum URL is not on an allowed HTTPS host.".to_string(),
-            ));
-        }
+    // Fail closed: require a verified SHA-256 checksum before applying any self-update.
+    let cs_asset = release.checksum_asset.as_ref().ok_or_else(|| {
+        DownloadApplyOutcome::Error(
+            "This release does not include a SHA-256 checksum file (SHA256SUMS.txt). Refusing unverified self-update."
+                .to_string(),
+        )
+    })?;
+    let cs_url = Url::parse(&cs_asset.download_url)
+        .map_err(|e| DownloadApplyOutcome::Error(format!("Invalid checksum asset URL: {e}")))?;
+    if !is_allowed_update_url(&cs_url) {
+        return Err(DownloadApplyOutcome::Error(
+            "Checksum URL is not on an allowed HTTPS host.".to_string(),
+        ));
+    }
 
-        let cs_resp = tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(DownloadApplyOutcome::Cancelled);
-            }
-            res = client.get(cs_url).send() => {
-                res.map_err(|e| {
-                    DownloadApplyOutcome::Error(format!("Failed downloading checksum file: {e}"))
-                })?
-            }
-        };
-        if !cs_resp.status().is_success() {
-            return Err(DownloadApplyOutcome::Error(format!(
-                "Failed fetching checksum file (HTTP {}).",
-                cs_resp.status().as_u16()
-            )));
+    let cs_resp = tokio::select! {
+        _ = cancel.cancelled() => {
+            return Err(DownloadApplyOutcome::Cancelled);
         }
-        let cs_bytes = cs_resp.bytes().await.map_err(|e| {
-            DownloadApplyOutcome::Error(format!("Failed reading checksum file: {e}"))
-        })?;
-        if cs_bytes.len() > MAX_CHECKSUM_BYTES {
-            return Err(DownloadApplyOutcome::Error(
-                "Checksum asset exceeds maximum allowed size.".to_string(),
-            ));
+        res = client.get(cs_url).send() => {
+            res.map_err(|e| {
+                DownloadApplyOutcome::Error(format!("Failed downloading checksum file: {e}"))
+            })?
         }
-        let cs_text = String::from_utf8_lossy(&cs_bytes);
-        let parsed_hash = parse_sha256_for_asset(&cs_text, &exe_asset.name).ok_or_else(|| {
-            DownloadApplyOutcome::Error(format!(
-                "Checksum file '{}' did not contain a valid SHA-256 entry for '{}'.",
-                cs_asset.name, exe_asset.name
-            ))
-        })?;
-        Some(parsed_hash)
-    } else {
-        None
     };
+    if !cs_resp.status().is_success() {
+        return Err(DownloadApplyOutcome::Error(format!(
+            "Failed fetching checksum file (HTTP {}).",
+            cs_resp.status().as_u16()
+        )));
+    }
+    let cs_bytes = read_response_capped(cs_resp, MAX_CHECKSUM_BYTES, Some(cancel))
+        .await
+        .map_err(|e| {
+            if e == "__CANCELLED__" {
+                DownloadApplyOutcome::Cancelled
+            } else {
+                DownloadApplyOutcome::Error(e)
+            }
+        })?;
+    let cs_text = String::from_utf8_lossy(&cs_bytes);
+    let expected_sha256 = parse_sha256_for_asset(&cs_text, &exe_asset.name).ok_or_else(|| {
+        DownloadApplyOutcome::Error(format!(
+            "Checksum file '{}' did not contain a valid SHA-256 entry for '{}'.",
+            cs_asset.name, exe_asset.name
+        ))
+    })?;
 
-    verify_downloaded_file(&tmp_path, expected_sha256.as_deref(), &actual_sha256)
+    verify_downloaded_file(&tmp_path, Some(&expected_sha256), &actual_sha256)
         .map_err(DownloadApplyOutcome::Error)?;
 
     let _ = tx.send(UpdaterEvent::ApplyingUpdate);
@@ -789,14 +845,15 @@ pub fn verify_downloaded_file(
         return Err("Downloaded file is not a valid Windows executable (missing PE header).".to_string());
     }
 
-    if let Some(expected) = expected_sha256 {
-        if !actual_sha256_hex.eq_ignore_ascii_case(expected.trim()) {
-            return Err(format!(
-                "SHA-256 verification failed (expected {}, got {}). Update aborted for safety.",
-                expected.trim(),
-                actual_sha256_hex
-            ));
-        }
+    let Some(expected) = expected_sha256 else {
+        return Err("Missing SHA-256 checksum; refusing unverified self-update.".to_string());
+    };
+    if !actual_sha256_hex.eq_ignore_ascii_case(expected.trim()) {
+        return Err(format!(
+            "SHA-256 verification failed (expected {}, got {}). Update aborted for safety.",
+            expected.trim(),
+            actual_sha256_hex
+        ));
     }
 
     Ok(())
@@ -990,10 +1047,35 @@ mod tests {
             "http://objects.githubusercontent.com/foo.exe",
             "https://evil.example.com/Ekip.exe",
             "https://github.com.evil.example/Ekip.exe",
+            "https://github.com/OtherUser/OtherRepo/releases/download/v2.0.0/Ekip.exe",
+            "https://github.com/Yasin-Az/EkipEvil/releases/download/v2.0.0/Ekip.exe",
+            "https://api.github.com/repos/OtherUser/OtherRepo/releases",
         ] {
             let u = Url::parse(blocked).unwrap();
             assert!(!is_allowed_update_url(&u), "should block {blocked}");
         }
+
+        // Invalid html_url from tampered API JSON must fall back to canonical releases_page_url()
+        let bad_html_json = br#"[{
+            "tag_name": "v2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "file:///C:/Windows/System32/cmd.exe",
+            "assets": [
+                {
+                    "name": "Ekip.exe",
+                    "browser_download_url": "https://github.com/Yasin-Az/Ekip/releases/download/v2.0.0/Ekip.exe",
+                    "size": 100
+                }
+            ]
+        }]"#;
+        let UpdateCheckOutcome::UpdateAvailable(rel) =
+            select_update_from_releases_json(bad_html_json, &Version::parse("1.9.0").unwrap()).unwrap()
+        else {
+            panic!("expected update available");
+        };
+        assert_eq!(rel.html_url, releases_page_url());
+        assert!(is_allowed_update_url_str(&rel.html_url));
     }
 
     #[test]
@@ -1024,7 +1106,7 @@ mod tests {
 
         let bad_file = dir.join("bad.tmp");
         fs::write(&bad_file, vec![0x00; 128]).unwrap();
-        let bad_err = verify_downloaded_file(&bad_file, None, &"0".repeat(64)).unwrap_err();
+        let bad_err = verify_downloaded_file(&bad_file, Some(&"0".repeat(64)), &"0".repeat(64)).unwrap_err();
         assert!(bad_err.contains("PE header"));
 
         let mut pe_bytes = vec![0x90u8; 128];
@@ -1033,6 +1115,9 @@ mod tests {
         let actual_hex = hex_encode_lower(digest(&SHA256, &pe_bytes).as_ref());
         let tmp_exe = dir.join("ekip_update.tmp");
         fs::write(&tmp_exe, &pe_bytes).unwrap();
+
+        let missing_err = verify_downloaded_file(&tmp_exe, None, &actual_hex).unwrap_err();
+        assert!(missing_err.contains("Missing SHA-256 checksum"));
 
         let hash_err =
             verify_downloaded_file(&tmp_exe, Some(&"f".repeat(64)), &actual_hex).unwrap_err();
