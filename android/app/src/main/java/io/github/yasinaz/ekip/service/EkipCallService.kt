@@ -141,7 +141,7 @@ class EkipCallService : Service() {
         val muteLabel = if (muted) "Unmute" else "Mute"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_ekip)
             .setContentTitle("Ekip · Connected ($securityBadge)")
             .setContentText("$peerLabel · ${if (muted) "Mic muted" else "Mic active"}")
             .setOngoing(true)

@@ -237,6 +237,7 @@ pub struct EkipApp {
     require_approval: bool,
     qr_modal_open: bool,
     qr_modal_opened_frame: Option<u64>,
+    qr_modal_mode: crate::ui::header::QrModalMode,
     safety_code: Option<String>,
     room_key_active: bool,
     active_room_key: Option<Zeroizing<String>>,
@@ -369,6 +370,7 @@ impl EkipApp {
             require_approval: initial_require_approval,
             qr_modal_open: false,
             qr_modal_opened_frame: None,
+            qr_modal_mode: crate::ui::header::QrModalMode::EkipIdOnly,
             safety_code: None,
             room_key_active: false,
             active_room_key: None,
@@ -677,6 +679,7 @@ impl EkipApp {
         self.has_joined_room = false;
         self.qr_modal_open = false;
         self.qr_modal_opened_frame = None;
+        self.qr_modal_mode = crate::ui::header::QrModalMode::EkipIdOnly;
         self.settings_modal.is_local_host = false;
         self.login_update_modal_open = false;
         self.peers.clear();
@@ -1765,6 +1768,7 @@ impl eframe::App for EkipApp {
                         HeaderAction::ShowQrCode => {
                             self.qr_modal_open = true;
                             self.qr_modal_opened_frame = Some(ctx.cumulative_pass_nr());
+                            self.qr_modal_mode = crate::ui::header::QrModalMode::EkipIdOnly;
                             ctx.request_repaint();
                         }
                         HeaderAction::ToggleRequireApproval(enabled) => {
@@ -2338,13 +2342,17 @@ impl eframe::App for EkipApp {
         if self.in_room_view && self.qr_modal_open {
             let allow_outside_close =
                 self.qr_modal_opened_frame != Some(ctx.cumulative_pass_nr());
+            let key_opt = self.active_room_key.as_ref().map(|z| z.as_str());
             if !crate::ui::header::render_ekip_qr_modal(
                 ctx,
                 &self.active_room_code,
+                key_opt,
+                &mut self.qr_modal_mode,
                 allow_outside_close,
             ) {
                 self.qr_modal_open = false;
                 self.qr_modal_opened_frame = None;
+                self.qr_modal_mode = crate::ui::header::QrModalMode::EkipIdOnly;
             }
         }
 

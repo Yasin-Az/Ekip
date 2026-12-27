@@ -799,6 +799,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ekip_android_checksum_method_ekipandroidengine_local_node_id(
     ): Int
+    external fun uniffi_ekip_android_checksum_method_ekipandroidengine_parse_invite_qr(
+    ): Int
     external fun uniffi_ekip_android_checksum_method_ekipandroidengine_play_cue(
     ): Int
     external fun uniffi_ekip_android_checksum_method_ekipandroidengine_poll_events(
@@ -914,6 +916,8 @@ internal object UniffiLib {
     external fun uniffi_ekip_android_fn_method_ekipandroidengine_kick_peer(`ptr`: Long,`peerId`: Short,`ban`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_ekip_android_fn_method_ekipandroidengine_local_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_ekip_android_fn_method_ekipandroidengine_parse_invite_qr(`ptr`: Long,`raw`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ekip_android_fn_method_ekipandroidengine_play_cue(`ptr`: Long,`cue`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1120,6 +1124,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_local_node_id() and 0xFFFF) != 4049) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_parse_invite_qr() and 0xFFFF) != 63303) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_play_cue() and 0xFFFF) != 34861) {
@@ -1764,6 +1771,11 @@ public interface EkipAndroidEngineInterface {
     fun `localNodeId`(): kotlin.String
     
     /**
+     * Parses an Ekip QR code (`ekip1:...`, `ekipk1:...`, or `ekip1:...#ekipk1:...`).
+     */
+    fun `parseInviteQr`(`raw`: kotlin.String): ParsedInviteQrData
+    
+    /**
      * Plays a synthesized audio cue locally.
      */
     fun `playCue`(`cue`: AndroidCueKind)
@@ -2200,6 +2212,24 @@ open class EkipAndroidEngine: Disposable, AutoCloseable, EkipAndroidEngineInterf
     UniffiLib.uniffi_ekip_android_fn_method_ekipandroidengine_local_node_id(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Parses an Ekip QR code (`ekip1:...`, `ekipk1:...`, or `ekip1:...#ekipk1:...`).
+     */
+    @Throws(EkipAndroidException::class)override fun `parseInviteQr`(`raw`: kotlin.String): ParsedInviteQrData {
+            return FfiConverterTypeParsedInviteQrData.lift(
+    callWithHandle {
+    uniffiRustCallWithError(EkipAndroidException) { _status ->
+    UniffiLib.uniffi_ekip_android_fn_method_ekipandroidengine_parse_invite_qr(
+        it,
+        
+        FfiConverterString.lower(`raw`),_status)
 }
     }
     )
@@ -3200,6 +3230,47 @@ public object FfiConverterTypeAndroidTrustedPeer: FfiConverterRustBuffer<Android
             FfiConverterString.write(value.`nodeId`, buf)
             FfiConverterString.write(value.`displayName`, buf)
             FfiConverterULong.write(value.`addedAt`, buf)
+    }
+}
+
+
+
+/**
+ * Parsed Ekip invite QR payload (`ekip1:...`, `ekipk1:...`, or `ekip1:...#ekipk1:...`).
+ */
+data class ParsedInviteQrData (
+    var `roomCode`: kotlin.String?
+    , 
+    var `roomKey`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeParsedInviteQrData: FfiConverterRustBuffer<ParsedInviteQrData> {
+    override fun read(buf: ByteBuffer): ParsedInviteQrData {
+        return ParsedInviteQrData(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ParsedInviteQrData) = (
+            FfiConverterOptionalString.allocationSize(value.`roomCode`) +
+            FfiConverterOptionalString.allocationSize(value.`roomKey`)
+    )
+
+    override fun write(value: ParsedInviteQrData, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`roomCode`, buf)
+            FfiConverterOptionalString.write(value.`roomKey`, buf)
     }
 }
 

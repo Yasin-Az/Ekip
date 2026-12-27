@@ -12,6 +12,14 @@ use crate::ui::icons::{
 use crate::ui::semibold_font;
 use crate::ui::theme::active_theme;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QrModalMode {
+    #[default]
+    EkipIdOnly,
+    IncludeRoomKey,
+    RoomKeyOnly,
+}
+
 pub enum HeaderAction {
     None,
     CopyRoomCode(String),
@@ -459,6 +467,31 @@ pub fn render_top_header(
                     *key_copied_until = Some(Instant::now() + std::time::Duration::from_secs(2));
                     action = HeaderAction::CopyRoomKey;
                 }
+                ui.add_space(4.0);
+                let (key_qr_rect, key_qr_resp) =
+                    ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                let key_qr_hov = key_qr_resp.hovered();
+                if ui.is_rect_visible(key_qr_rect) {
+                    ui.painter().rect(
+                        key_qr_rect,
+                        Rounding::same(8.0),
+                        if key_qr_hov { t.bg_surface_hover } else { t.bg_surface },
+                        Stroke::new(1.0_f32, t.border_subtle),
+                    );
+                    let ic_r = Rect::from_center_size(key_qr_rect.center(), Vec2::splat(13.5));
+                    draw_qr_icon(
+                        ui.painter(),
+                        ic_r,
+                        if key_qr_hov { t.accent_text } else { t.text_secondary },
+                    );
+                }
+                if key_qr_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Show QR Invite (with Room Key option)")
+                    .clicked()
+                {
+                    action = HeaderAction::ShowQrCode;
+                }
                 ui.add_space(8.0);
             }
 
@@ -781,6 +814,8 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 pub fn render_ekip_qr_modal(
     ctx: &egui::Context,
     room_code: &str,
+    active_room_key: Option<&str>,
+    mode: &mut QrModalMode,
     allow_outside_close: bool,
 ) -> bool {
     let t = active_theme();
@@ -802,7 +837,17 @@ pub fn render_ekip_qr_modal(
         keep_open = false;
     }
 
-    let qr_res = ekip_core::qr::QrMatrix::encode_m(room_code.as_bytes());
+    if active_room_key.is_none() {
+        *mode = QrModalMode::EkipIdOnly;
+    }
+    let qr_payload = match (*mode, active_room_key) {
+        (QrModalMode::IncludeRoomKey, Some(key)) => {
+            ekip_core::protocol::room_code::format_invite_qr(room_code, Some(key))
+        }
+        (QrModalMode::RoomKeyOnly, Some(key)) => key.to_string(),
+        _ => ekip_core::protocol::room_code::format_invite_qr(room_code, None),
+    };
+    let qr_res = ekip_core::qr::QrMatrix::encode_m(qr_payload.as_bytes());
     let inner_w = 290.0_f32;
 
     egui::Window::new("EkipID QR Code")
@@ -903,7 +948,11 @@ pub fn render_ekip_qr_modal(
             });
 
             ui.add_space(10.0);
-            let short_disp = truncate_middle(room_code, 34);
+            let short_disp = if *mode == QrModalMode::RoomKeyOnly {
+                "256-bit Room Key (hidden)".to_string()
+            } else {
+                truncate_middle(room_code, 34)
+            };
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new(short_disp)
@@ -912,6 +961,21 @@ pub fn render_ekip_qr_modal(
                         .color(t.text_secondary),
                 );
             });
+            if active_room_key.is_some() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(mode, QrModalMode::EkipIdOnly, "EkipID Only");
+                    ui.selectable_value(mode, QrModalMode::IncludeRoomKey, "ID + Key");
+                    ui.selectable_value(mode, QrModalMode::RoomKeyOnly, "Key Only");
+                });
+                if *mode != QrModalMode::EkipIdOnly {
+                    ui.label(
+                        RichText::new("Private / in-person scan only — do not stream.")
+                            .size(10.5)
+                            .color(t.warn_text),
+                    );
+                }
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let copy_id = egui::Id::new("ekip_qr_copied_until");
@@ -931,7 +995,13 @@ pub fn render_ekip_qr_modal(
                     };
                     ui.painter()
                         .rect_filled(btn_rect, Rounding::same(7.0), fill);
-                    let lbl = if is_copied { "Copied" } else { "Copy EkipID" };
+                    let lbl = if is_copied {
+                        "Copied"
+                    } else if *mode == QrModalMode::RoomKeyOnly {
+                        "Copy Key"
+                    } else {
+                        "Copy EkipID"
+                    };
                     let g = ui.painter().layout_no_wrap(
                         lbl.to_string(),
                         semibold_font(ui.ctx(), 12.5),
@@ -968,7 +1038,11 @@ pub fn render_ekip_qr_modal(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    ui.ctx().copy_text(room_code.to_string());
+                    let to_copy = match (*mode, active_room_key) {
+                        (QrModalMode::RoomKeyOnly, Some(key)) => key,
+                        _ => room_code,
+                    };
+                    ui.ctx().copy_text(to_copy.to_string());
                     ui.ctx().memory_mut(|m| {
                         m.data.insert_temp(
                             copy_id,
@@ -1002,6 +1076,8 @@ mod tests {
                 let open = render_ekip_qr_modal(
                     ctx,
                     "ekip1:abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+                    None,
+                    &mut QrModalMode::EkipIdOnly,
                     true,
                 );
                 assert!(open);
@@ -1025,14 +1101,14 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw_open.clone(), |ctx| {
-            let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", false);
+            let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", None, &mut QrModalMode::EkipIdOnly, false);
             assert!(open, "QR modal must remain open on opening frame");
         });
 
         // 2. Subsequent idle frames keep modal open
         for _ in 0..3 {
             let _ = ctx.run(raw_open.clone(), |ctx| {
-                let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", true);
+                let open = render_ekip_qr_modal(ctx, "ekip1:1234567890", None, &mut QrModalMode::EkipIdOnly, true);
                 assert!(open, "QR modal must stay open while user views or scans it");
             });
         }
@@ -1053,7 +1129,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(raw_press, |ctx| {
-            assert!(render_ekip_qr_modal(ctx, "ekip1:1234567890", true));
+            assert!(render_ekip_qr_modal(ctx, "ekip1:1234567890", None, &mut QrModalMode::EkipIdOnly, true));
         });
         let raw_release = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 740.0))),
@@ -1067,7 +1143,7 @@ mod tests {
         };
         let mut closed_by_backdrop = false;
         let _ = ctx.run(raw_release, |ctx| {
-            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", true) {
+            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", None, &mut QrModalMode::EkipIdOnly, true) {
                 closed_by_backdrop = true;
             }
         });
@@ -1087,7 +1163,7 @@ mod tests {
         };
         let mut closed_by_esc = false;
         let _ = ctx.run(raw_esc, |ctx| {
-            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", true) {
+            if !render_ekip_qr_modal(ctx, "ekip1:1234567890", None, &mut QrModalMode::EkipIdOnly, true) {
                 closed_by_esc = true;
             }
         });

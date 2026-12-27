@@ -1,4 +1,5 @@
 param(
+    [switch]$Release,
     [switch]$SkipRustBuild,
     [switch]$SkipGradleBuild
 )
@@ -21,21 +22,32 @@ Copy-Item -Force (Join-Path $RepoRoot "crates\ekip-android\jniLibs\arm64-v8a\lib
 Copy-Item -Force (Join-Path $RepoRoot "crates\ekip-android\bindings\kotlin\uniffi\ekip_android\ekip_android.kt") (Join-Path $KtDst "ekip_android.kt")
 
 if (-not $SkipGradleBuild) {
-    Write-Host "=== 3. Running Gradle assembleDebug ==="
+    $GradleTask = if ($Release) { "assembleRelease" } else { "assembleDebug" }
+    Write-Host "=== 3. Running Gradle $GradleTask ==="
     $GradleBat = Join-Path $RepoRoot "android\gradlew.bat"
-    if (-not (Test-Path $GradleBat)) {
-        throw "android\gradlew.bat not found."
-    }
+    if (-not (Test-Path $GradleBat)) { throw "android\gradlew.bat not found." }
     Push-Location (Join-Path $RepoRoot "android")
     try {
-        & $GradleBat assembleDebug
-        if ($LASTEXITCODE -ne 0) { throw "gradlew assembleDebug failed ($LASTEXITCODE)" }
+        & $GradleBat $GradleTask
+        if ($LASTEXITCODE -ne 0) { throw "gradlew $GradleTask failed ($LASTEXITCODE)" }
     } finally {
         Pop-Location
     }
-    $Apk = Join-Path $RepoRoot "android\app\build\outputs\apk\debug\app-debug.apk"
-    if (Test-Path $Apk) {
-        $MiB = [math]::Round((Get-Item $Apk).Length / 1MB, 2)
-        Write-Host "Success: $Apk ($MiB MiB, $((Get-Item $Apk).Length) bytes)"
+
+    $ApkDir = if ($Release) {
+        Join-Path $RepoRoot "android\app\build\outputs\apk\release"
+    } else {
+        Join-Path $RepoRoot "android\app\build\outputs\apk\debug"
+    }
+    $Apk = Get-ChildItem -File -Path $ApkDir -Filter "*.apk" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne "Ekip-v2.0.0-arm64.apk" } |
+        Select-Object -First 1
+    if ($Apk) {
+        $FinalApk = Join-Path $ApkDir "Ekip-v2.0.0-arm64.apk"
+        Copy-Item -Force $Apk.FullName $FinalApk
+        $MiB = [math]::Round((Get-Item $FinalApk).Length / 1MB, 2)
+        $Hash = (Get-FileHash -Algorithm SHA256 -Path $FinalApk).Hash
+        Write-Host "Success: $FinalApk ($MiB MiB, $((Get-Item $FinalApk).Length) bytes)"
+        Write-Host "SHA-256: $Hash"
     }
 }

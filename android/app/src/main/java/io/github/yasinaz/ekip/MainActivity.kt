@@ -19,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.yasinaz.ekip.session.RoomTab
 import io.github.yasinaz.ekip.ui.ActiveRoomScreen
 import io.github.yasinaz.ekip.ui.ConnectScreen
+import io.github.yasinaz.ekip.ui.QrScannerScreen
 import io.github.yasinaz.ekip.ui.SettingsSheet
 import io.github.yasinaz.ekip.ui.theme.EkipTheme
 
@@ -29,9 +30,12 @@ class MainActivity : ComponentActivity() {
         val manager = (application as EkipApplication).sessionManager
 
         setContent {
-            EkipTheme {
-                val state by manager.uiState.collectAsStateWithLifecycle()
+            val state by manager.uiState.collectAsStateWithLifecycle()
+            EkipTheme(themeId = state.settings.themeId) {
                 var showSettings by remember { mutableStateOf(false) }
+                var showQrScanner by remember { mutableStateOf(false) }
+                var scannedRoomCode by remember { mutableStateOf<String?>(null) }
+                var scannedRoomKey by remember { mutableStateOf<String?>(null) }
                 var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
                 val permissionLauncher = rememberLauncherForActivityResult(
@@ -47,6 +51,20 @@ class MainActivity : ComponentActivity() {
                         Toast.makeText(
                             this,
                             "Microphone permission is required for voice calls.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                val cameraPermissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) {
+                        showQrScanner = true
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Camera permission is required to scan QR codes.",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -85,9 +103,25 @@ class MainActivity : ComponentActivity() {
 
                 val initialRoomKey = remember { manager.loadRememberedRoomKey().orEmpty() }
 
-                if (state.isInRoom) {
+                if (showQrScanner) {
+                    QrScannerScreen(
+                        onScanned = { raw ->
+                            val parsed = manager.parseInviteQr(raw)
+                            showQrScanner = false
+                            if (parsed != null) {
+                                scannedRoomCode = parsed.roomCode
+                                scannedRoomKey = parsed.roomKey
+                                Toast.makeText(this, "QR code loaded", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(this, "Invalid Ekip QR code", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onClose = { showQrScanner = false }
+                    )
+                } else if (state.isInRoom) {
                     ActiveRoomScreen(
                         state = state,
+                        renderInviteQr = { includeKey -> manager.renderInviteQr(includeKey) },
                         onOpenSettings = { showSettings = true },
                         onCopyEkipId = { manager.copyToClipboard("EkipID", state.roomCode) },
                         onCopyRoomKey = { manager.copyActiveRoomKey() },
@@ -99,6 +133,9 @@ class MainActivity : ComponentActivity() {
                         onCycleAudioRoute = { manager.cycleOutputRoute() },
                         onDisconnect = { manager.disconnect() },
                         onSendChat = { manager.sendChat(it) },
+                        onSendAttachment = { name, bytes -> manager.sendAttachment(name, bytes) },
+                        onError = { manager.showError(it) },
+                        onBanner = { manager.showBanner(it) },
                         onPeerVolume = { pid, vol -> manager.setPeerVolume(pid, vol) },
                         onPeerMuted = { pid, muted -> manager.setPeerMuted(pid, muted) },
                         onPeerRxEnhance = { pid, enh -> manager.setPeerRxEnhance(pid, enh) },
@@ -109,7 +146,20 @@ class MainActivity : ComponentActivity() {
                     ConnectScreen(
                         state = state,
                         initialRoomKey = initialRoomKey,
+                        scannedRoomCode = scannedRoomCode,
+                        scannedRoomKey = scannedRoomKey,
+                        onClearScanned = {
+                            scannedRoomCode = null
+                            scannedRoomKey = null
+                        },
                         onOpenSettings = { showSettings = true },
+                        onOpenQrScanner = {
+                            if (hasPermission(Manifest.permission.CAMERA)) {
+                                showQrScanner = true
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
                         onPasteClipboard = { manager.readClipboardText() },
                         onGenerateRoomKey = { manager.generateRoomKey() },
                         onCopyRoomKey = { manager.copyToClipboard("Room Key", it) },

@@ -11,6 +11,8 @@ import io.github.yasinaz.ekip.data.AppPreferences
 import io.github.yasinaz.ekip.data.KeystoreSecretStore
 import io.github.yasinaz.ekip.data.NonSecretSettings
 import io.github.yasinaz.ekip.service.EkipCallService
+import io.github.yasinaz.ekip.util.AttachmentHelper
+import io.github.yasinaz.ekip.util.InviteQrParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +90,37 @@ class EkipSessionManager(private val appContext: Context) {
     fun loadRememberedRoomKey(): String? = secretStore.loadRememberedRoomKey()
 
     fun generateRoomKey(): String? = runCatching { engine.generateRoomKey() }.getOrNull()
+
+    fun parseInviteQr(raw: String) = runCatching { engine.parseInviteQr(raw) }.getOrNull()
+
+    fun renderInviteQr(includeRoomKey: Boolean): uniffi.ekip_android.QrMatrixData? {
+        val code = _uiState.value.roomCode
+        if (code.isBlank()) return null
+        val payload = if (includeRoomKey) {
+            InviteQrParser.formatInvite(code, activeRoomKey)
+        } else {
+            code
+        }
+        return runCatching { engine.renderQrMatrix(payload) }.getOrNull()
+    }
+
+    fun sendAttachment(fileName: String, bytes: ByteArray) {
+        runCatching { engine.sendAttachment(fileName, bytes) }
+            .onSuccess {
+                _uiState.update { it.copy(statusBanner = "Sending $fileName…") }
+            }
+            .onFailure { err ->
+                _uiState.update { it.copy(errorMessage = err.message ?: "Failed to send attachment") }
+            }
+    }
+
+    fun showError(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun showBanner(message: String) {
+        _uiState.update { it.copy(statusBanner = message) }
+    }
 
     fun clearError() {
         _uiState.update { it.copy(errorMessage = null) }
@@ -180,6 +213,7 @@ class EkipSessionManager(private val appContext: Context) {
 
     fun disconnect() {
         activeRoomKey = null
+        AttachmentHelper.clearCache()
         engine.setMicTest(false)
         engine.setMicMeterActive(false)
         engine.disconnect()

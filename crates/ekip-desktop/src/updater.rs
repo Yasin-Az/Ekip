@@ -1094,7 +1094,19 @@ mod tests {
         let single_bare = format!("{sum_a}\n");
         assert_eq!(
             parse_sha256_for_asset(&single_bare, "Ekip-v1.2.1-beta.exe"),
-            Some(sum_a)
+            Some(sum_a.clone())
+        );
+
+        let v2_multi = format!(
+            "{sum_a}  Ekip.exe\n{sum_b}  Ekip-v2.0.0-arm64.apk\n"
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&v2_multi, "Ekip.exe"),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            parse_sha256_for_asset(&v2_multi, "Ekip-v2.0.0-arm64.apk"),
+            Some("b".repeat(64))
         );
     }
 

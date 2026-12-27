@@ -2,12 +2,12 @@
 
 ![Release](https://img.shields.io/github/v/release/Yasin-Az/Ekip?style=flat-square)
 ![License](https://img.shields.io/github/license/Yasin-Az/Ekip?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-Windows-blue?style=flat-square)
-![Built with](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%20%26%20Android-blue?style=flat-square)
+![Built with](https://img.shields.io/badge/built%20with-Rust%20%26%20Kotlin-orange?style=flat-square)
 
-A lightweight, serverless P2P voice & text chat app for Windows — built to be fast, private, and completely install-free.
+A lightweight, serverless P2P voice & text chat app for **Windows** and **Android** — built to be fast, private, and completely account-free.
 
-I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. With Ekip, you run a single portable `.exe` (~19.9 MiB), start a room, share your `EkipID` (or QR code), and talk. No accounts, no cloud database, no setup.
+I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. Run a single portable `Ekip.exe` on Windows or install `Ekip-v2.0.0-arm64.apk` on Android, start a room, share your `EkipID` (or QR code), and talk across platforms over `Protocol v7`. No accounts, no cloud database, no setup.
 
 ---
 
@@ -41,49 +41,57 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Desktop Polish & Persian/RTL Support:** Custom taskbar-friendly borderless window, `Segoe UI Semibold` typography, crisp vector icons, 4 themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`), drag-and-drop / `Ctrl+V` encrypted image & file sharing, safe clickable `http(s)://` links in chat, non-intrusive taskbar flash alerts for background messages/knocks, and cached Persian/RTL text shaping.
 - **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with **fail-closed `SHA-256` verification** against `SHA256SUMS.txt`, atomic self-replacement on Windows, repo-pinned URLs, and monorepo-aware release filtering (automatically skips non-Windows/mobile-only releases).
 
+### Android Client (`v2.0.0`)
+- **Native Jetpack Compose Material 3 UI:** Built directly on top of `crates/ekip-core` via UniFFI (`crates/ekip-android` / `libekip_android.so`), sharing **100% `Protocol v7` wire compatibility** with Windows and all 4 authentic Ekip themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`).
+- **Low-Latency Voice & Foreground Calls:** Uses Android's `VOICE_COMMUNICATION` capture path with hardware Acoustic Echo Cancellation (AEC), zero-boxing 48 kHz PCM16-LE ring buffers, strict on-demand microphone capture, and an Android 14+ compliant Foreground Call Service for locked-screen calls with Mute/Disconnect notification actions.
+- **Hardware-Backed Secret Storage:** Implements `SecretStore` using `AndroidKeyStore` (`AES/GCM/NoPadding`, non-exportable 256-bit key) so plaintext identity keys and remembered Room Keys are never written to disk.
+- **Default-Safe QR Scanner & Generator:** Pure open-source CameraX + ZXing QR scanner (zero Google Play Services / ML Kit) supporting `ekip1:...`, `ekipk1:...`, and opt-in combined `ekip1:...#ekipk1:...` invites. Both Desktop and Android QR modals default to **`EkipID Only`** and require explicit opt-in (with streaming warning and auto-reset on close) to include a Room Key.
+- **Live Chat, Speakers Strip & Encrypted Attachments:** Compact live speaker avatar strip inside Chat, native Persian/RTL BiDi support, safe clickable `http(s)://` links, bounded off-thread image decoding with pinch-to-zoom preview, and Gallery/Downloads saving.
+
 ---
 
-## Engineering & Optimization Snapshot (`v1.9.0`)
+## Engineering & Optimization Snapshot (`v2.0.0`)
 
 | Area | Optimization | Outcome |
 | :--- | :--- | :--- |
-| **Workspace Architecture** | Split into platform-agnostic **`crates/ekip-core`** (UniFFI-friendly `EkipEngine`, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + thin **`crates/ekip-desktop`** shell | Ready for `v2.0.0` Android client with zero GUI/audio/keyring deps in core (**19.90 MiB** single `.exe`) |
+| **Workspace Architecture** | **`crates/ekip-core`** (platform-agnostic engine, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + **`crates/ekip-desktop`** + **`crates/ekip-android`** (UniFFI bridge) | Single core powers both **Windows** (`Ekip.exe`) and **Android (`arm64-v8a`)** (`Ekip-v2.0.0-arm64.apk`) with zero GUI/OS deps in core |
 | **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v7`) + optional 256-bit out-of-band PSK + Host key confirmation + 10-min auto-rekey + random file nonces | Hardened via internal security & stability review |
 | **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
-| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **92 offline unit & integration tests** (`ekip-core`: 55, `ekip-desktop`: 37; 1 live-network test ignored) |
-| **Memory Bounds** | Bounded caches for RTL text shaping (256 entries) and decoded image textures (32 entries, preserving originals for `Save As`), plus off-thread image decoding with `image::Limits` | Stable RAM/VRAM & stutter-free UI across long sessions |
+| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, `zeroize` cleanup | Verified across **103 offline unit & integration tests** (Rust: **95**, Kotlin: **8**; 1 live-network test ignored) |
+| **Memory Bounds** | Bounded caches for RTL text shaping (256 entries), Desktop image textures (32 entries), and Android thumbnails (24 entries), plus off-thread `inJustDecodeBounds` decoding | Stable RAM/VRAM & stutter-free UI across long sessions |
 
 ---
 
 ## Tech Stack
 
-- **Language:** Rust (Edition 2021)
-- **UI:** `egui` / `eframe` (`glow` renderer)
-- **Networking:** `iroh` (P2P / Relay QUIC transport)
-- **Cryptography:** `ring` (`X25519`, `HKDF-SHA256`, `ChaCha20-Poly1305`), `ml-kem` (`ML-KEM-768` / FIPS 203), `blake3`, `zeroize`
-- **Audio:** `audiopus` (Opus), `nnnoiseless` (RNNoise), `cpal`, `rubato`, `ringbuf`
+- **Core & Desktop:** Rust (Edition 2021), `egui` / `eframe` (`glow`), `iroh`, `ring`, `ml-kem`, `blake3`, `zeroize`, `audiopus`, `nnnoiseless`, `cpal`, `rubato`, `ringbuf`
+- **Android (`v2.0.0`):** Kotlin, Jetpack Compose (Material 3), UniFFI (`0.33`), CameraX + ZXing (`core`), Android Keystore (`AES/GCM`), `AudioRecord` / `AudioTrack`
 
 ---
 
 ## Getting Started
 
 1. Open the [**Latest Release**](https://github.com/Yasin-Az/Ekip/releases/latest) page.
-2. Download `Ekip.exe` from **Assets**.
-3. Run it directly — no installation required.
+2. Download the artifact for your platform from **Assets**:
+   - **Windows:** `Ekip.exe` — run directly, no installation required.
+   - **Android (`arm64-v8a`, Android 8.0+):** `Ekip-v2.0.0-arm64.apk` — tap to sideload/install.
+3. Verify your download against `SHA256SUMS.txt` included in every release.
 
-> **Note on Windows SmartScreen:** Because Ekip is an independent open-source project without a paid code-signing certificate, Windows may show *"Windows protected your PC"* on first launch. You can verify the executable against `SHA256SUMS.txt` included in every release, or build directly from source below.
+> **Note on Windows SmartScreen & Android Play Protect:** Because Ekip is an independent open-source project without paid code-signing certificates, Windows may show *"Windows protected your PC"* on first launch and Android may show a sideloading / Play Protect prompt. You can verify both files against `SHA256SUMS.txt` in every release, or build directly from source below.
 
 ### Building from Source
 
-Requires the Rust toolchain (`cargo`) on Windows:
+Requires the Rust toolchain (`cargo`) on Windows (and Android NDK + JDK 17 + `cargo-ndk` for Android):
 
 ```bash
 git clone https://github.com/Yasin-Az/Ekip.git
 cd Ekip
 cargo test --workspace
 cargo build --release -p ekip-desktop
+# Android release APK (arm64-v8a):
+powershell -ExecutionPolicy Bypass -File scripts/build-android-apk.ps1 -Release
 ```
 
 ## Development Workflow

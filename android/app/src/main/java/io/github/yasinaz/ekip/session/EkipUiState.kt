@@ -1,6 +1,7 @@
 package io.github.yasinaz.ekip.session
 
 import io.github.yasinaz.ekip.data.NonSecretSettings
+import uniffi.ekip_android.AndroidAttachmentKind
 import uniffi.ekip_android.AndroidAudioDeviceStatus
 import uniffi.ekip_android.AndroidBannedPeer
 import uniffi.ekip_android.AndroidChatEntry
@@ -17,9 +18,9 @@ enum class HostAccessChoice(val label: String) {
 }
 
 enum class AudioOutputRoute(val label: String) {
-    EARPIECE("Earpiece"),
+    EARPIECE("Ear"),
     SPEAKER("Speaker"),
-    HEADSET_BT("Headset / BT")
+    HEADSET_BT("BT")
 }
 
 enum class RoomTab {
@@ -53,12 +54,33 @@ sealed interface ChatMessageUi {
     data class User(
         val msgId: ULong,
         val senderId: UShort,
+        val senderNodeId: String,
         val senderName: String,
         val text: String,
         val sentAtUnixMs: ULong,
         val isSelf: Boolean
     ) : ChatMessageUi {
         override val key: String = "u-$msgId-$sentAtUnixMs"
+    }
+
+    data class Attachment(
+        val transferId: ULong,
+        val senderId: UShort,
+        val senderNodeId: String,
+        val senderName: String,
+        val fileName: String,
+        val mimeType: String,
+        val kind: AndroidAttachmentKind,
+        val totalBytes: Long,
+        val bytesTransferred: Long,
+        val bytes: ByteArray? = null,
+        val failedReason: String? = null,
+        val sentAtUnixMs: ULong,
+        val isSelf: Boolean
+    ) : ChatMessageUi {
+        override val key: String = "a-$transferId"
+
+        val isComplete: Boolean get() = bytes != null && failedReason == null
     }
 
     data class System(
@@ -106,10 +128,6 @@ data class EkipUiState(
 ) {
     val isInRoom: Boolean
         get() = sessionState !is AndroidSessionState.Disconnected
-
-    val isConnectedOrHosting: Boolean
-        get() = sessionState is AndroidSessionState.Connected ||
-            sessionState is AndroidSessionState.Hosting
 
     val securityBadgeLabel: String
         get() = if (roomKeyActive) "PQ+PSK" else "PQ"
@@ -264,6 +282,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     val msg = ChatMessageUi.User(
                         msgId = entry.msgId,
                         senderId = entry.senderId,
+                        senderNodeId = entry.senderNodeId,
                         senderName = entry.senderName,
                         text = entry.text,
                         sentAtUnixMs = entry.sentAtUnixMs,
@@ -287,18 +306,96 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     )
                 }
                 is AndroidChatEntry.Attachment -> {
-                    // Phase 3 will render full image/file attachments; display notice cleanly in Phase 2.
-                    val msg = ChatMessageUi.System(
-                        id = state.nextSystemMsgId,
-                        text = "${entry.senderName} shared ${entry.attachment.fileName} (attachments arrive in Phase 3)",
-                        sentAtUnixMs = entry.sentAtUnixMs
-                    )
-                    state.copy(
-                        messages = state.messages + msg,
-                        nextSystemMsgId = state.nextSystemMsgId + 1L
-                    )
+                    val isSelf = state.localPeerId != 0u.toUShort() && entry.senderId == state.localPeerId
+                    val existing = state.messages.any {
+                        it is ChatMessageUi.Attachment && it.transferId == entry.attachment.transferId
+                    }
+                    if (existing) {
+                        state
+                    } else {
+                        val msg = ChatMessageUi.Attachment(
+                            transferId = entry.attachment.transferId,
+                            senderId = entry.senderId,
+                            senderNodeId = entry.senderNodeId,
+                            senderName = entry.senderName,
+                            fileName = entry.attachment.fileName,
+                            mimeType = entry.attachment.mimeType,
+                            kind = entry.attachment.kind,
+                            totalBytes = entry.attachment.sizeBytes.toLong(),
+                            bytesTransferred = 0L,
+                            sentAtUnixMs = entry.sentAtUnixMs,
+                            isSelf = isSelf
+                        )
+                        val bumpUnread = !isSelf && state.activeRoomTab != RoomTab.CHAT
+                        state.copy(
+                            messages = state.messages + msg,
+                            unreadChatCount = if (bumpUnread) state.unreadChatCount + 1 else state.unreadChatCount
+                        )
+                    }
                 }
             }
+        }
+
+        is AndroidEvent.AttachmentProgress -> {
+            val isSelf = state.localPeerId != 0u.toUShort() && event.senderId == state.localPeerId
+            val updated = upsertAttachment(
+                state.messages,
+                ChatMessageUi.Attachment(
+                    transferId = event.transferId,
+                    senderId = event.senderId,
+                    senderNodeId = event.senderNodeId,
+                    senderName = event.senderName,
+                    fileName = event.fileName,
+                    mimeType = event.mimeType,
+                    kind = event.kind,
+                    totalBytes = event.totalBytes.toLong(),
+                    bytesTransferred = event.bytesTransferred.toLong(),
+                    sentAtUnixMs = event.sentAtUnixMs,
+                    isSelf = isSelf
+                )
+            )
+            state.copy(messages = updated)
+        }
+
+        is AndroidEvent.AttachmentCompleted -> {
+            val isSelf = state.localPeerId != 0u.toUShort() && event.senderId == state.localPeerId
+            val alreadyExisted = state.messages.any {
+                it is ChatMessageUi.Attachment && it.transferId == event.transferId
+            }
+            val updated = upsertAttachment(
+                state.messages,
+                ChatMessageUi.Attachment(
+                    transferId = event.transferId,
+                    senderId = event.senderId,
+                    senderNodeId = event.senderNodeId,
+                    senderName = event.senderName,
+                    fileName = event.fileName,
+                    mimeType = event.mimeType,
+                    kind = event.kind,
+                    totalBytes = event.bytes.size.toLong(),
+                    bytesTransferred = event.bytes.size.toLong(),
+                    bytes = event.bytes,
+                    sentAtUnixMs = event.sentAtUnixMs,
+                    isSelf = isSelf
+                )
+            )
+            val bumpUnread = !alreadyExisted && !isSelf && state.activeRoomTab != RoomTab.CHAT
+            state.copy(
+                messages = updated,
+                unreadChatCount = if (bumpUnread) state.unreadChatCount + 1 else state.unreadChatCount
+            )
+        }
+
+        is AndroidEvent.AttachmentFailed -> {
+            val updated = state.messages.map { msg ->
+                if (msg is ChatMessageUi.Attachment && msg.transferId == event.transferId) {
+                    msg.copy(failedReason = event.reason)
+                } else msg
+            }
+            state.copy(
+                messages = updated,
+                statusBanner = "Attachment failed: ${event.fileName} (${event.reason})"
+            )
         }
 
         is AndroidEvent.MessageDeleted -> state.copy(
@@ -350,9 +447,21 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
         )
 
         is AndroidEvent.SavedRoomSuccess,
-        is AndroidEvent.AudioDevicesEnumerated,
-        is AndroidEvent.AttachmentProgress,
-        is AndroidEvent.AttachmentCompleted,
-        is AndroidEvent.AttachmentFailed -> state
+        is AndroidEvent.AudioDevicesEnumerated -> state
+    }
+}
+
+private fun upsertAttachment(
+    messages: List<ChatMessageUi>,
+    next: ChatMessageUi.Attachment
+): List<ChatMessageUi> {
+    val idx = messages.indexOfFirst { it is ChatMessageUi.Attachment && it.transferId == next.transferId }
+    return if (idx >= 0) {
+        messages.toMutableList().apply {
+            val prev = this[idx] as ChatMessageUi.Attachment
+            this[idx] = next.copy(bytes = next.bytes ?: prev.bytes)
+        }
+    } else {
+        messages + next
     }
 }

@@ -341,6 +341,13 @@ pub struct QrMatrixData {
     pub modules: Vec<u8>,
 }
 
+/// Parsed Ekip invite QR payload (`ekip1:...`, `ekipk1:...`, or `ekip1:...#ekipk1:...`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ParsedInviteQrData {
+    pub room_code: Option<String>,
+    pub room_key: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AndroidNetworkMetrics {
     pub path_kind: Option<AndroidPathKind>,

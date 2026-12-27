@@ -2,6 +2,64 @@ use std::str::FromStr;
 
 use anyhow::{bail, Context, Result};
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInviteQr {
+    pub room_code: Option<String>,
+    pub room_key: Option<Zeroizing<String>>,
+}
+
+/// Formats an invite QR payload. By default (`room_key == None`) encodes ONLY `ekip1:...`.
+/// When the user explicitly opts in, formats `ekip1:<endpoint_and_optional_relay>#ekipk1:<key>`.
+pub fn format_invite_qr(room_code: &str, room_key: Option<&str>) -> String {
+    let clean_code = room_code.trim();
+    match room_key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => format!("{clean_code}#{key}"),
+        None => clean_code.to_string(),
+    }
+}
+
+/// Parses an Ekip QR code payload safely:
+/// 1. Pure `ekip1:...` -> fills `room_code` only.
+/// 2. Pure `ekipk1:...` -> fills `room_key` only.
+/// 3. Combined `ekip1:...#ekipk1:...` -> fills both.
+pub fn parse_invite_qr(raw: &str) -> Result<ParsedInviteQr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("QR payload is empty");
+    }
+
+    if let Some((code_part, key_part)) = trimmed.split_once('#') {
+        let code = code_part.trim();
+        let key = key_part.trim();
+        if code.is_empty() || key.is_empty() {
+            bail!("Malformed combined invite QR payload");
+        }
+        parse_room_code(code).context("Invalid EkipID in combined QR")?;
+        let _ = crate::protocol::auth::parse_room_key(key)
+            .context("Invalid Room Key in combined QR")?;
+        return Ok(ParsedInviteQr {
+            room_code: Some(code.to_string()),
+            room_key: Some(Zeroizing::new(key.to_string())),
+        });
+    }
+
+    if trimmed.starts_with(crate::protocol::auth::ROOM_KEY_PREFIX) {
+        let _ = crate::protocol::auth::parse_room_key(trimmed)
+            .context("Invalid Room Key in QR")?;
+        return Ok(ParsedInviteQr {
+            room_code: None,
+            room_key: Some(Zeroizing::new(trimmed.to_string())),
+        });
+    }
+
+    parse_room_code(trimmed).context("Invalid EkipID in QR")?;
+    Ok(ParsedInviteQr {
+        room_code: Some(trimmed.to_string()),
+        room_key: None,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRoomCode {
@@ -108,5 +166,36 @@ mod tests {
         let sk = SecretKey::generate();
         let trailing_at = format!("ekip1:{}@", sk.public());
         assert!(parse_room_code(&trailing_at).is_err());
+    }
+
+    #[test]
+    fn parses_invite_qr_ekipid_key_and_combined() {
+        let sk = SecretKey::generate();
+        let code = format_room_code(sk.public(), None);
+        let key = crate::protocol::auth::generate_room_key().unwrap();
+
+        // 1. Pure ekip1:...
+        let p1 = parse_invite_qr(&code).unwrap();
+        assert_eq!(p1.room_code.as_deref(), Some(code.as_str()));
+        assert!(p1.room_key.is_none());
+
+        // 2. Pure ekipk1:...
+        let p2 = parse_invite_qr(&key).unwrap();
+        assert!(p2.room_code.is_none());
+        assert_eq!(p2.room_key.as_deref().map(|s| s.as_str()), Some(key.as_str()));
+
+        // 3. Combined ekip1:...#ekipk1:...
+        let combined = format_invite_qr(&code, Some(&key));
+        assert_eq!(combined, format!("{code}#{}", key.as_str()));
+        let p3 = parse_invite_qr(&combined).unwrap();
+        assert_eq!(p3.room_code.as_deref(), Some(code.as_str()));
+        assert_eq!(p3.room_key.as_deref().map(|s| s.as_str()), Some(key.as_str()));
+
+        // Malformed inputs rejected safely
+        assert!(parse_invite_qr("").is_err());
+        assert!(parse_invite_qr("https://example.com").is_err());
+        assert!(parse_invite_qr(&format!("{code}#badkey")).is_err());
+        assert!(parse_invite_qr(&format!("{code}#")).is_err());
+        assert!(parse_invite_qr(&format!("#{}", key.as_str())).is_err());
     }
 }

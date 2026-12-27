@@ -4,8 +4,16 @@ import android.content.Context
 import uniffi.ekip_android.AndroidBitratePreset
 import uniffi.ekip_android.AndroidSpatialAudioMode
 
+enum class EkipThemeId(val label: String) {
+    NORDIC_FROST("Nordic Frost"),
+    MIDNIGHT_VIOLET("Midnight Violet"),
+    PURE_BLACK("Pure Black"),
+    DAYLIGHT("Daylight")
+}
+
 data class NonSecretSettings(
     val displayName: String = "",
+    val themeId: EkipThemeId = EkipThemeId.NORDIC_FROST,
     val bitratePreset: AndroidBitratePreset = AndroidBitratePreset.HIGH,
     val spatialMode: AndroidSpatialAudioMode = AndroidSpatialAudioMode.OFF,
     val quietMicBoost: Boolean = false,
@@ -24,6 +32,9 @@ class AppPreferences(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): NonSecretSettings {
+        val theme = prefs.getString(KEY_THEME, EkipThemeId.NORDIC_FROST.name)
+            ?.let { runCatching { EkipThemeId.valueOf(it) }.getOrNull() }
+            ?: EkipThemeId.NORDIC_FROST
         val bitrate = prefs.getString(KEY_BITRATE, AndroidBitratePreset.HIGH.name)
             ?.let { runCatching { AndroidBitratePreset.valueOf(it) }.getOrNull() }
             ?: AndroidBitratePreset.HIGH
@@ -38,6 +49,7 @@ class AppPreferences(context: Context) {
 
         return NonSecretSettings(
             displayName = prefs.getString(KEY_DISPLAY_NAME, "").orEmpty(),
+            themeId = theme,
             bitratePreset = bitrate,
             spatialMode = spatial,
             quietMicBoost = prefs.getBoolean(KEY_QUIET_MIC_BOOST, false),
@@ -52,6 +64,7 @@ class AppPreferences(context: Context) {
     fun save(settings: NonSecretSettings) {
         prefs.edit()
             .putString(KEY_DISPLAY_NAME, settings.displayName.trim())
+            .putString(KEY_THEME, settings.themeId.name)
             .putString(KEY_BITRATE, settings.bitratePreset.name)
             .putString(KEY_SPATIAL, settings.spatialMode.name)
             .putBoolean(KEY_QUIET_MIC_BOOST, settings.quietMicBoost)
@@ -74,6 +87,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val PREFS_NAME = "ekip_preferences"
         private const val KEY_DISPLAY_NAME = "display_name"
+        private const val KEY_THEME = "theme_id"
         private const val KEY_BITRATE = "bitrate_preset"
         private const val KEY_SPATIAL = "spatial_mode"
         private const val KEY_QUIET_MIC_BOOST = "quiet_mic_boost"

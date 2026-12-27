@@ -12,7 +12,7 @@ use ekip_core::protocol::file_transfer::{
     infer_attachment_kind, sanitize_file_name, validate_image_attachment, MAX_FILE_TRANSFER_BYTES,
     MAX_IMAGE_BYTES,
 };
-use ekip_core::protocol::room_code::parse_room_code;
+use ekip_core::protocol::room_code::{parse_invite_qr, parse_room_code};
 use ekip_core::qr::QrMatrix;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -20,7 +20,7 @@ use crate::audio::AndroidAudioBackend;
 use crate::secrets::{AndroidSecretStore, SecretStoreBridge};
 use crate::types::{
     AndroidAudioConfig, AndroidCueKind, AndroidEngineConfig, AndroidEvent, AndroidHostAccessMode,
-    AndroidKnockDecision, AndroidNetworkConfig, EkipAndroidError, QrMatrixData,
+    AndroidKnockDecision, AndroidNetworkConfig, EkipAndroidError, ParsedInviteQrData, QrMatrixData,
 };
 
 const MAX_WAIT_TIMEOUT_MS: u32 = 60_000;
@@ -560,6 +560,22 @@ impl EkipAndroidEngine {
         Some(QrMatrixData {
             size: size as u32,
             modules,
+        })
+    }
+
+    /// Parses an Ekip QR code (`ekip1:...`, `ekipk1:...`, or `ekip1:...#ekipk1:...`).
+    pub fn parse_invite_qr(&self, raw: String) -> Result<ParsedInviteQrData, EkipAndroidError> {
+        let mut parsed = parse_invite_qr(&raw).map_err(|e| EkipAndroidError::InvalidInput {
+            reason: format!("{e}"),
+        })?;
+        let room_key = parsed.room_key.take().map(|mut k| {
+            let out = k.as_str().to_string();
+            k.zeroize();
+            out
+        });
+        Ok(ParsedInviteQrData {
+            room_code: parsed.room_code,
+            room_key,
         })
     }
 

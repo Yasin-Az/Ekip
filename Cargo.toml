@@ -4,7 +4,7 @@ members = ["crates/ekip-core", "crates/ekip-desktop", "crates/ekip-android"]
 default-members = ["crates/ekip-desktop"]
 
 [workspace.package]
-version = "1.9.0"
+version = "2.0.0"
 edition = "2021"
 license = "GPL-3.0"
 

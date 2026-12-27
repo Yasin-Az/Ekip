@@ -1,5 +1,7 @@
 package io.github.yasinaz.ekip
 
+import io.github.yasinaz.ekip.data.EkipThemeId
+import io.github.yasinaz.ekip.data.NonSecretSettings
 import io.github.yasinaz.ekip.session.EkipUiState
 import io.github.yasinaz.ekip.session.RoomTab
 import io.github.yasinaz.ekip.session.reduceEkipEvent
@@ -39,7 +41,6 @@ class EkipUiStateTest {
             localPeerId = 1u,
             activeRoomTab = RoomTab.VOICE
         )
-        // Remote message bumps unread
         state = reduceEkipEvent(
             state,
             AndroidEvent.ChatReceived(
@@ -55,7 +56,6 @@ class EkipUiStateTest {
         )
         assertEquals(1, state.unreadChatCount)
 
-        // Self message does NOT bump unread
         state = reduceEkipEvent(
             state,
             AndroidEvent.ChatReceived(
@@ -71,7 +71,6 @@ class EkipUiStateTest {
         )
         assertEquals(1, state.unreadChatCount)
 
-        // On Chat tab, remote messages do NOT bump unread
         state = state.copy(activeRoomTab = RoomTab.CHAT, unreadChatCount = 0)
         state = reduceEkipEvent(
             state,
@@ -101,7 +100,8 @@ class EkipUiStateTest {
             localPeerId = 1u,
             micTestEnabled = true,
             unreadChatCount = 5,
-            activeRoomTab = RoomTab.CHAT
+            activeRoomTab = RoomTab.CHAT,
+            settings = NonSecretSettings(themeId = EkipThemeId.MIDNIGHT_VIOLET)
         )
         state = reduceEkipEvent(
             state,
@@ -116,6 +116,7 @@ class EkipUiStateTest {
         assertNull(state.safetyCode)
         assertEquals(0, state.unreadChatCount)
         assertEquals(RoomTab.VOICE, state.activeRoomTab)
+        assertEquals(EkipThemeId.MIDNIGHT_VIOLET, state.settings.themeId)
         assertTrue(state.peers.isEmpty())
         assertTrue(state.messages.isEmpty())
         assertTrue(state.pendingKnocks.isEmpty())
