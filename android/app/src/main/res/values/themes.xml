@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Ekip" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/ekip_bg</item>
+        <item name="android:statusBarColor">@color/ekip_bg</item>
+        <item name="android:navigationBarColor">@color/ekip_bg</item>
+    </style>
+</resources>

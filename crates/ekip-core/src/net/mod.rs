@@ -124,8 +124,58 @@ enum ActiveSession {
     },
 }
 
+#[cfg(feature = "test-loopback")]
+pub type LoopbackDirectory =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, iroh::EndpointAddr>>>;
+
 /// Spawns the network supervisor loop on the active Tokio runtime.
 pub fn spawn_network_supervisor(
+    secret_key: SecretKey,
+    ui_rx: mpsc::Receiver<UiCommand>,
+    app_tx: std_mpsc::Sender<AppEvent>,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
+    voice_out_rx: mpsc::Receiver<Bytes>,
+    voice_in_tx: mpsc::Sender<Bytes>,
+    audio_sink: std::sync::Arc<dyn AudioBackendSink>,
+) {
+    spawn_network_supervisor_inner(
+        secret_key,
+        ui_rx,
+        app_tx,
+        notify_ui,
+        voice_out_rx,
+        voice_in_tx,
+        audio_sink,
+        #[cfg(feature = "test-loopback")]
+        None,
+    );
+}
+
+#[cfg(feature = "test-loopback")]
+pub fn spawn_network_supervisor_loopback(
+    secret_key: SecretKey,
+    ui_rx: mpsc::Receiver<UiCommand>,
+    app_tx: std_mpsc::Sender<AppEvent>,
+    notify_ui: Arc<dyn Fn() + Send + Sync>,
+    voice_out_rx: mpsc::Receiver<Bytes>,
+    voice_in_tx: mpsc::Sender<Bytes>,
+    audio_sink: std::sync::Arc<dyn AudioBackendSink>,
+    loopback: LoopbackDirectory,
+) {
+    spawn_network_supervisor_inner(
+        secret_key,
+        ui_rx,
+        app_tx,
+        notify_ui,
+        voice_out_rx,
+        voice_in_tx,
+        audio_sink,
+        Some(loopback),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_network_supervisor_inner(
     secret_key: SecretKey,
     mut ui_rx: mpsc::Receiver<UiCommand>,
     app_tx: std_mpsc::Sender<AppEvent>,
@@ -133,6 +183,7 @@ pub fn spawn_network_supervisor(
     mut voice_out_rx: mpsc::Receiver<Bytes>,
     voice_in_tx: mpsc::Sender<Bytes>,
     audio_sink: std::sync::Arc<dyn AudioBackendSink>,
+    #[cfg(feature = "test-loopback")] loopback: Option<LoopbackDirectory>,
 ) {
     let emit = move |ev: AppEvent| {
         let _ = app_tx.send(ev);
@@ -210,6 +261,23 @@ pub fn spawn_network_supervisor(
                     banned_peers,
                 } => {
                     let my_gen = current_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    #[cfg(feature = "test-loopback")]
+                    let (local_only, ready_addr_tx) = if let Some(dir) = loopback.clone() {
+                        let (tx, rx) = tokio::sync::oneshot::channel::<iroh::EndpointAddr>();
+                        let dir_ref = dir;
+                        tokio::spawn(async move {
+                            if let Ok(addr) = rx.await {
+                                if let Ok(mut map) = dir_ref.lock() {
+                                    map.insert(addr.id.to_string(), addr);
+                                }
+                            }
+                        });
+                        (true, Some(tx))
+                    } else {
+                        (false, None)
+                    };
+                    #[cfg(not(feature = "test-loopback"))]
+                    let (local_only, ready_addr_tx) = (false, None);
                     let params = HostLaunchParams {
                         username,
                         room_key,
@@ -218,8 +286,8 @@ pub fn spawn_network_supervisor(
                         initial_muted: muted,
                         initial_deafened: deafened,
                         secret_key: secret_key.clone(),
-                        local_only: false,
-                        ready_addr_tx: None,
+                        local_only,
+                        ready_addr_tx,
                         require_approval,
                         trusted_peers,
                         banned_peers,
@@ -265,8 +333,41 @@ pub fn spawn_network_supervisor(
                     let vin_tx = voice_in_tx.clone();
                     let gen_ref = current_gen.clone();
                     let prom_tx = promote_tx.clone();
+                    #[cfg(feature = "test-loopback")]
+                    let lb_opt = loopback.clone();
 
                     let handle = tokio::spawn(async move {
+                        #[cfg(feature = "test-loopback")]
+                        let (local_only, explicit_addr) = if let Some(dir) = lb_opt {
+                            let target_id = crate::protocol::room_code::parse_room_code(&room_code)
+                                .ok()
+                                .map(|p| p.endpoint_id.to_string());
+                            let mut found = None;
+                            if let Some(id_str) = target_id {
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(3);
+                                loop {
+                                    if cancel_clone.is_cancelled() {
+                                        break;
+                                    }
+                                    if let Ok(map) = dir.lock() {
+                                        if let Some(addr) = map.get(&id_str) {
+                                            found = Some(addr.clone());
+                                            break;
+                                        }
+                                    }
+                                    if std::time::Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                                }
+                            }
+                            (true, found)
+                        } else {
+                            (false, None)
+                        };
+                        #[cfg(not(feature = "test-loopback"))]
+                        let (local_only, explicit_addr) = (false, None);
                         let outcome = run_client_session(
                             ClientLaunchParams {
                                 username,
@@ -277,8 +378,8 @@ pub fn spawn_network_supervisor(
                                 initial_muted: muted,
                                 initial_deafened: deafened,
                                 secret_key: sk,
-                                local_only: false,
-                                explicit_addr: None,
+                                local_only,
+                                explicit_addr,
                                 voice_pad_sink: Some(sink_clone.clone()),
                             },
                             action_rx,
@@ -307,6 +408,12 @@ pub fn spawn_network_supervisor(
                 }
                 UiCommand::Disconnect => {
                     current_gen.fetch_add(1, Ordering::SeqCst);
+                    #[cfg(feature = "test-loopback")]
+                    if let Some(dir) = &loopback {
+                        if let Ok(mut map) = dir.lock() {
+                            map.remove(&secret_key.public().to_string());
+                        }
+                    }
                     audio_sink.on_session_disconnected();
                     stop_active(&mut active, &active_voice_target).await;
                     emit(AppEvent::SessionChanged(SessionState::Disconnected));

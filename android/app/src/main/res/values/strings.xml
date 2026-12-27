@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Ekip</string>
+    <string name="call_channel_name">Ekip Voice Call</string>
+    <string name="call_channel_description">Ongoing encrypted Ekip voice call controls</string>
+</resources>

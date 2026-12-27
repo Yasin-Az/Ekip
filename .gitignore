@@ -11,3 +11,11 @@ ekip_crash.log
 *.jpeg
 !assets/icon.png
 !assets/icon.jpeg
+# Android build & native generated artifacts
+crates/ekip-android/jniLibs/
+crates/ekip-android/bindings/
+android/app/src/main/jniLibs/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties

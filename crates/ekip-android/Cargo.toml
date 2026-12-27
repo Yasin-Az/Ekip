@@ -1,0 +1,33 @@
+[package]
+name = "ekip-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ekip_android"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
+
+[dependencies]
+anyhow.workspace = true
+ekip-core.workspace = true
+ringbuf.workspace = true
+tracing.workspace = true
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+tracing-android = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[dev-dependencies]
+ekip-core = { path = "../ekip-core", features = ["test-loopback"] }

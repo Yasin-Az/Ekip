@@ -41,6 +41,48 @@ impl EkipEngine {
         audio_backend: Arc<dyn AudioDeviceBackend>,
         on_notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
+        Self::new_inner(
+            initial_audio,
+            initial_peer_prefs,
+            traffic_masking,
+            secret_store,
+            audio_backend,
+            on_notify,
+            #[cfg(feature = "test-loopback")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "test-loopback")]
+    pub fn new_local_loopback(
+        initial_audio: AudioConfig,
+        initial_peer_prefs: HashMap<String, PeerAudioPref>,
+        traffic_masking: bool,
+        secret_store: Arc<dyn SecretStore>,
+        audio_backend: Arc<dyn AudioDeviceBackend>,
+        on_notify: Arc<dyn Fn() + Send + Sync>,
+        loopback: crate::net::LoopbackDirectory,
+    ) -> Result<Self> {
+        Self::new_inner(
+            initial_audio,
+            initial_peer_prefs,
+            traffic_masking,
+            secret_store,
+            audio_backend,
+            on_notify,
+            Some(loopback),
+        )
+    }
+
+    fn new_inner(
+        initial_audio: AudioConfig,
+        initial_peer_prefs: HashMap<String, PeerAudioPref>,
+        traffic_masking: bool,
+        secret_store: Arc<dyn SecretStore>,
+        audio_backend: Arc<dyn AudioDeviceBackend>,
+        on_notify: Arc<dyn Fn() + Send + Sync>,
+        #[cfg(feature = "test-loopback")] loopback: Option<crate::net::LoopbackDirectory>,
+    ) -> Result<Self> {
         let (secret_key, startup_warning) = load_or_create_identity(secret_store.as_ref());
         let local_node_id = secret_key.public().to_string();
 
@@ -71,6 +113,30 @@ impl EkipEngine {
         audio_supervisor.on_traffic_masking(traffic_masking);
 
         let _guard = runtime.enter();
+        #[cfg(feature = "test-loopback")]
+        if let Some(dir) = loopback {
+            crate::net::spawn_network_supervisor_loopback(
+                secret_key,
+                cmd_rx,
+                event_tx,
+                on_notify,
+                voice_out_rx,
+                voice_in_tx,
+                audio_supervisor.clone(),
+                dir,
+            );
+        } else {
+            spawn_network_supervisor(
+                secret_key,
+                cmd_rx,
+                event_tx,
+                on_notify,
+                voice_out_rx,
+                voice_in_tx,
+                audio_supervisor.clone(),
+            );
+        }
+        #[cfg(not(feature = "test-loopback"))]
         spawn_network_supervisor(
             secret_key,
             cmd_rx,

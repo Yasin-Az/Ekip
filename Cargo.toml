@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ekip-core", "crates/ekip-desktop"]
+members = ["crates/ekip-core", "crates/ekip-desktop", "crates/ekip-android"]
 default-members = ["crates/ekip-desktop"]
 
 [workspace.package]
