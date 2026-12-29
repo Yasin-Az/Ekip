@@ -4,6 +4,7 @@
 ![License](https://img.shields.io/github/license/Yasin-Az/Ekip?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%26%20Android-blue?style=flat-square)
 ![Built with](https://img.shields.io/badge/built%20with-Rust%20%26%20Kotlin-orange?style=flat-square)
+![CI](https://img.shields.io/github/actions/workflow/status/Yasin-Az/Ekip/ci.yml?branch=master&style=flat-square&label=CI)
 
 A lightweight, serverless P2P voice & text chat app for **Windows** and **Android** — built to be fast, private, and completely account-free.
 
