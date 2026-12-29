@@ -10,18 +10,24 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.yasinaz.ekip.data.EkipThemeId
 import io.github.yasinaz.ekip.session.RoomTab
 import io.github.yasinaz.ekip.ui.ActiveRoomScreen
 import io.github.yasinaz.ekip.ui.ConnectScreen
 import io.github.yasinaz.ekip.ui.QrScannerScreen
 import io.github.yasinaz.ekip.ui.SettingsSheet
 import io.github.yasinaz.ekip.ui.theme.EkipTheme
+import io.github.yasinaz.ekip.ui.theme.paletteForTheme
 
 class MainActivity : ComponentActivity() {
 
@@ -31,6 +37,18 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by manager.uiState.collectAsStateWithLifecycle()
+            val palette = paletteForTheme(state.settings.themeId)
+            val view = LocalView.current
+            SideEffect {
+                val isLight = state.settings.themeId == EkipThemeId.DAYLIGHT
+                val insetsController = WindowCompat.getInsetsController(window, view)
+                insetsController.isAppearanceLightStatusBars = isLight
+                insetsController.isAppearanceLightNavigationBars = isLight
+                @Suppress("DEPRECATION")
+                window.statusBarColor = palette.background.toArgb()
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = palette.background.toArgb()
+            }
             EkipTheme(themeId = state.settings.themeId) {
                 var showSettings by remember { mutableStateOf(false) }
                 var showQrScanner by remember { mutableStateOf(false) }

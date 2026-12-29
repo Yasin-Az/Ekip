@@ -1,6 +1,10 @@
 package io.github.yasinaz.ekip.ui.theme
 
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SelectableChipColors
+import androidx.compose.material3.SwitchColors
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -17,6 +21,8 @@ data class EkipPalette(
     val surfaceElevated: Color,
     val border: Color,
     val accent: Color,
+    val accentContainer: Color,
+    val onAccentContainer: Color,
     val accentAlt: Color,
     val voiceGreen: Color,
     val danger: Color,
@@ -37,6 +43,8 @@ val NordicFrostPalette = EkipPalette(
     surfaceElevated = Color(0xFF1D2937),
     border = Color(0xFF243242),
     accent = Color(0xFF2DD4BF),
+    accentContainer = Color(0xFF12363C),
+    onAccentContainer = Color(0xFF99F6E4),
     accentAlt = Color(0xFF38BDF8),
     voiceGreen = Color(0xFF10B981),
     danger = Color(0xFFEF4444),
@@ -57,6 +65,8 @@ val MidnightVioletPalette = EkipPalette(
     surfaceElevated = Color(0xFF201C33),
     border = Color(0xFF332C4D),
     accent = Color(0xFF8B5CF6),
+    accentContainer = Color(0xFF2B1F54),
+    onAccentContainer = Color(0xFFDDD6FE),
     accentAlt = Color(0xFFC4B5FD),
     voiceGreen = Color(0xFF10B981),
     danger = Color(0xFFEF4444),
@@ -77,6 +87,8 @@ val PureBlackPalette = EkipPalette(
     surfaceElevated = Color(0xFF1A1A1E),
     border = Color(0xFF27272A),
     accent = Color(0xFFE5E5E5),
+    accentContainer = Color(0xFF27272A),
+    onAccentContainer = Color(0xFFF5F5F5),
     accentAlt = Color(0xFF38BDF8),
     voiceGreen = Color(0xFF22C55E),
     danger = Color(0xFFF87171),
@@ -97,6 +109,8 @@ val DaylightPalette = EkipPalette(
     surfaceElevated = Color(0xFFE8EEF5),
     border = Color(0xFFCBD5E1),
     accent = Color(0xFF2563EB),
+    accentContainer = Color(0xFFDBEAFE),
+    onAccentContainer = Color(0xFF1E3A8A),
     accentAlt = Color(0xFF0284C7),
     voiceGreen = Color(0xFF059669),
     danger = Color(0xFFDC2626),
@@ -136,6 +150,30 @@ fun peerAccentColor(seed: String): Color {
 }
 
 @Composable
+fun ekipFilterChipColors(palette: EkipPalette = LocalEkipPalette.current): SelectableChipColors {
+    return FilterChipDefaults.filterChipColors(
+        containerColor = palette.surface,
+        labelColor = palette.textPrimary,
+        iconColor = palette.textSecondary,
+        selectedContainerColor = palette.accentContainer,
+        selectedLabelColor = palette.onAccentContainer,
+        selectedLeadingIconColor = palette.onAccentContainer
+    )
+}
+
+@Composable
+fun ekipSwitchColors(palette: EkipPalette = LocalEkipPalette.current): SwitchColors {
+    return SwitchDefaults.colors(
+        checkedThumbColor = palette.onAccent,
+        checkedTrackColor = palette.accent,
+        checkedBorderColor = palette.accent,
+        uncheckedThumbColor = palette.textSecondary,
+        uncheckedTrackColor = palette.surfaceElevated,
+        uncheckedBorderColor = palette.border
+    )
+}
+
+@Composable
 fun EkipTheme(
     themeId: EkipThemeId = EkipThemeId.NORDIC_FROST,
     content: @Composable () -> Unit
@@ -145,31 +183,65 @@ fun EkipTheme(
         lightColorScheme(
             primary = p.accent,
             onPrimary = p.onAccent,
+            primaryContainer = p.accentContainer,
+            onPrimaryContainer = p.onAccentContainer,
             secondary = p.accentAlt,
+            onSecondary = Color.White,
+            secondaryContainer = p.accentContainer,
+            onSecondaryContainer = p.onAccentContainer,
+            tertiary = p.accentAlt,
+            onTertiary = Color.White,
+            tertiaryContainer = p.surfaceElevated,
+            onTertiaryContainer = p.textPrimary,
             background = p.background,
             onBackground = p.textPrimary,
             surface = p.surface,
             onSurface = p.textPrimary,
             surfaceVariant = p.surfaceElevated,
             onSurfaceVariant = p.textSecondary,
+            surfaceContainerLowest = p.surface,
+            surfaceContainerLow = p.surface,
+            surfaceContainer = p.surface,
+            surfaceContainerHigh = p.surfaceElevated,
+            surfaceContainerHighest = p.surfaceElevated,
             outline = p.border,
+            outlineVariant = p.border,
             error = p.danger,
-            onError = Color.White
+            onError = Color.White,
+            errorContainer = p.danger.copy(alpha = 0.14f),
+            onErrorContainer = p.danger
         )
     } else {
         darkColorScheme(
             primary = p.accent,
             onPrimary = p.onAccent,
+            primaryContainer = p.accentContainer,
+            onPrimaryContainer = p.onAccentContainer,
             secondary = p.accentAlt,
+            onSecondary = p.onAccent,
+            secondaryContainer = p.accentContainer,
+            onSecondaryContainer = p.onAccentContainer,
+            tertiary = p.accentAlt,
+            onTertiary = p.onAccent,
+            tertiaryContainer = p.surfaceElevated,
+            onTertiaryContainer = p.textPrimary,
             background = p.background,
             onBackground = p.textPrimary,
             surface = p.surface,
             onSurface = p.textPrimary,
             surfaceVariant = p.surfaceElevated,
             onSurfaceVariant = p.textSecondary,
+            surfaceContainerLowest = p.background,
+            surfaceContainerLow = p.surface,
+            surfaceContainer = p.surface,
+            surfaceContainerHigh = p.surfaceElevated,
+            surfaceContainerHighest = p.surfaceElevated,
             outline = p.border,
+            outlineVariant = p.border,
             error = p.danger,
-            onError = Color.White
+            onError = Color.White,
+            errorContainer = p.danger.copy(alpha = 0.18f),
+            onErrorContainer = p.danger
         )
     }
 

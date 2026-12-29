@@ -23,6 +23,7 @@ pub const MAX_SESSION_CACHE_BYTES: usize = 150 * 1024 * 1024;
 pub const MAX_FILE_HEADER_BYTES: usize = 4096;
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireAttachmentKind {
@@ -310,11 +311,13 @@ where
     prefix[2..18].copy_from_slice(&hdr_nonce);
     prefix[18..34].copy_from_slice(&transfer_nonce);
     prefix[34..38].copy_from_slice(&(sealed_hdr.len() as u32).to_be_bytes());
-    send.write_all(&prefix)
+    timeout(STREAM_WRITE_TIMEOUT, send.write_all(&prefix))
         .await
+        .context("timed out writing encrypted file header prefix")?
         .context("write encrypted file header prefix")?;
-    send.write_all(&sealed_hdr)
+    timeout(STREAM_WRITE_TIMEOUT, send.write_all(&sealed_hdr))
         .await
+        .context("timed out writing encrypted file header")?
         .context("write encrypted file header")?;
 
     let mut sent: u64 = 0;
@@ -323,11 +326,13 @@ where
     for (chunk_idx, plain_chunk) in payload.chunks(FILE_CHUNK_SIZE).enumerate() {
         let sealed_chunk = crypto.seal_file_chunk(&transfer_nonce, chunk_idx as u64, plain_chunk)?;
         let len_bytes = (sealed_chunk.len() as u32).to_be_bytes();
-        send.write_all(&len_bytes)
+        timeout(STREAM_WRITE_TIMEOUT, send.write_all(&len_bytes))
             .await
+            .context("timed out writing encrypted chunk length")?
             .context("write encrypted chunk length")?;
-        send.write_all(&sealed_chunk)
+        timeout(STREAM_WRITE_TIMEOUT, send.write_all(&sealed_chunk))
             .await
+            .context("timed out writing encrypted file chunk")?
             .context("write encrypted file chunk")?;
         sent += plain_chunk.len() as u64;
         if sent - last_reported >= 256 * 1024 || sent == header.size_bytes {
@@ -476,11 +481,21 @@ where
         }
     }
 
-    // Ensure sender did not append trailing data past declared size_bytes.
+    // Require a clean QUIC FIN immediately after declared size_bytes.
     let mut extra = [0u8; 1];
-    if let Ok(Ok(Some(n))) = timeout(Duration::from_secs(2), recv.read(&mut extra)).await {
-        if n > 0 {
+    match timeout(Duration::from_secs(2), recv.read(&mut extra)).await {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(n))) if n > 0 => {
             bail!("attachment stream exceeded declared size {}", header.size_bytes);
+        }
+        Ok(Ok(Some(_))) => {
+            bail!("attachment stream returned unexpected zero-byte read before EOF");
+        }
+        Ok(Err(err)) => {
+            bail!("attachment stream read error waiting for EOF: {err}");
+        }
+        Err(_) => {
+            bail!("timed out waiting for attachment stream EOF");
         }
     }
 
@@ -664,5 +679,124 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn receiver_rejects_trailing_bytes_read_error_and_non_eof_stall() {
+        let ep_tx = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![b"ekip-ft-eof".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let ep_rx = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![b"ekip-ft-eof".to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let mut addr_rx = ep_rx.addr();
+        for sock in ep_rx.bound_sockets() {
+            addr_rx = addr_rx.with_ip_addr(sock);
+        }
+
+        let accept_task = tokio::spawn({
+            let ep_rx = ep_rx.clone();
+            async move { ep_rx.accept().await.unwrap().await.unwrap() }
+        });
+        let conn_tx = ep_tx.connect(addr_rx, b"ekip-ft-eof").await.unwrap();
+        let conn_rx = accept_task.await.unwrap();
+
+        let crypto = RoomSessionCrypto::generate_new([0x99u8; 32], None).unwrap();
+        let payload = b"hello-eof-test";
+        let header = FileStreamHeader {
+            transfer_id: 7,
+            key_epoch: crypto.epoch(),
+            sender_id: 2,
+            sender_node_id: "node2".into(),
+            sender_name: "Alice".into(),
+            file_name: "note.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: payload.len() as u64,
+            kind: WireAttachmentKind::File,
+            sent_at_unix_ms: 1,
+        };
+
+        async fn write_body(
+            send: &mut SendStream,
+            crypto: &RoomSessionCrypto,
+            header: &FileStreamHeader,
+            payload: &[u8],
+            tf_nonce: [u8; 16],
+        ) {
+            let hdr_bytes = postcard::to_allocvec(header).unwrap();
+            let hdr_nonce = random_bytes_16().unwrap();
+            let sealed_hdr = crypto.seal_file_chunk(&hdr_nonce, u64::MAX, &hdr_bytes).unwrap();
+            let mut prefix = [0u8; 38];
+            prefix[0..2].copy_from_slice(&crypto.epoch().to_be_bytes());
+            prefix[2..18].copy_from_slice(&hdr_nonce);
+            prefix[18..34].copy_from_slice(&tf_nonce);
+            prefix[34..38].copy_from_slice(&(sealed_hdr.len() as u32).to_be_bytes());
+            send.write_all(&prefix).await.unwrap();
+            send.write_all(&sealed_hdr).await.unwrap();
+            let sealed_chunk = crypto.seal_file_chunk(&tf_nonce, 0, payload).unwrap();
+            send.write_all(&(sealed_chunk.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&sealed_chunk).await.unwrap();
+        }
+
+        // 1. Trailing byte after declared size_bytes must be rejected.
+        let mut s1 = conn_tx.open_uni().await.unwrap();
+        write_body(&mut s1, &crypto, &header, payload, random_bytes_16().unwrap()).await;
+        s1.write_all(&[0xEE]).await.unwrap();
+        s1.finish().unwrap();
+        let mut r1 = conn_rx.accept_uni().await.unwrap();
+        let (h1, n1) = read_encrypted_file_header(&mut r1, &crypto).await.unwrap();
+        let e1 = read_encrypted_file_payload_streaming(&mut r1, &crypto, &h1, &n1, |_| {})
+            .await
+            .unwrap_err();
+        assert!(e1.to_string().contains("exceeded declared size"), "got: {e1}");
+
+        // 2. Stream reset (read error) before clean FIN must be rejected.
+        let mut s2 = conn_tx.open_uni().await.unwrap();
+        write_body(&mut s2, &crypto, &header, payload, random_bytes_16().unwrap()).await;
+        let mut r2 = conn_rx.accept_uni().await.unwrap();
+        let (h2, n2) = read_encrypted_file_header(&mut r2, &crypto).await.unwrap();
+        let rx_task = tokio::spawn({
+            let crypto = crypto.clone();
+            async move {
+                read_encrypted_file_payload_streaming(&mut r2, &crypto, &h2, &n2, |_| {}).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = s2.reset(1u32.into());
+        let e2 = rx_task.await.unwrap().unwrap_err();
+        assert!(e2.to_string().contains("read error waiting for EOF"), "got: {e2}");
+
+        // 3. Held-open stream (missing finish()) must time out and fail instead of succeeding.
+        let mut s3 = conn_tx.open_uni().await.unwrap();
+        write_body(&mut s3, &crypto, &header, payload, random_bytes_16().unwrap()).await;
+        let mut r3 = conn_rx.accept_uni().await.unwrap();
+        let (h3, n3) = read_encrypted_file_header(&mut r3, &crypto).await.unwrap();
+        let e3 = read_encrypted_file_payload_streaming(&mut r3, &crypto, &h3, &n3, |_| {})
+            .await
+            .unwrap_err();
+        assert!(e3.to_string().contains("timed out waiting for attachment stream EOF"), "got: {e3}");
+        drop(s3);
+
+        // 4. Clean finish() succeeds.
+        let mut s4 = conn_tx.open_uni().await.unwrap();
+        write_encrypted_file_stream_chunked(&mut s4, &crypto, &header, payload, |_| {})
+            .await
+            .unwrap();
+        let mut r4 = conn_rx.accept_uni().await.unwrap();
+        let (h4, n4) = read_encrypted_file_header(&mut r4, &crypto).await.unwrap();
+        let got = read_encrypted_file_payload_streaming(&mut r4, &crypto, &h4, &n4, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(got, payload);
+
+        ep_tx.close().await;
+        ep_rx.close().await;
     }
 }

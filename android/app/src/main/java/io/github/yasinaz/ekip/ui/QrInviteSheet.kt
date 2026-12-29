@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.yasinaz.ekip.ui.theme.LocalEkipPalette
+import io.github.yasinaz.ekip.ui.theme.ekipSwitchColors
 import uniffi.ekip_android.QrMatrixData
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -73,7 +74,8 @@ fun QrInviteSheet(
             includeRoomKey = false
             onDismiss()
         },
-        containerColor = palette.surface
+        containerColor = palette.surface,
+        contentColor = palette.textPrimary
     ) {
         Column(
             modifier = Modifier
@@ -171,7 +173,8 @@ fun QrInviteSheet(
                             )
                             Switch(
                                 checked = includeRoomKey,
-                                onCheckedChange = { includeRoomKey = it }
+                                onCheckedChange = { includeRoomKey = it },
+                                colors = ekipSwitchColors(palette)
                             )
                         }
                         if (includeRoomKey) {

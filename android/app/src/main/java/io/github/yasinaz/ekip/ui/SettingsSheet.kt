@@ -3,7 +3,6 @@ package io.github.yasinaz.ekip.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,10 +13,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -37,11 +38,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.yasinaz.ekip.data.EkipThemeId
 import io.github.yasinaz.ekip.data.NonSecretSettings
 import io.github.yasinaz.ekip.session.EkipUiState
 import io.github.yasinaz.ekip.ui.theme.LocalEkipPalette
+import io.github.yasinaz.ekip.ui.theme.ekipFilterChipColors
+import io.github.yasinaz.ekip.ui.theme.ekipSwitchColors
 import io.github.yasinaz.ekip.util.SafeUrlValidator
 import uniffi.ekip_android.AndroidBitratePreset
 import uniffi.ekip_android.AndroidSpatialAudioMode
@@ -70,8 +75,13 @@ fun SettingsSheet(
             onSaveSettings(draft)
             onDismiss()
         },
-        containerColor = palette.surface
+        containerColor = palette.surface,
+        contentColor = palette.textPrimary
     ) {
+        val chipColors = ekipFilterChipColors(palette)
+        val buttonBorder = BorderStroke(1.dp, palette.border)
+        val outlinedColors = ButtonDefaults.outlinedButtonColors(contentColor = palette.textPrimary)
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -86,23 +96,43 @@ fun SettingsSheet(
                 fontWeight = FontWeight.Bold
             )
 
-            // Appearance (4 Themes)
+            // Appearance (4 Themes in a clean 2x2 grid — never clipped)
             SettingsSectionCard("Appearance") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    EkipThemeId.entries.forEach { theme ->
-                        FilterChip(
-                            selected = draft.themeId == theme,
-                            onClick = {
-                                draft = draft.copy(themeId = theme)
-                                onSaveSettings(draft)
-                            },
-                            label = { Text(theme.label) }
-                        )
+                val themeRows = EkipThemeId.entries.chunked(2)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    themeRows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowItems.forEach { theme ->
+                                val selected = draft.themeId == theme
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        draft = draft.copy(themeId = theme)
+                                        onSaveSettings(draft)
+                                    },
+                                    colors = chipColors,
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        borderColor = palette.border,
+                                        selectedBorderColor = palette.accent
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                    label = {
+                                        Text(
+                                            text = theme.label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -110,15 +140,35 @@ fun SettingsSheet(
             // Audio & Mic Test
             SettingsSectionCard("Audio & Mic Test") {
                 Text("Bitrate Preset", color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     AndroidBitratePreset.entries.forEach { preset ->
+                        val selected = draft.bitratePreset == preset
                         FilterChip(
-                            selected = draft.bitratePreset == preset,
+                            selected = selected,
                             onClick = {
                                 draft = draft.copy(bitratePreset = preset)
                                 onSaveSettings(draft)
                             },
-                            label = { Text(preset.name.lowercase().replaceFirstChar(Char::titlecase)) }
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = palette.border,
+                                selectedBorderColor = palette.accent
+                            ),
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    text = preset.name.lowercase().replaceFirstChar(Char::titlecase),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         )
                     }
                 }
@@ -133,15 +183,35 @@ fun SettingsSheet(
                 )
 
                 Text("Spatial Audio", color = palette.textSecondary, style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     AndroidSpatialAudioMode.entries.forEach { mode ->
+                        val selected = draft.spatialMode == mode
                         FilterChip(
-                            selected = draft.spatialMode == mode,
+                            selected = selected,
                             onClick = {
                                 draft = draft.copy(spatialMode = mode)
                                 onSaveSettings(draft)
                             },
-                            label = { Text(mode.name.lowercase().replaceFirstChar(Char::titlecase)) }
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = palette.border,
+                                selectedBorderColor = palette.accent
+                            ),
+                            modifier = Modifier.weight(1f),
+                            label = {
+                                Text(
+                                    text = mode.name.lowercase().replaceFirstChar(Char::titlecase),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         )
                     }
                 }
@@ -189,6 +259,9 @@ fun SettingsSheet(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = palette.accent,
                         unfocusedBorderColor = palette.border,
+                        focusedLabelColor = palette.accent,
+                        unfocusedLabelColor = palette.textSecondary,
+                        cursorColor = palette.accent,
                         focusedTextColor = palette.textPrimary,
                         unfocusedTextColor = palette.textPrimary,
                         focusedContainerColor = palette.background,
@@ -255,9 +328,11 @@ fun SettingsSheet(
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe))) }
                             }
                         },
+                        border = buttonBorder,
+                        colors = outlinedColors,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("GitHub · Yasin-Az/Ekip")
+                        Text("GitHub · Yasin-Az/Ekip", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -265,15 +340,19 @@ fun SettingsSheet(
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe))) }
                             }
                         },
+                        border = buttonBorder,
+                        colors = outlinedColors,
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Check for Updates")
+                        Text("Check for Updates", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 OutlinedButton(
+                    border = buttonBorder,
+                    colors = outlinedColors,
                     onClick = {
                         onSetMicTest(false)
                         onSaveSettings(draft)
@@ -328,7 +407,11 @@ private fun ToggleRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(text = label, color = palette.textPrimary, style = MaterialTheme.typography.bodyMedium)
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = ekipSwitchColors(palette)
+        )
     }
 }
 

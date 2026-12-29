@@ -123,7 +123,7 @@ mod tests {
         .expect("start client engine");
 
         assert_eq!(host.protocol_version(), 7);
-        assert_eq!(host.core_version(), "2.0.0");
+        assert_eq!(host.core_version(), "2.0.1");
         assert!(host_secrets.identity.lock().unwrap().is_some());
         assert_ne!(host.local_node_id(), client.local_node_id());
 
@@ -143,7 +143,8 @@ mod tests {
             .host_room(
                 "AndroidHost".into(),
                 AndroidHostAccessMode::RoomKey,
-                Some("bad-key".into())
+                Some("bad-key".into()),
+                false
             )
             .is_err());
 
@@ -151,6 +152,7 @@ mod tests {
             "AndroidHost".into(),
             AndroidHostAccessMode::RoomKey,
             Some(room_key.clone()),
+            false,
         )
         .expect("host room");
 

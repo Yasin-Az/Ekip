@@ -13,11 +13,11 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Hardware-backed Android Keystore implementation of UniFFI's [AndroidSecretStore].
+ * Android Keystore (`AES/GCM/NoPadding`, hardware-backed via TEE/StrongBox where supported
+ * by the device) implementation of UniFFI's [AndroidSecretStore].
  *
- * Encrypts secrets with AES-256/GCM/NoPadding under a non-exportable AndroidKeyStore key.
- * Only Base64(IV) + Base64(ciphertext+tag) are stored in private SharedPreferences;
- * plaintext identity keys and room keys are never written to disk.
+ * Encrypts secrets under a non-exportable AndroidKeyStore key. Only Base64(IV) + Base64(ciphertext+tag)
+ * are stored in private SharedPreferences; plaintext identity keys and room keys are never written to disk.
  */
 class KeystoreSecretStore(context: Context) : AndroidSecretStore {
 

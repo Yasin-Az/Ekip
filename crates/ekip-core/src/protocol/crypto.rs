@@ -601,7 +601,7 @@ struct PreviousVoiceKey {
 /// out-of-order jitter delivery within the window.
 #[derive(Debug, Default)]
 pub struct VoiceReplayFilter {
-    windows: HashMap<(u16, u16), (u32, u128)>,
+    windows: HashMap<(u16, u16), (u32, u128, Instant)>,
 }
 
 impl VoiceReplayFilter {
@@ -610,13 +610,32 @@ impl VoiceReplayFilter {
     }
 
     pub fn check_and_record(&mut self, sender_id: u16, epoch: u16, audio_seq: u32) -> bool {
+        let now = Instant::now();
         if self.windows.len() > 64 {
-            self.windows.retain(|&(_, ep), _| ep == epoch);
+            // Drop expired previous-epoch entries first; preserve active current/recent-grace windows.
+            self.windows.retain(|&(_, ep), &mut (_, _, last_seen)| {
+                ep == epoch || now.saturating_duration_since(last_seen) <= PREVIOUS_VOICE_TTL
+            });
+            if self.windows.len() > 64 {
+                self.windows.retain(|&(_, ep), _| ep == epoch);
+            }
+            // Hard fallback if stale senders somehow accumulate inside a single epoch.
+            while self.windows.len() > 128 {
+                let Some(oldest) = self
+                    .windows
+                    .iter()
+                    .min_by_key(|(_, &(_, _, last_seen))| last_seen)
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                self.windows.remove(&oldest);
+            }
         }
-        let entry = self.windows.entry((sender_id, epoch)).or_insert((0, 0));
-        let (highest, bitmap) = *entry;
+        let entry = self.windows.entry((sender_id, epoch)).or_insert((0, 0, now));
+        let (highest, bitmap, _) = *entry;
         if bitmap == 0 && highest == 0 {
-            *entry = (audio_seq, 1u128);
+            *entry = (audio_seq, 1u128, now);
             return true;
         }
         if audio_seq > highest {
@@ -626,7 +645,7 @@ impl VoiceReplayFilter {
             } else {
                 bitmap << diff
             };
-            *entry = (audio_seq, shifted | 1u128);
+            *entry = (audio_seq, shifted | 1u128, now);
             true
         } else {
             let diff = highest - audio_seq;
@@ -637,7 +656,7 @@ impl VoiceReplayFilter {
             if (bitmap & mask) != 0 {
                 return false;
             }
-            *entry = (highest, bitmap | mask);
+            *entry = (highest, bitmap | mask, now);
             true
         }
     }
@@ -1811,6 +1830,10 @@ mod tests {
         assert!(rf.check_and_record(2, 1, 200));
         assert!(!rf.check_and_record(2, 1, 10)); // older than 128-frame window rejected
         assert!(rf.check_and_record(2, 2, 10)); // new epoch starts fresh
+        // remove_sender clears stale windows so a reused (peer_id, epoch) can start cleanly at seq 1
+        rf.remove_sender(2);
+        assert!(rf.check_and_record(2, 1, 1));
+        assert!(rf.check_and_record(2, 1, 10));
 
         // 2. Kick rekey drops previous_voice immediately (zero grace window)
         let host_id = [0x55u8; 32];

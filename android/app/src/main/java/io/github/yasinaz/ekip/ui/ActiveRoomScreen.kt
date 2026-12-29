@@ -128,6 +128,7 @@ import io.github.yasinaz.ekip.session.PeerUi
 import io.github.yasinaz.ekip.session.PendingKnockUi
 import io.github.yasinaz.ekip.session.RoomTab
 import io.github.yasinaz.ekip.ui.theme.LocalEkipPalette
+import io.github.yasinaz.ekip.ui.theme.ekipSwitchColors
 import io.github.yasinaz.ekip.ui.theme.peerAccentColor
 import io.github.yasinaz.ekip.util.AttachmentHelper
 import io.github.yasinaz.ekip.util.SafeUrlValidator
@@ -999,7 +1000,7 @@ private fun ChatView(
                                         append(seg.text)
                                         addStyle(
                                             SpanStyle(
-                                                color = palette.accentAlt,
+                                                color = if (msg.isSelf && palette.isLight) bubbleText else palette.accentAlt,
                                                 textDecoration = TextDecoration.Underline
                                             ),
                                             start,
@@ -1058,6 +1059,10 @@ private fun ChatView(
                     is ChatMessageUi.Attachment -> {
                         val align = if (msg.isSelf) Alignment.End else Alignment.Start
                         val bubbleColor = if (msg.isSelf) palette.bubbleOwn else palette.bubblePeer
+                        val attText = if (msg.isSelf) palette.bubbleOwnText else palette.bubblePeerText
+                        val attSecondary = if (msg.isSelf && palette.isLight) attText.copy(alpha = 0.78f) else palette.textSecondary
+                        val attAccent = if (msg.isSelf && palette.isLight) attText else palette.accent
+                        val attSender = if (msg.isSelf && palette.isLight) attText.copy(alpha = 0.88f) else peerAccentColor(msg.senderNodeId.ifEmpty { msg.senderName })
                         Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = align) {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = bubbleColor),
@@ -1071,7 +1076,7 @@ private fun ChatView(
                                 ) {
                                     Text(
                                         text = msg.senderName,
-                                        color = peerAccentColor(msg.senderNodeId.ifEmpty { msg.senderName }),
+                                        color = attSender,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold
                                     )
@@ -1097,7 +1102,7 @@ private fun ChatView(
                                         } else {
                                             Text(
                                                 text = "Decoding image…",
-                                                color = palette.textSecondary,
+                                                color = attSecondary,
                                                 style = MaterialTheme.typography.bodySmall
                                             )
                                         }
@@ -1109,20 +1114,20 @@ private fun ChatView(
                                             Icon(
                                                 if (msg.kind == AndroidAttachmentKind.IMAGE) Icons.Default.Image else Icons.Default.InsertDriveFile,
                                                 contentDescription = null,
-                                                tint = palette.accent,
+                                                tint = attAccent,
                                                 modifier = Modifier.size(28.dp)
                                             )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = msg.fileName,
-                                                    color = palette.textPrimary,
+                                                    color = attText,
                                                     style = MaterialTheme.typography.bodySmall,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
                                                     text = AttachmentHelper.formatBytes(msg.totalBytes),
-                                                    color = palette.textSecondary,
+                                                    color = attSecondary,
                                                     style = MaterialTheme.typography.labelSmall
                                                 )
                                             }
@@ -1145,7 +1150,7 @@ private fun ChatView(
                                                     Icon(
                                                         Icons.Default.Download,
                                                         contentDescription = "Save file",
-                                                        tint = palette.accent
+                                                        tint = attAccent
                                                     )
                                                 }
                                             }
@@ -1231,7 +1236,8 @@ private fun ChatView(
     if (showPickerSheet) {
         ModalBottomSheet(
             onDismissRequest = { showPickerSheet = false },
-            containerColor = palette.surface
+            containerColor = palette.surface,
+            contentColor = palette.textPrimary
         ) {
             Column(
                 modifier = Modifier
@@ -1504,7 +1510,8 @@ private fun PeerControlSheet(
     val palette = LocalEkipPalette.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = palette.surface
+        containerColor = palette.surface,
+        contentColor = palette.textPrimary
     ) {
         Column(
             modifier = Modifier
@@ -1534,7 +1541,11 @@ private fun PeerControlSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("Local Mute", color = palette.textPrimary)
-                Switch(checked = peer.localMuted, onCheckedChange = onMutedChange)
+                Switch(
+                    checked = peer.localMuted,
+                    onCheckedChange = onMutedChange,
+                    colors = ekipSwitchColors(palette)
+                )
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1542,7 +1553,11 @@ private fun PeerControlSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("RX Voice Enhance", color = palette.textPrimary)
-                Switch(checked = peer.rxEnhanced, onCheckedChange = onRxEnhanceChange)
+                Switch(
+                    checked = peer.rxEnhanced,
+                    onCheckedChange = onRxEnhanceChange,
+                    colors = ekipSwitchColors(palette)
+                )
             }
             if (!isSelf) {
                 OutlinedButton(
@@ -1565,7 +1580,10 @@ private fun PeerControlSheet(
                     Button(
                         onClick = { onKick(true) },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = palette.danger)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.danger,
+                            contentColor = Color.White
+                        )
                     ) { Text("Ban") }
                 }
             }

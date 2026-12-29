@@ -1506,6 +1506,7 @@ async fn run_connected_loop_inner(
                             }));
                         }
                         ControlMessage::PeerLeft { peer_id, reason } => {
+                            replay_filter.remove_sender(peer_id);
                             roster.retain(|p| p.peer_id != peer_id);
                             let name = peer_names
                                 .remove(&peer_id)

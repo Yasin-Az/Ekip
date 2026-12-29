@@ -1,6 +1,6 @@
 # Security Policy & Architecture
 
-Ekip (`v2.0.0`) is a serverless peer-to-host voice and text chat application for **Windows** and **Android** built as a Cargo workspace separating the platform-agnostic core engine (`crates/ekip-core`) from the Windows desktop shell (`crates/ekip-desktop`) and the Android UniFFI bridge (`crates/ekip-android` + `android/`). This document summarizes the implemented security architecture (`Protocol v7`), internal security hardening improvements, explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
+Ekip (`v2.0.1`) is a serverless peer-to-host voice and text chat application for **Windows** and **Android** built as a Cargo workspace separating the platform-agnostic core engine (`crates/ekip-core`) from the Windows desktop shell (`crates/ekip-desktop`) and the Android UniFFI bridge (`crates/ekip-android` + `android/`). This document summarizes the implemented security architecture (`Protocol v7`), internal security hardening improvements, explicit non-goals, local secret handling, update verification, and how to report vulnerabilities.
 
 ---
 
@@ -22,7 +22,7 @@ Ekip (`v2.0.0`) is a serverless peer-to-host voice and text chat application for
 
 ### Android Client (`android/` & `crates/ekip-android`)
 
-- **Hardware-Backed Secret Storage:** `KeystoreSecretStore` implements `ekip_core::secrets::SecretStore` via `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit non-exportable key), storing only Base64-encoded IV + ciphertext in private `SharedPreferences`. Plaintext identity keys and remembered Room Keys are never written to disk, and UniFFI immediately wraps returned secrets in `Zeroizing<String>` on the Rust side.
+- **Android Keystore Secret Storage:** `KeystoreSecretStore` implements `ekip_core::secrets::SecretStore` using Android Keystore (`AES/GCM/NoPadding`, hardware-backed via TEE/StrongBox where supported by the device) with a 256-bit non-exportable key, storing only Base64-encoded IV + ciphertext in private `SharedPreferences`. Plaintext identity keys and remembered Room Keys are never written to disk, and UniFFI immediately wraps returned secrets in `Zeroizing<String>` on the Rust side.
 - **On-Demand Permissions:** `RECORD_AUDIO` and the Android 14+ `FOREGROUND_SERVICE_MICROPHONE` call service are active only while inside a room or running the Settings Mic Test, and release immediately upon leaving or closing Settings. `CAMERA` is requested lazily only when the user taps **Scan QR** (pure open-source CameraX + ZXing; no Play Services / ML Kit).
 - **Bounded Off-Thread Image Decoding:** Incoming chat images are decoded off the main thread (`Dispatchers.Default`) using `inJustDecodeBounds = true` first, rejecting dimensions above `4096×4096`, downsampling via `inSampleSize` for thumbnails, and storing decoded bitmaps in a bounded `LruCache` (max 24 entries).
 - **Release Integrity & Signing Hygiene:** Release builds keep `com.sun.jna.**` and `uniffi.**` via explicit ProGuard/R8 rules, support optional signing via environment variables (`EKIP_KEYSTORE_PATH`, `EKIP_KEYSTORE_PASSWORD`, `EKIP_KEY_ALIAS`, `EKIP_KEY_PASSWORD`), and exclude `*.jks`, `*.keystore`, and `keystore.properties` in `.gitignore`.
@@ -58,9 +58,12 @@ Ekip is built for small, trusted friend groups and explicitly does **not** defen
 
 ## Local Secret Storage
 
-- **Primary Storage (`crates/ekip-desktop/src/secrets_win.rs`):** Implements `ekip_core::secrets::SecretStore` using Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) to store the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember Room Key** is enabled, the 256-bit Room Key (`remembered_room_key`). `ekip-core` itself never touches OS keyrings or the filesystem.
-- **Fallback:** If Windows Credential Manager is unavailable or returns an error, Ekip atomically stores the identity key in `identity.key` next to `config.toml` inside the local app config directory. Once Credential Manager is available and readback succeeds, `identity.key` is overwritten with zeros and deleted.
-- **No Plaintext Room Keys on Disk:** Room Keys are never written to `config.toml` or any plaintext file; if Credential Manager is unavailable, they remain in memory only (`Zeroizing`) and are scrubbed on disconnect or exit.
+`ekip-core` never touches OS keyrings, keystores, or the filesystem; each platform frontend supplies a `SecretStore` implementation.
+
+- **Windows Primary (`crates/ekip-desktop/src/secrets_win.rs`):** Uses Windows Credential Manager (DPAPI-backed via `keyring` `windows-native`) to store the persistent `Ed25519` identity key (`identity_secret_key`) and, only when **Remember Room Key** is enabled, the 256-bit Room Key (`remembered_room_key`).
+- **Windows Fallback (DPAPI):** If Windows Credential Manager is unavailable or returns an error, Ekip atomically writes the identity key to `identity.key` next to `config.toml` encrypted with current-user Windows DPAPI (`CryptProtectData`, `CRYPTPROTECT_UI_FORBIDDEN`) under the `EKIP-DPAPI-V1\n` magic prefix. Older plaintext hex `identity.key` files are read for backward compatibility and automatically migrated into Credential Manager (or re-encrypted with DPAPI if Credential Manager remains unavailable). Zero-overwrite before removing migrated fallback files is best-effort only on modern SSDs/NTFS copy-on-write filesystems.
+- **Android (`KeystoreSecretStore.kt` & `crates/ekip-android/src/secrets.rs`):** Uses Android Keystore (`AES/GCM/NoPadding`, 256-bit non-exportable key, hardware-backed via TEE/StrongBox where supported by the device) to encrypt `identity_secret_key_enc` and `remembered_room_key_enc` inside private `SharedPreferences` (`ekip_encrypted_secrets`). `AndroidManifest.xml` sets `android:allowBackup="false"`, `android:fullBackupContent="false"`, and `android:dataExtractionRules="@xml/data_extraction_rules"` to exclude `ekip_encrypted_secrets.xml` and shared preferences from both cloud backups and Android 12+ device-to-device (D2D) transfers.
+- **No Plaintext Room Keys on Disk:** Room Keys are never written to `config.toml` or any plaintext file on either platform; if secure OS storage is unavailable on Windows, they remain in memory only (`Zeroizing`) and are scrubbed on disconnect or exit.
 
 ---
 

@@ -1,6 +1,7 @@
 package io.github.yasinaz.ekip.service
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.yasinaz.ekip.EkipApplication
@@ -63,14 +65,29 @@ class EkipCallService : Service() {
                     securityBadge = intent?.getStringExtra(EXTRA_SECURITY_BADGE) ?: "PQ",
                     peerCount = intent?.getIntExtra(EXTRA_PEER_COUNT, 0) ?: 0
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Unable to promote call service to foreground (permission denied)", e)
+                    stopSelf()
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "Unable to promote call service to foreground (invalid state)", e)
+                    stopSelf()
+                } catch (e: RuntimeException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                        Log.w(TAG, "Foreground call service start not allowed while backgrounded", e)
+                        stopSelf()
+                    } else {
+                        throw e
+                    }
                 }
             }
         }
@@ -109,8 +126,14 @@ class EkipCallService : Service() {
     }
 
     private fun updateNotification(muted: Boolean, securityBadge: String, peerCount: Int) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(muted, securityBadge, peerCount))
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, buildNotification(muted, securityBadge, peerCount))
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Notification update skipped (permission revoked)", e)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Notification update skipped (invalid state)", e)
+        }
     }
 
     private fun buildNotification(
@@ -153,6 +176,7 @@ class EkipCallService : Service() {
     }
 
     companion object {
+        private const val TAG = "EkipCallService"
         private const val CHANNEL_ID = "ekip_voice_call"
         private const val NOTIFICATION_ID = 7001
 
@@ -165,19 +189,35 @@ class EkipCallService : Service() {
         private const val EXTRA_SECURITY_BADGE = "security_badge"
         private const val EXTRA_PEER_COUNT = "peer_count"
 
-        fun start(context: Context, muted: Boolean, securityBadge: String, peerCount: Int) {
+        fun start(context: Context, muted: Boolean, securityBadge: String, peerCount: Int): Boolean {
             val hasMic = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
-            if (!hasMic) return
+            if (!hasMic) return false
             val intent = Intent(context, EkipCallService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_MUTED, muted)
                 putExtra(EXTRA_SECURITY_BADGE, securityBadge)
                 putExtra(EXTRA_PEER_COUNT, peerCount)
             }
-            ContextCompat.startForegroundService(context, intent)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "startForegroundService denied", e)
+                false
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "startForegroundService failed (illegal state)", e)
+                false
+            } catch (e: RuntimeException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    Log.w(TAG, "startForegroundService blocked while backgrounded", e)
+                    false
+                } else {
+                    throw e
+                }
+            }
         }
 
         fun update(context: Context, muted: Boolean, securityBadge: String, peerCount: Int) {
@@ -187,11 +227,21 @@ class EkipCallService : Service() {
                 putExtra(EXTRA_SECURITY_BADGE, securityBadge)
                 putExtra(EXTRA_PEER_COUNT, peerCount)
             }
-            context.startService(intent)
+            try {
+                context.startService(intent)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Unable to update call notification service (permission denied)", e)
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Unable to update call notification service while backgrounded", e)
+            }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, EkipCallService::class.java))
+            try {
+                context.stopService(Intent(context, EkipCallService::class.java))
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "stopService skipped", e)
+            }
         }
     }
 }

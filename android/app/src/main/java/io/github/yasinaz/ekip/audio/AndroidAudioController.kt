@@ -13,6 +13,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
+import android.util.Log
 import io.github.yasinaz.ekip.session.AudioOutputRoute
 import uniffi.ekip_android.EkipAndroidEngine
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,9 +38,11 @@ class AndroidAudioController(
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
     private var audioRecord: AudioRecord? = null
+    private var captureReleaseLock: Any? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var audioTrack: AudioTrack? = null
+    private var playbackReleaseLock: Any? = null
 
     @Volatile
     private var quietMicBoost: Boolean = false
@@ -53,7 +56,7 @@ class AndroidAudioController(
     fun setQuietMicBoost(enabled: Boolean) {
         quietMicBoost = enabled
         synchronized(lock) {
-            noiseSuppressor?.enabled = !enabled
+            runCatching { noiseSuppressor?.enabled = !enabled }
         }
     }
 
@@ -150,31 +153,70 @@ class AndroidAudioController(
 
         // Attach hardware AEC; disable platform NS when Raw Mode (quiet_mic_boost) is active.
         val sessionId = record.audioSessionId
-        if (AcousticEchoCanceler.isAvailable()) {
-            echoCanceler = runCatching {
+        val localAec = if (AcousticEchoCanceler.isAvailable()) {
+            runCatching {
                 AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
             }.getOrNull()
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            noiseSuppressor = runCatching {
+        } else null
+        val localNs = if (NoiseSuppressor.isAvailable()) {
+            runCatching {
                 NoiseSuppressor.create(sessionId)?.apply { enabled = !quietMicBoost }
             }.getOrNull()
-        }
+        } else null
 
+        val releaseLock = Any()
+        var released = false
+        echoCanceler = localAec
+        noiseSuppressor = localNs
         audioRecord = record
+        captureReleaseLock = releaseLock
         captureRunning.set(true)
         record.startRecording()
 
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val pcmBuffer = ByteArray(CAPTURE_FRAME_BYTES)
-            while (captureRunning.get()) {
-                val read = record.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
-                if (read > 0) {
-                    if (read == pcmBuffer.size) {
-                        engine.pushCapturePcm16Le(pcmBuffer)
-                    } else {
-                        engine.pushCapturePcm16Le(pcmBuffer.copyOf(read))
+            var consecutiveErrors = 0
+            try {
+                while (captureRunning.get()) {
+                    val read = record.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
+                    when {
+                        read > 0 -> {
+                            consecutiveErrors = 0
+                            if (read == pcmBuffer.size) {
+                                engine.pushCapturePcm16Le(pcmBuffer)
+                            } else {
+                                engine.pushCapturePcm16Le(pcmBuffer.copyOf(read))
+                            }
+                        }
+                        read == AudioRecord.ERROR_DEAD_OBJECT || read == AudioRecord.ERROR_INVALID_OPERATION -> {
+                            Log.w(TAG, "AudioRecord fatal read error=$read; stopping capture loop")
+                            captureRunning.set(false)
+                            break
+                        }
+                        else -> {
+                            consecutiveErrors++
+                            if (consecutiveErrors >= MAX_CONSECUTIVE_AUDIO_ERRORS) {
+                                Log.w(TAG, "AudioRecord repeated read error/empty=$read; stopping capture loop")
+                                captureRunning.set(false)
+                                break
+                            }
+                            try {
+                                Thread.sleep(AUDIO_ERROR_BACKOFF_MS)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } finally {
+                synchronized(releaseLock) {
+                    if (!released) {
+                        released = true
+                        runCatching { localAec?.release() }
+                        runCatching { localNs?.release() }
+                        runCatching { record.stop() }
+                        runCatching { record.release() }
                     }
                 }
             }
@@ -187,18 +229,25 @@ class AndroidAudioController(
     private fun stopCaptureLocked() {
         captureRunning.set(false)
         val record = audioRecord
-        audioRecord = null
-        runCatching { record?.stop() }
+        val releaseLock = captureReleaseLock
         val t = captureThread
-        captureThread = null
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(250) }
-        }
-        runCatching { echoCanceler?.release() }
+        audioRecord = null
+        captureReleaseLock = null
         echoCanceler = null
-        runCatching { noiseSuppressor?.release() }
         noiseSuppressor = null
-        runCatching { record?.release() }
+        captureThread = null
+        if (record != null && releaseLock != null) {
+            synchronized(releaseLock) {
+                runCatching { record.stop() }
+            }
+        }
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(500) }
+            // Thread owns releasing `record`/effects in its `finally` block so release() never races read().
+            if (t.isAlive) {
+                Log.w(TAG, "Capture thread still stopping after 500ms; deferring AudioRecord release to thread exit")
+            }
+        }
     }
 
     private fun startPlaybackLocked() {
@@ -237,19 +286,62 @@ class AndroidAudioController(
             return
         }
 
+        val releaseLock = Any()
+        var released = false
         audioTrack = track
+        playbackReleaseLock = releaseLock
         playbackRunning.set(true)
         track.play()
 
         playbackThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val silence = ByteArray(PLAYBACK_FRAME_BYTES)
-            while (playbackRunning.get()) {
-                val frame = runCatching {
-                    engine.pullPlaybackPcm16Le(FRAME_SAMPLES.toUInt())
-                }.getOrDefault(silence)
-                if (frame.isNotEmpty()) {
-                    track.write(frame, 0, frame.size, AudioTrack.WRITE_BLOCKING)
+            var consecutiveErrors = 0
+            try {
+                while (playbackRunning.get()) {
+                    val frame = runCatching {
+                        engine.pullPlaybackPcm16Le(FRAME_SAMPLES.toUInt())
+                    }.getOrDefault(silence)
+                    if (frame.isEmpty()) {
+                        try {
+                            Thread.sleep(AUDIO_ERROR_BACKOFF_MS)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    val written = track.write(frame, 0, frame.size, AudioTrack.WRITE_BLOCKING)
+                    when {
+                        written > 0 -> consecutiveErrors = 0
+                        written == AudioTrack.ERROR_DEAD_OBJECT || written == AudioTrack.ERROR_INVALID_OPERATION -> {
+                            Log.w(TAG, "AudioTrack fatal write error=$written; stopping playback loop")
+                            playbackRunning.set(false)
+                            break
+                        }
+                        else -> {
+                            consecutiveErrors++
+                            if (consecutiveErrors >= MAX_CONSECUTIVE_AUDIO_ERRORS) {
+                                Log.w(TAG, "AudioTrack repeated write error/empty=$written; stopping playback loop")
+                                playbackRunning.set(false)
+                                break
+                            }
+                            try {
+                                Thread.sleep(AUDIO_ERROR_BACKOFF_MS)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } finally {
+                synchronized(releaseLock) {
+                    if (!released) {
+                        released = true
+                        runCatching { track.pause() }
+                        runCatching { track.flush() }
+                        runCatching { track.stop() }
+                        runCatching { track.release() }
+                    }
                 }
             }
         }, "ekip-android-playback").apply {
@@ -261,16 +353,25 @@ class AndroidAudioController(
     private fun stopPlaybackLocked() {
         playbackRunning.set(false)
         val track = audioTrack
-        audioTrack = null
-        runCatching { track?.pause() }
-        runCatching { track?.flush() }
+        val releaseLock = playbackReleaseLock
         val t = playbackThread
+        audioTrack = null
+        playbackReleaseLock = null
         playbackThread = null
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.join(250) }
+        if (track != null && releaseLock != null) {
+            synchronized(releaseLock) {
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+                runCatching { track.stop() }
+            }
         }
-        runCatching { track?.stop() }
-        runCatching { track?.release() }
+        if (t != null && t !== Thread.currentThread()) {
+            runCatching { t.join(500) }
+            // Thread owns releasing `track` in its `finally` block so release() never races write().
+            if (t.isAlive) {
+                Log.w(TAG, "Playback thread still stopping after 500ms; deferring AudioTrack release to thread exit")
+            }
+        }
     }
 
     private fun applyOutputRouteLocked(route: AudioOutputRoute) {
@@ -331,6 +432,9 @@ class AndroidAudioController(
     }
 
     companion object {
+        private const val TAG = "AndroidAudioController"
+        private const val AUDIO_ERROR_BACKOFF_MS = 15L
+        private const val MAX_CONSECUTIVE_AUDIO_ERRORS = 25
         const val SAMPLE_RATE_HZ = 48_000
         const val FRAME_SAMPLES = 960 // 20 ms at 48 kHz
         const val CAPTURE_FRAME_BYTES = FRAME_SAMPLES * 2 // mono PCM16

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +47,7 @@ use crate::protocol::types::{
 const MAX_UNAUTH_CONNS: usize = 8;
 const MAX_PENDING_KNOCKS: usize = 12;
 const MAX_CONCURRENT_UPLOADS: usize = 3;
+const MAX_CHAT_OWNERS: usize = 4096;
 const UPLOAD_COOLDOWN: Duration = Duration::from_secs(1);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(6);
@@ -157,6 +158,93 @@ impl AccessList {
     }
 }
 
+struct BoundedChatOwners {
+    map: HashMap<u64, String>,
+    order: VecDeque<u64>,
+    cap: usize,
+}
+
+impl BoundedChatOwners {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, id: u64, owner: String) {
+        if self.map.contains_key(&id) {
+            self.order.retain(|&x| x != id);
+        } else {
+            while self.map.len() >= self.cap {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(id);
+        self.map.insert(id, owner);
+    }
+
+    fn get(&self, id: &u64) -> Option<&String> {
+        self.map.get(id)
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<String> {
+        let removed = self.map.remove(id);
+        if removed.is_some() {
+            self.order.retain(|&x| x != *id);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+struct PeerSendHandle {
+    peer_id: PeerId,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
+    conn: Connection,
+    media_cancel: CancellationToken,
+}
+
+fn collect_peer_handles(peers: &HashMap<PeerId, ConnectedPeer>) -> Vec<PeerSendHandle> {
+    peers
+        .values()
+        .map(|p| PeerSendHandle {
+            peer_id: p.info.peer_id,
+            ctrl_tx: p.ctrl_tx.clone(),
+            conn: p.conn.clone(),
+            media_cancel: p.media_cancel.clone(),
+        })
+        .collect()
+}
+
+fn send_critical_or_disconnect(
+    peer: &PeerSendHandle,
+    msg: ControlMessage,
+    label: &str,
+) -> bool {
+    match peer.ctrl_tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(
+                "Disconnecting peer {} because control queue was full delivering {label}",
+                peer.peer_id
+            );
+            peer.media_cancel.cancel();
+            peer.conn.close(4u32.into(), b"control queue overflow");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 struct ConnectedPeer {
     info: PeerInfo,
     ctrl_tx: mpsc::Sender<ControlMessage>,
@@ -169,7 +257,7 @@ struct RoomState {
     peers: HashMap<PeerId, ConnectedPeer>,
     next_peer_id: PeerId,
     next_join_order: u64,
-    chat_owners: HashMap<u64, String>,
+    chat_owners: BoundedChatOwners,
     seen_uploads: HashSet<(u16, u64)>,
 }
 
@@ -341,7 +429,7 @@ pub async fn run_host_session(
         peers: HashMap::new(),
         next_peer_id: initial_next_peer_id,
         next_join_order: initial_next_join_order,
-        chat_owners: HashMap::new(),
+        chat_owners: BoundedChatOwners::new(MAX_CHAT_OWNERS),
         seen_uploads: HashSet::new(),
     }));
 
@@ -488,12 +576,12 @@ pub async fn run_host_session(
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                        let peers_out: Vec<PeerSendHandle> = {
                             let guard = state.read().await;
                             if guard.peers.is_empty() {
                                 continue;
                             }
-                            guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                            collect_peer_handles(&guard.peers)
                         };
                         let rekey_msg_opt = {
                             let mut rc = room_crypto.write().await;
@@ -522,8 +610,8 @@ pub async fn run_host_session(
                             }
                         };
                         if let Some(rekey_msg) = rekey_msg_opt {
-                            for tx in txs {
-                                let _ = tx.try_send(rekey_msg.clone());
+                            for peer in &peers_out {
+                                send_critical_or_disconnect(peer, rekey_msg.clone(), "SessionRekey");
                             }
                         }
                     }
@@ -713,20 +801,30 @@ pub async fn run_host_session(
                                     .await;
                                     let snap_msg = ControlMessage::MigrationStateUpdated(snapshot);
 
-                                    let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                                    let peers_out: Vec<PeerSendHandle> = {
                                         let guard = state.read().await;
-                                        guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                                        collect_peer_handles(&guard.peers)
                                     };
                                     let left_msg = ControlMessage::PeerLeft {
                                         peer_id: target_id,
                                         reason: LeaveReason::Kicked,
                                     };
-                                    for tx in txs {
-                                        let _ = tx.try_send(left_msg.clone());
+                                    for peer in &peers_out {
+                                        let _ = peer.ctrl_tx.try_send(left_msg.clone());
                                         if let Some(ref rekey) = rekey_msg_opt {
-                                            let _ = tx.try_send(rekey.clone());
+                                            if !send_critical_or_disconnect(
+                                                peer,
+                                                rekey.clone(),
+                                                "SessionRekey",
+                                            ) {
+                                                continue;
+                                            }
                                         }
-                                        let _ = tx.try_send(snap_msg.clone());
+                                        send_critical_or_disconnect(
+                                            peer,
+                                            snap_msg.clone(),
+                                            "MigrationStateUpdated",
+                                        );
                                     }
                                     emit(AppEvent::PeerLeft {
                                         peer_id: target_id,
@@ -761,15 +859,19 @@ pub async fn run_host_session(
                                         &access,
                                     )
                                     .await;
-                                    let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                                    let peers_out: Vec<PeerSendHandle> = {
                                         let guard = state.read().await;
-                                        guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                                        collect_peer_handles(&guard.peers)
                                     };
                                     let note = ControlMessage::RoomLockUpdated { locked };
                                     let snap_msg = ControlMessage::MigrationStateUpdated(snapshot);
-                                    for tx in txs {
-                                        let _ = tx.try_send(note.clone());
-                                        let _ = tx.try_send(snap_msg.clone());
+                                    for peer in &peers_out {
+                                        let _ = peer.ctrl_tx.try_send(note.clone());
+                                        send_critical_or_disconnect(
+                                            peer,
+                                            snap_msg.clone(),
+                                            "MigrationStateUpdated",
+                                        );
                                     }
                                     emit(AppEvent::RoomLockChanged(locked));
                                     emit(AppEvent::ChatReceived(ChatEntry::System {
@@ -794,15 +896,19 @@ pub async fn run_host_session(
                                         &access,
                                     )
                                     .await;
-                                    let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                                    let peers_out: Vec<PeerSendHandle> = {
                                         let guard = state.read().await;
-                                        guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                                        collect_peer_handles(&guard.peers)
                                     };
                                     let note = ControlMessage::RequireApprovalUpdated { enabled };
                                     let snap_msg = ControlMessage::MigrationStateUpdated(snapshot);
-                                    for tx in txs {
-                                        let _ = tx.try_send(note.clone());
-                                        let _ = tx.try_send(snap_msg.clone());
+                                    for peer in &peers_out {
+                                        let _ = peer.ctrl_tx.try_send(note.clone());
+                                        send_critical_or_disconnect(
+                                            peer,
+                                            snap_msg.clone(),
+                                            "MigrationStateUpdated",
+                                        );
                                     }
                                     emit(AppEvent::RequireApprovalChanged(enabled));
                                     emit(AppEvent::ChatReceived(ChatEntry::System {
@@ -830,13 +936,17 @@ pub async fn run_host_session(
                                     &access,
                                 )
                                 .await;
-                                let txs: Vec<mpsc::Sender<ControlMessage>> = {
+                                let peers_out: Vec<PeerSendHandle> = {
                                     let guard = state.read().await;
-                                    guard.peers.values().map(|p| p.ctrl_tx.clone()).collect()
+                                    collect_peer_handles(&guard.peers)
                                 };
                                 let snap_msg = ControlMessage::MigrationStateUpdated(snapshot);
-                                for tx in txs {
-                                    let _ = tx.try_send(snap_msg.clone());
+                                for peer in &peers_out {
+                                    send_critical_or_disconnect(
+                                        peer,
+                                        snap_msg.clone(),
+                                        "MigrationStateUpdated",
+                                    );
                                 }
                             }
                             HostAction::RespondJoinRequest { request_id, decision } => {
@@ -1736,11 +1846,11 @@ async fn handle_incoming_peer(
             .map(|(id, _)| *id)
     };
     if let Some(old_pid) = stale_peer_id {
-        remove_peer_and_broadcast(old_pid, LeaveReason::Quit, &state, &emit).await;
+        remove_peer_and_broadcast(old_pid, LeaveReason::Quit, &state, &replay_filter, &emit).await;
     }
 
     let media_cancel = peer_shutdown.child_token();
-    let (peer_id, peer_info, roster, existing_txs) = {
+    let (peer_id, peer_info, roster, existing_peers) = {
         let mut guard = state.write().await;
         if guard.peers.len() + 1 >= MAX_ROOM_PEERS {
             drop(guard);
@@ -1781,8 +1891,7 @@ async fn handle_incoming_peer(
             direct_addrs: peer_direct_addrs,
         };
 
-        let existing_txs: Vec<mpsc::Sender<ControlMessage>> =
-            guard.peers.values().map(|p| p.ctrl_tx.clone()).collect();
+        let existing_peers: Vec<PeerSendHandle> = collect_peer_handles(&guard.peers);
 
         guard.peers.insert(
             pid,
@@ -1795,7 +1904,7 @@ async fn handle_incoming_peer(
         );
 
         let roster = guard.roster_vec();
-        (pid, info, roster, existing_txs)
+        (pid, info, roster, existing_peers)
     };
 
     let migration_snapshot = build_migration_snapshot(
@@ -1844,16 +1953,16 @@ async fn handle_incoming_peer(
     )
     .await
     {
-        remove_peer_and_broadcast(peer_id, LeaveReason::ProtocolError, &state, &emit).await;
+        remove_peer_and_broadcast(peer_id, LeaveReason::ProtocolError, &state, &replay_filter, &emit).await;
         return Err(err);
     }
 
     // Notify existing peers & Host UI
     let joined_msg = ControlMessage::PeerJoined(peer_info.clone());
     let snap_upd_msg = ControlMessage::MigrationStateUpdated(migration_snapshot);
-    for tx in existing_txs {
-        let _ = tx.try_send(joined_msg.clone());
-        let _ = tx.try_send(snap_upd_msg.clone());
+    for peer in &existing_peers {
+        let _ = peer.ctrl_tx.try_send(joined_msg.clone());
+        send_critical_or_disconnect(peer, snap_upd_msg.clone(), "MigrationStateUpdated");
     }
     emit(AppEvent::PeerJoined(PeerDisplay {
         peer_id: peer_info.peer_id,
@@ -2036,6 +2145,7 @@ async fn handle_incoming_peer(
                                 let emit = emit.clone();
                                 let sender_name = sender_name.clone();
                                 let sender_node_id = sender_node_id.clone();
+                                let upload_cancel = uni_cancel.child_token();
                                 tokio::spawn(async move {
                                     let _p = peer_permit;
                                     let _g = global_permit;
@@ -2047,6 +2157,7 @@ async fn handle_incoming_peer(
                                         rc,
                                         state,
                                         emit,
+                                        upload_cancel,
                                     )
                                     .await;
                                 });
@@ -2082,10 +2193,11 @@ async fn handle_incoming_peer(
     let _ = uni_handle.await;
     conn.close(0u32.into(), b"peer left");
 
-    remove_peer_and_broadcast(peer_id, leave_reason, &state, &emit).await;
+    remove_peer_and_broadcast(peer_id, leave_reason, &state, &replay_filter, &emit).await;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_host_incoming_file(
     sender_id: PeerId,
     verified_sender_node_id: String,
@@ -2094,9 +2206,17 @@ async fn handle_host_incoming_file(
     room_crypto: Arc<RwLock<RoomSessionCrypto>>,
     state: Arc<RwLock<RoomState>>,
     emit: Arc<dyn Fn(AppEvent) + Send + Sync>,
+    uni_cancel: CancellationToken,
 ) {
     let crypto_snap = room_crypto.read().await.clone();
-    let (mut header, transfer_nonce) = match read_encrypted_file_header(&mut recv, &crypto_snap).await {
+    let hdr_res = tokio::select! {
+        _ = uni_cancel.cancelled() => {
+            debug!("Cancelled incoming attachment header from peer {sender_id}");
+            return;
+        }
+        res = read_encrypted_file_header(&mut recv, &crypto_snap) => res,
+    };
+    let (mut header, transfer_nonce) = match hdr_res {
         Ok(h) => h,
         Err(err) => {
             warn!("Rejected incoming encrypted attachment stream from peer {sender_id}: {err:#}");
@@ -2126,9 +2246,6 @@ async fn handle_host_incoming_file(
             );
             return;
         }
-        guard
-            .chat_owners
-            .insert(header.transfer_id, verified_sender_node_id);
     }
     let kind: AttachmentKind = header.kind.into();
 
@@ -2146,22 +2263,32 @@ async fn handle_host_incoming_file(
     });
 
     let header_ref = header.clone();
-    let bytes = match read_encrypted_file_payload_streaming(&mut recv, &crypto_snap, &header, &transfer_nonce, |done| {
-        emit(AppEvent::AttachmentProgress {
-            transfer_id: header_ref.transfer_id,
-            sender_id: header_ref.sender_id,
-            sender_node_id: header_ref.sender_node_id.clone(),
-            sender_name: header_ref.sender_name.clone(),
-            file_name: header_ref.file_name.clone(),
-            mime_type: header_ref.mime_type.clone(),
-            kind,
-            total_bytes: header_ref.size_bytes,
-            bytes_transferred: done,
-            sent_at_unix_ms: header_ref.sent_at_unix_ms,
-        });
-    })
-    .await
-    {
+    let payload_res = tokio::select! {
+        _ = uni_cancel.cancelled() => {
+            debug!("Cancelled in-flight attachment {} from peer {sender_id}", header.transfer_id);
+            emit(AppEvent::AttachmentFailed {
+                transfer_id: header.transfer_id,
+                file_name: header.file_name,
+                reason: "Transfer cancelled (sender removed or disconnected)".into(),
+            });
+            return;
+        }
+        res = read_encrypted_file_payload_streaming(&mut recv, &crypto_snap, &header, &transfer_nonce, |done| {
+            emit(AppEvent::AttachmentProgress {
+                transfer_id: header_ref.transfer_id,
+                sender_id: header_ref.sender_id,
+                sender_node_id: header_ref.sender_node_id.clone(),
+                sender_name: header_ref.sender_name.clone(),
+                file_name: header_ref.file_name.clone(),
+                mime_type: header_ref.mime_type.clone(),
+                kind,
+                total_bytes: header_ref.size_bytes,
+                bytes_transferred: done,
+                sent_at_unix_ms: header_ref.sent_at_unix_ms,
+            });
+        }) => res,
+    };
+    let mut bytes = match payload_res {
         Ok(b) => b,
         Err(err) => {
             emit(AppEvent::AttachmentFailed {
@@ -2173,7 +2300,35 @@ async fn handle_host_incoming_file(
         }
     };
 
+    if uni_cancel.is_cancelled() {
+        bytes.zeroize();
+        return;
+    }
+
+    // Commit ownership only after the upload completes, validates, and sender is still admitted.
     let relay_payload = Bytes::from(bytes);
+    let targets: Vec<Connection> = {
+        let mut guard = state.write().await;
+        if let Some(existing_owner) = guard.chat_owners.get(&header.transfer_id) {
+            if existing_owner != &verified_sender_node_id {
+                warn!(
+                    "Rejected late spoofed attachment transfer_id={} from peer {}",
+                    header.transfer_id, sender_id
+                );
+                return;
+            }
+        }
+        guard
+            .chat_owners
+            .insert(header.transfer_id, verified_sender_node_id);
+        guard
+            .peers
+            .iter()
+            .filter(|(&other_id, _)| other_id != sender_id)
+            .map(|(_, peer)| peer.conn.clone())
+            .collect()
+    };
+
     emit(AppEvent::AttachmentCompleted {
         transfer_id: header.transfer_id,
         sender_id: header.sender_id,
@@ -2185,16 +2340,6 @@ async fn handle_host_incoming_file(
         bytes: relay_payload.clone(),
         sent_at_unix_ms: header.sent_at_unix_ms,
     });
-
-    let targets: Vec<Connection> = {
-        let guard = state.read().await;
-        guard
-            .peers
-            .iter()
-            .filter(|(&other_id, _)| other_id != sender_id)
-            .map(|(_, peer)| peer.conn.clone())
-            .collect()
-    };
 
     let current_crypto = room_crypto.read().await.clone();
     for conn in targets {
@@ -2406,6 +2551,7 @@ async fn remove_peer_and_broadcast(
     peer_id: PeerId,
     reason: LeaveReason,
     state: &Arc<RwLock<RoomState>>,
+    replay_filter: &Arc<RwLock<VoiceReplayFilter>>,
     emit: &Arc<dyn Fn(AppEvent) + Send + Sync>,
 ) {
     let removed = {
@@ -2413,10 +2559,12 @@ async fn remove_peer_and_broadcast(
         let peer = guard.peers.remove(&peer_id);
         let txs: Vec<mpsc::Sender<ControlMessage>> =
             guard.peers.values().map(|p| p.ctrl_tx.clone()).collect();
-        peer.map(|p| (p.info, txs))
+        peer.map(|p| (p.info, p.media_cancel, txs))
     };
 
-    if let Some((info, txs)) = removed {
+    if let Some((info, media_cancel, txs)) = removed {
+        media_cancel.cancel();
+        replay_filter.write().await.remove_sender(peer_id);
         let left_msg = ControlMessage::PeerLeft {
             peer_id,
             reason: reason.clone(),
@@ -2480,4 +2628,39 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_chat_owners_evicts_oldest_and_updates_in_place() {
+        let mut owners = BoundedChatOwners::new(3);
+        owners.insert(1, "alice".into());
+        owners.insert(2, "bob".into());
+        owners.insert(3, "carol".into());
+        assert_eq!(owners.len(), 3);
+
+        // Updating an existing ID refreshes its FIFO position without growing past cap.
+        owners.insert(1, "alice".into());
+        assert_eq!(owners.len(), 3);
+
+        // Inserting a 4th distinct ID must evict id=2 (oldest), keeping 3, 1, 4.
+        owners.insert(4, "dave".into());
+        assert_eq!(owners.len(), 3);
+        assert!(owners.get(&2).is_none());
+        assert_eq!(owners.get(&1).map(String::as_str), Some("alice"));
+        assert_eq!(owners.get(&3).map(String::as_str), Some("carol"));
+        assert_eq!(owners.get(&4).map(String::as_str), Some("dave"));
+
+        // Removing frees capacity cleanly without evicting surviving entries.
+        assert_eq!(owners.remove(&3).as_deref(), Some("carol"));
+        assert_eq!(owners.len(), 2);
+        owners.insert(5, "eve".into());
+        assert_eq!(owners.len(), 3);
+        assert!(owners.get(&1).is_some());
+        assert!(owners.get(&4).is_some());
+        assert!(owners.get(&5).is_some());
+    }
 }

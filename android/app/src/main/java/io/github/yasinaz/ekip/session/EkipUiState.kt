@@ -94,7 +94,7 @@ sealed interface ChatMessageUi {
 
 data class EkipUiState(
     val protocolVersion: Int = 7,
-    val appVersion: String = "2.0.0",
+    val appVersion: String = "2.0.1",
     val sessionState: AndroidSessionState = AndroidSessionState.Disconnected,
     val isHost: Boolean = false,
     val roomCode: String = "",

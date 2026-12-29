@@ -162,11 +162,12 @@ impl EkipAndroidEngine {
         display_name: String,
         access_mode: AndroidHostAccessMode,
         room_key_opt: Option<String>,
+        require_approval: bool,
     ) -> Result<(), EkipAndroidError> {
         let mut raw_key = room_key_opt.map(Zeroizing::new);
         let core_mode: HostAccessMode = access_mode.into();
 
-        let (require_approval, validated_key) = match core_mode {
+        let (eff_require_approval, validated_key) = match core_mode {
             HostAccessMode::Approval => {
                 if let Some(k) = raw_key.as_mut() {
                     k.zeroize();
@@ -188,7 +189,7 @@ impl EkipAndroidEngine {
                 parse_room_key(trimmed).map_err(|e| EkipAndroidError::InvalidInput {
                     reason: format!("{e}"),
                 })?;
-                (false, Some(Zeroizing::new(trimmed.to_string())))
+                (require_approval, Some(Zeroizing::new(trimmed.to_string())))
             }
         };
         drop(raw_key);
@@ -213,7 +214,7 @@ impl EkipAndroidEngine {
             relay_only: network.relay_only,
             muted,
             deafened,
-            require_approval,
+            require_approval: eff_require_approval,
             trusted_peers,
             banned_peers,
         })

@@ -60,7 +60,7 @@ class EkipSessionManager(private val appContext: Context) {
     private val _uiState = MutableStateFlow(
         EkipUiState(
             protocolVersion = engine.protocolVersion().toInt(),
-            appVersion = "2.0.0",
+            appVersion = "2.0.1",
             settings = initialSettings,
             statusBanner = engine.startupWarning()
         )
@@ -162,16 +162,15 @@ class EkipSessionManager(private val appContext: Context) {
             when (accessChoice) {
                 HostAccessChoice.APPROVAL -> {
                     activeRoomKey = null
-                    engine.hostRoom(cleanName, AndroidHostAccessMode.APPROVAL, null)
+                    engine.hostRoom(cleanName, AndroidHostAccessMode.APPROVAL, null, true)
                 }
                 HostAccessChoice.ROOM_KEY -> {
                     activeRoomKey = trimmedKey
-                    engine.hostRoom(cleanName, AndroidHostAccessMode.ROOM_KEY, trimmedKey)
+                    engine.hostRoom(cleanName, AndroidHostAccessMode.ROOM_KEY, trimmedKey, false)
                 }
                 HostAccessChoice.BOTH -> {
                     activeRoomKey = trimmedKey
-                    engine.hostRoom(cleanName, AndroidHostAccessMode.ROOM_KEY, trimmedKey)
-                    engine.setRequireApproval(true)
+                    engine.hostRoom(cleanName, AndroidHostAccessMode.ROOM_KEY, trimmedKey, true)
                 }
             }
             if (_uiState.value.settings.rememberRoomKey && trimmedKey.isNotEmpty() && accessChoice != HostAccessChoice.APPROVAL) {
@@ -394,8 +393,7 @@ class EkipSessionManager(private val appContext: Context) {
     private fun syncServiceForRoom(active: Boolean) {
         if (active && hasMicPermission()) {
             val st = _uiState.value
-            EkipCallService.start(appContext, st.muted, st.securityBadgeLabel, st.peers.size)
-            serviceStarted = true
+            serviceStarted = EkipCallService.start(appContext, st.muted, st.securityBadgeLabel, st.peers.size)
         } else if (serviceStarted) {
             EkipCallService.stop(appContext)
             serviceStarted = false
@@ -405,7 +403,9 @@ class EkipSessionManager(private val appContext: Context) {
     private fun updateServiceNotification() {
         if (!serviceStarted) return
         val st = _uiState.value
-        EkipCallService.update(appContext, st.muted, st.securityBadgeLabel, st.peers.size)
+        runCatching {
+            EkipCallService.update(appContext, st.muted, st.securityBadgeLabel, st.peers.size)
+        }
     }
 
     private fun hasMicPermission(): Boolean {

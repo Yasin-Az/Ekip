@@ -73,6 +73,8 @@ import io.github.yasinaz.ekip.R
 import io.github.yasinaz.ekip.session.EkipUiState
 import io.github.yasinaz.ekip.session.HostAccessChoice
 import io.github.yasinaz.ekip.ui.theme.LocalEkipPalette
+import io.github.yasinaz.ekip.ui.theme.ekipFilterChipColors
+import io.github.yasinaz.ekip.ui.theme.ekipSwitchColors
 import io.github.yasinaz.ekip.util.SafeUrlValidator
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +117,9 @@ fun ConnectScreen(
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = palette.accent,
         unfocusedBorderColor = palette.border,
+        focusedLabelColor = palette.accent,
+        unfocusedLabelColor = palette.textSecondary,
+        cursorColor = palette.accent,
         focusedTextColor = palette.textPrimary,
         unfocusedTextColor = palette.textPrimary,
         focusedContainerColor = palette.background,
@@ -306,7 +311,8 @@ fun ConnectScreen(
                             )
                             Switch(
                                 checked = state.settings.rememberRoomKey,
-                                onCheckedChange = onRememberRoomKeyChanged
+                                onCheckedChange = onRememberRoomKeyChanged,
+                                colors = ekipSwitchColors(palette)
                             )
                         }
 
@@ -370,9 +376,12 @@ fun ConnectScreen(
                                         }
                                     },
                                     label = { Text(mode.label, maxLines = 1) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = palette.accent.copy(alpha = 0.2f),
-                                        selectedLabelColor = palette.accent
+                                    colors = ekipFilterChipColors(palette),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = hostAccessMode == mode,
+                                        borderColor = palette.border,
+                                        selectedBorderColor = palette.accent
                                     )
                                 )
                             }

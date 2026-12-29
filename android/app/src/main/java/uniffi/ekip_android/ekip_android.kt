@@ -907,7 +907,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_ekip_android_fn_method_ekipandroidengine_generate_room_key(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_ekip_android_fn_method_ekipandroidengine_host_room(`ptr`: Long,`displayName`: RustBuffer.ByValue,`accessMode`: RustBuffer.ByValue,`roomKeyOpt`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_ekip_android_fn_method_ekipandroidengine_host_room(`ptr`: Long,`displayName`: RustBuffer.ByValue,`accessMode`: RustBuffer.ByValue,`roomKeyOpt`: RustBuffer.ByValue,`requireApproval`: Byte,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_ekip_android_fn_method_ekipandroidengine_is_mic_capture_needed(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
@@ -1111,7 +1111,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_generate_room_key() and 0xFFFF) != 9180) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_host_room() and 0xFFFF) != 12) {
+    if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_host_room() and 0xFFFF) != 29746) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ekip_android_checksum_method_ekipandroidengine_is_mic_capture_needed() and 0xFFFF) != 5784) {
@@ -1744,7 +1744,7 @@ public interface EkipAndroidEngineInterface {
     /**
      * Starts hosting a room using either Host Approval or a 256-bit Room Key (`ekipk1:...`).
      */
-    fun `hostRoom`(`displayName`: kotlin.String, `accessMode`: AndroidHostAccessMode, `roomKeyOpt`: kotlin.String?)
+    fun `hostRoom`(`displayName`: kotlin.String, `accessMode`: AndroidHostAccessMode, `roomKeyOpt`: kotlin.String?, `requireApproval`: kotlin.Boolean)
     
     /**
      * Returns `true` only when `ekip-core` actively needs microphone capture.
@@ -2130,7 +2130,7 @@ open class EkipAndroidEngine: Disposable, AutoCloseable, EkipAndroidEngineInterf
     /**
      * Starts hosting a room using either Host Approval or a 256-bit Room Key (`ekipk1:...`).
      */
-    @Throws(EkipAndroidException::class)override fun `hostRoom`(`displayName`: kotlin.String, `accessMode`: AndroidHostAccessMode, `roomKeyOpt`: kotlin.String?)
+    @Throws(EkipAndroidException::class)override fun `hostRoom`(`displayName`: kotlin.String, `accessMode`: AndroidHostAccessMode, `roomKeyOpt`: kotlin.String?, `requireApproval`: kotlin.Boolean)
         = 
     callWithHandle {
     uniffiRustCallWithError(EkipAndroidException) { _status ->
@@ -2139,7 +2139,8 @@ open class EkipAndroidEngine: Disposable, AutoCloseable, EkipAndroidEngineInterf
         
         FfiConverterString.lower(`displayName`),
         FfiConverterTypeAndroidHostAccessMode.lower(`accessMode`),
-        FfiConverterOptionalString.lower(`roomKeyOpt`),_status)
+        FfiConverterOptionalString.lower(`roomKeyOpt`),
+        FfiConverterBoolean.lower(`requireApproval`),_status)
 }
     }
     

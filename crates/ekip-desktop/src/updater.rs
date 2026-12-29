@@ -232,7 +232,17 @@ pub fn parse_semver_tag(tag: &str) -> Option<Version> {
     Version::parse(stripped).ok()
 }
 
+fn raw_path_has_encoded_dot(raw: &str) -> bool {
+    let after_scheme = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let path_and_more = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
+    let path_only = path_and_more.split(['?', '#']).next().unwrap_or("");
+    path_only.to_ascii_lowercase().contains("%2e")
+}
+
 pub fn is_allowed_update_url_str(raw: &str) -> bool {
+    if raw_path_has_encoded_dot(raw) {
+        return false;
+    }
     Url::parse(raw).is_ok_and(|u| is_allowed_update_url(&u))
 }
 
@@ -240,11 +250,17 @@ pub fn is_allowed_update_url(url: &Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }
+    if url.port().is_some_and(|p| p != 443) {
+        return false;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
     let lower_host = host.to_ascii_lowercase();
     let lower_path = url.path().to_ascii_lowercase();
+    if lower_path.contains("%2e") {
+        return false;
+    }
     if lower_host == "github.com" {
         let repo_prefix = format!("/{GITHUB_OWNER}/{GITHUB_REPO}").to_ascii_lowercase();
         return lower_path == repo_prefix || lower_path.starts_with(&format!("{repo_prefix}/"));
@@ -406,6 +422,9 @@ pub async fn check_github_releases_at(
     api_url: &str,
     current_ver: &Version,
 ) -> Result<UpdateCheckOutcome, String> {
+    if raw_path_has_encoded_dot(api_url) {
+        return Err("Refusing non-HTTPS or untrusted update check URL.".to_string());
+    }
     let parsed_url =
         Url::parse(api_url).map_err(|e| format!("Invalid GitHub API URL: {e}"))?;
     if !is_allowed_update_url(&parsed_url) {
@@ -475,8 +494,7 @@ fn build_release_info(rel: GitHubRelease, version: Version) -> ReleaseInfo {
         .assets
         .into_iter()
         .filter_map(|a| {
-            let url = Url::parse(&a.browser_download_url).ok()?;
-            if !is_allowed_update_url(&url) {
+            if !is_allowed_update_url_str(&a.browser_download_url) {
                 return None;
             }
             Some(ReleaseAssetInfo {
@@ -521,11 +539,14 @@ fn build_release_info(rel: GitHubRelease, version: Version) -> ReleaseInfo {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| rel.tag_name.clone());
 
-    let safe_html_url = Url::parse(&rel.html_url)
-        .ok()
-        .filter(is_allowed_update_url)
-        .map(|u| u.to_string())
-        .unwrap_or_else(releases_page_url);
+    let safe_html_url = if is_allowed_update_url_str(&rel.html_url) {
+        Url::parse(&rel.html_url)
+            .ok()
+            .map(|u| u.to_string())
+            .unwrap_or_else(releases_page_url)
+    } else {
+        releases_page_url()
+    };
 
     ReleaseInfo {
         tag_name: rel.tag_name,
@@ -786,6 +807,11 @@ async fn download_verify_and_apply(
             "Failed fetching checksum file (HTTP {}).",
             cs_resp.status().as_u16()
         )));
+    }
+    if !is_allowed_update_url(cs_resp.url()) {
+        return Err(DownloadApplyOutcome::Error(
+            "Checksum final URL is not on an allowed HTTPS host.".to_string(),
+        ));
     }
     let cs_bytes = read_response_capped(cs_resp, MAX_CHECKSUM_BYTES, Some(cancel))
         .await
@@ -1050,9 +1076,20 @@ mod tests {
             "https://github.com/OtherUser/OtherRepo/releases/download/v2.0.0/Ekip.exe",
             "https://github.com/Yasin-Az/EkipEvil/releases/download/v2.0.0/Ekip.exe",
             "https://api.github.com/repos/OtherUser/OtherRepo/releases",
+            "https://github.com:8443/Yasin-Az/Ekip/releases/download/v2.0.0/Ekip.exe",
+            "https://api.github.com:8080/repos/Yasin-Az/Ekip/releases",
+            "https://objects.githubusercontent.com:9443/foo.exe",
+            "https://github.com/Yasin-Az/Ekip/%2e%2e/OtherUser/OtherRepo/releases",
+            "https://api.github.com/repos/Yasin-Az/Ekip/%2E%2E/OtherUser/OtherRepo/releases",
+            "https://github.com/Yasin-Az/Ekip/releases/download/v2.0.0/%2e/Ekip.exe",
         ] {
+            assert!(!is_allowed_update_url_str(blocked), "should block str {blocked}");
             let u = Url::parse(blocked).unwrap();
-            assert!(!is_allowed_update_url(&u), "should block {blocked}");
+            // Url::parse normalizes standalone `/%2e/` before exposing `url.path()`; all other
+            // cases (ports, traversal outside repo prefix) must also fail on the parsed Url.
+            if !blocked.contains("/%2e/") {
+                assert!(!is_allowed_update_url(&u), "should block parsed {blocked}");
+            }
         }
 
         // Invalid html_url from tampered API JSON must fall back to canonical releases_page_url()
