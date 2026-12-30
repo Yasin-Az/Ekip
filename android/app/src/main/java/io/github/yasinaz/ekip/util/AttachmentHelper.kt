@@ -12,18 +12,34 @@ import android.provider.OpenableColumns
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.util.Locale
 
 /**
- * Safe attachment validation, bounded off-thread image decoding, and MediaStore savers.
+ * Safe attachment validation, disk-backed bounded session cache, off-thread image decoding,
+ * and streaming MediaStore savers.
  */
 object AttachmentHelper {
     const val MAX_IMAGE_BYTES = 8L * 1024L * 1024L
     const val MAX_FILE_BYTES = 50L * 1024L * 1024L
     const val MAX_IMAGE_DIMENSION = 4096
+    const val MAX_SESSION_CACHE_BYTES = 150L * 1024L * 1024L
+    private const val SESSION_CACHE_DIR = "ekip_session_att"
 
     // Bounded in-memory thumbnail cache so scrolling chat never blows RAM
     private val thumbnailCache = LruCache<String, Bitmap>(24)
+
+    private data class SessionFileEntry(
+        val transferId: ULong,
+        val file: File,
+        val sizeBytes: Long
+    )
+
+    private val sessionCacheLock = Any()
+    private val sessionFiles = LinkedHashMap<ULong, SessionFileEntry>(16, 0.75f, true)
+    private var sessionTotalBytes = 0L
 
     data class ReadAttachment(
         val fileName: String,
@@ -112,28 +128,82 @@ object AttachmentHelper {
     }
 
     /**
-     * Decodes a thumbnail bitmap strictly off the main thread with header-bounds safety checks.
+     * Persists a completed session attachment under `cacheDir/ekip_session_att` inside a
+     * bounded 150 MiB FIFO/LRU cache, evicting and deleting the oldest files first.
+     */
+    fun putSessionFile(context: Context, transferId: ULong, bytes: ByteArray): String? {
+        val size = bytes.size.toLong()
+        if (size <= 0L || size > MAX_SESSION_CACHE_BYTES) return null
+        val dir = File(context.cacheDir, SESSION_CACHE_DIR)
+        synchronized(sessionCacheLock) {
+            if (!dir.exists() && !dir.mkdirs()) return null
+            sessionFiles.remove(transferId)?.let { prev ->
+                sessionTotalBytes = (sessionTotalBytes - prev.sizeBytes).coerceAtLeast(0L)
+                thumbnailCache.remove("att-$transferId")
+                runCatching { prev.file.delete() }
+            }
+            val iter = sessionFiles.entries.iterator()
+            while (sessionTotalBytes + size > MAX_SESSION_CACHE_BYTES && iter.hasNext()) {
+                val oldest = iter.next().value
+                iter.remove()
+                sessionTotalBytes = (sessionTotalBytes - oldest.sizeBytes).coerceAtLeast(0L)
+                thumbnailCache.remove("att-${oldest.transferId}")
+                runCatching { oldest.file.delete() }
+            }
+            val tmpFile = File(dir, "att-$transferId.tmp")
+            val destFile = File(dir, "att-$transferId.bin")
+            val wrote = runCatching {
+                FileOutputStream(tmpFile).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+                if (destFile.exists()) {
+                    destFile.delete()
+                }
+                if (!tmpFile.renameTo(destFile)) {
+                    FileInputStream(tmpFile).use { input ->
+                        FileOutputStream(destFile).use { out -> input.copyTo(out) }
+                    }
+                    tmpFile.delete()
+                }
+                true
+            }.getOrElse {
+                runCatching { tmpFile.delete() }
+                runCatching { destFile.delete() }
+                false
+            }
+            if (!wrote) return null
+            sessionFiles[transferId] = SessionFileEntry(transferId, destFile, size)
+            sessionTotalBytes += size
+            return destFile.absolutePath
+        }
+    }
+
+    /**
+     * Decodes a thumbnail bitmap strictly off the main thread from a cached file on disk.
      */
     suspend fun decodeThumbnail(
         cacheKey: String,
-        bytes: ByteArray,
+        file: File,
         maxSidePx: Int = 720
     ): Bitmap? = withContext(Dispatchers.Default) {
         thumbnailCache.get(cacheKey)?.let { return@withContext it }
-        val bmp = decodeBoundedBitmap(bytes, maxSidePx) ?: return@withContext null
+        val bmp = decodeBoundedBitmap(file, maxSidePx) ?: return@withContext null
         thumbnailCache.put(cacheKey, bmp)
         bmp
     }
 
-    suspend fun decodeFullImage(bytes: ByteArray, maxSidePx: Int = 2048): Bitmap? =
+    suspend fun decodeFullImage(file: File, maxSidePx: Int = 2048): Bitmap? =
         withContext(Dispatchers.Default) {
-            decodeBoundedBitmap(bytes, maxSidePx)
+            decodeBoundedBitmap(file, maxSidePx)
         }
 
-    private fun decodeBoundedBitmap(bytes: ByteArray, maxSidePx: Int): Bitmap? {
-        if (bytes.isEmpty() || bytes.size.toLong() > MAX_IMAGE_BYTES) return null
+    private fun decodeBoundedBitmap(file: File, maxSidePx: Int): Bitmap? {
+        if (!file.isFile) return null
+        val len = file.length()
+        if (len <= 0L || len > MAX_IMAGE_BYTES) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w <= 0 || h <= 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION) {
@@ -147,15 +217,16 @@ object AttachmentHelper {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
+        return runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
     }
 
     suspend fun saveImageToGallery(
         context: Context,
         fileName: String,
         mimeType: String,
-        bytes: ByteArray
+        file: File
     ): Boolean = withContext(Dispatchers.IO) {
+        if (!file.isFile) return@withContext false
         runCatching {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -168,11 +239,22 @@ object AttachmentHelper {
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return@runCatching false
-            val wrote = resolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+            val wrote = runCatching {
+                FileInputStream(file).use { input ->
+                    resolver.openOutputStream(uri)?.use { out ->
+                        input.copyTo(out)
+                        true
+                    } ?: false
+                }
+            }.getOrDefault(false)
+            if (wrote) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+            } else {
+                runCatching { resolver.delete(uri, null, null) }
             }
             wrote
         }.getOrDefault(false)
@@ -182,9 +264,9 @@ object AttachmentHelper {
         context: Context,
         fileName: String,
         mimeType: String,
-        bytes: ByteArray
+        file: File
     ): Boolean = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !file.isFile) return@withContext false
         runCatching {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -195,12 +277,35 @@ object AttachmentHelper {
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: return@runCatching false
-            val wrote = resolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            val wrote = runCatching {
+                FileInputStream(file).use { input ->
+                    resolver.openOutputStream(uri)?.use { out ->
+                        input.copyTo(out)
+                        true
+                    } ?: false
+                }
+            }.getOrDefault(false)
+            if (wrote) {
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } else {
+                runCatching { resolver.delete(uri, null, null) }
+            }
             wrote
         }.getOrDefault(false)
+    }
+
+    fun clearSessionCache(context: Context) {
+        thumbnailCache.evictAll()
+        val dir = File(context.cacheDir, SESSION_CACHE_DIR)
+        synchronized(sessionCacheLock) {
+            sessionFiles.clear()
+            sessionTotalBytes = 0L
+            dir.listFiles()?.forEach { f ->
+                runCatching { f.delete() }
+            }
+        }
     }
 
     fun clearCache() {

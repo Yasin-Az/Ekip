@@ -40,10 +40,10 @@ if (-not $SkipGradleBuild) {
         Join-Path $RepoRoot "android\app\build\outputs\apk\debug"
     }
     $Apk = Get-ChildItem -File -Path $ApkDir -Filter "*.apk" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne "Ekip-v2.0.1-arm64.apk" } |
+        Where-Object { $_.Name -ne "Ekip-v2.0.2-arm64.apk" } |
         Select-Object -First 1
     if ($Apk) {
-        $FinalApk = Join-Path $ApkDir "Ekip-v2.0.1-arm64.apk"
+        $FinalApk = Join-Path $ApkDir "Ekip-v2.0.2-arm64.apk"
         Copy-Item -Force $Apk.FullName $FinalApk
         $MiB = [math]::Round((Get-Item $FinalApk).Length / 1MB, 2)
         $Hash = (Get-FileHash -Algorithm SHA256 -Path $FinalApk).Hash

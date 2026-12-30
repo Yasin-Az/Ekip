@@ -1948,7 +1948,11 @@ fn render_chat_message_card_with_rect(
                                         egui::Label::new(
                                             RichText::new(url)
                                                 .size(13.0)
-                                                .color(t.accent_text)
+                                                .color(if is_self && t.is_light {
+                                                    body_fg
+                                                } else {
+                                                    t.accent_text
+                                                })
                                                 .underline(),
                                         )
                                         .sense(Sense::click()),

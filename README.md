@@ -8,7 +8,7 @@
 
 A lightweight, serverless P2P voice & text chat app for **Windows** and **Android** — built to be fast, private, and completely account-free.
 
-I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. Run a single portable `Ekip.exe` on Windows or install `Ekip-v2.0.1-arm64.apk` on Android, start a room, share your `EkipID` (or QR code), and talk across platforms over `Protocol v7`. No accounts, no cloud database, no setup.
+I built Ekip because most voice apps require accounts and central servers, sit heavy in RAM while gaming, or get cluttered with features nobody in a small group actually needs. Run a single portable `Ekip.exe` on Windows or install `Ekip-v2.0.2-arm64.apk` on Android, start a room, share your `EkipID` (or QR code), and talk across platforms over `Protocol v7`. No accounts, no cloud database, no setup.
 
 ---
 
@@ -27,7 +27,7 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Two Clean Access Modes (No Weak Passwords):**
   - **Host Approval (Default):** Joining peers wait outside with zero encryption keys, chat history, or audio until the host explicitly accepts them.
   - **256-Bit Out-of-Band Room Key (PSK) (`ekipk1:...`):** Generated purely from the OS CSPRNG and **never transmitted over the network**. Mixed WireGuard-style into session key derivation and Safety Codes alongside `X25519 + ML-KEM-768`, with explicit Host-to-Client key confirmation in `JoinAccept`, fail-closed downgrade prevention on the client, and a privacy-preserving **`Copy Key`** button in the room header that never exposes key text on screen.
-- **Continuous Forward Secrecy & Replay Protection:** Active rooms automatically rotate session keys every 10 minutes (with a 5-second prior-voice grace TTL; kick/ban drops the previous voice epoch immediately). Incoming voice datagrams enforce a 128-bit sliding replay window (pruned on peer disconnect), and file transfers use fresh random 16-byte per-transfer nonces with strict EOF validation.
+- **Continuous Forward Secrecy & Replay Protection:** Active rooms automatically rotate session keys every 10 minutes (with a 5-second prior-voice grace TTL; kick/ban drops the previous voice epoch immediately). Incoming voice datagrams enforce a 128-bit sliding replay window (pruned on peer disconnect), and file transfers use fresh random 16-byte per-transfer nonces with strict EOF validation and stream-open/write timeouts.
 - **Traffic Masking & IP Privacy (Optional):**
   - **Traffic Masking (Constant-Rate):** Locks Opus to CBR, pads voice payloads to fixed buckets, emits encrypted dummy cover packets at 50 Hz during silence/mute, and hides talkspurt/dummy flags inside the encrypted payload. Chat messages are always padded to 256-byte multiples.
   - **Hide IP (Relay-Only):** Disables direct IP/UDP transports and strips direct addresses from control frames so your IP is hidden from the Host and peers.
@@ -42,33 +42,33 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 - **Desktop Polish & Persian/RTL Support:** Custom taskbar-friendly borderless window, `Segoe UI Semibold` typography, crisp vector icons, 4 themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`), drag-and-drop / `Ctrl+V` encrypted image & file sharing, safe clickable `http(s)://` links in chat, non-intrusive taskbar flash alerts for background messages/knocks, and cached Persian/RTL text shaping.
 - **Verified In-App Updates:** Built-in **Check for Updates** backed by GitHub Releases with **fail-closed `SHA-256` verification** against `SHA256SUMS.txt`, atomic self-replacement on Windows, repo-pinned URLs, and monorepo-aware release filtering (automatically skips non-Windows/mobile-only releases).
 
-### Android Client (`v2.0.1`)
+### Android Client (`v2.0.2`)
 - **Native Jetpack Compose Material 3 UI:** Built directly on top of `crates/ekip-core` via UniFFI (`crates/ekip-android` / `libekip_android.so`), sharing **100% `Protocol v7` wire compatibility** with Windows and all 4 authentic Ekip themes (`Nordic Frost`, `Midnight Violet`, `Pure Black`, `Daylight`).
-- **Low-Latency Voice & Foreground Calls:** Uses Android's `VOICE_COMMUNICATION` capture path with hardware Acoustic Echo Cancellation (AEC), zero-boxing 48 kHz PCM16-LE ring buffers, strict on-demand microphone capture, and an Android 14+ compliant Foreground Call Service for locked-screen calls with Mute/Disconnect notification actions.
-- **Android Keystore Secret Storage:** Implements `SecretStore` using `AndroidKeyStore` (`AES/GCM/NoPadding`, non-exportable 256-bit key, hardware-backed via TEE/StrongBox where supported by the device) with cloud and device-to-device (D2D) backup exclusion so plaintext identity keys and remembered Room Keys are never written to disk.
+- **Low-Latency Voice & Foreground Calls:** Uses Android's `VOICE_COMMUNICATION` capture path with hardware Acoustic Echo Cancellation (AEC), zero-boxing 48 kHz PCM16-LE ring buffers, strict on-demand microphone capture, automatic audio recovery on Bluetooth/device disconnects, and an Android 14+ compliant Foreground Call Service for locked-screen calls with Mute/Disconnect notification actions.
+- **Android Keystore Secret Storage & Persistent Preferences:** Implements `SecretStore` using `AndroidKeyStore` (`AES/GCM/NoPadding`, non-exportable 256-bit key, hardware-backed via TEE/StrongBox where supported by the device) with cloud and device-to-device (D2D) backup exclusion so plaintext identity keys and remembered Room Keys are never written to disk. Trusted/banned peer lists and per-peer audio settings persist cleanly across app restarts.
 - **Default-Safe QR Scanner & Generator:** Pure open-source CameraX + ZXing QR scanner (zero Google Play Services / ML Kit) supporting `ekip1:...`, `ekipk1:...`, and opt-in combined `ekip1:...#ekipk1:...` invites. Both Desktop and Android QR modals default to **`EkipID Only`** and require explicit opt-in (with streaming warning and auto-reset on close) to include a Room Key.
-- **Live Chat, Speakers Strip & Encrypted Attachments:** Compact live speaker avatar strip inside Chat, native Persian/RTL BiDi support, safe clickable `http(s)://` links, bounded off-thread image decoding with pinch-to-zoom preview, and Gallery/Downloads saving.
+- **Live Chat, Speakers Strip & Disk-Backed Attachments:** Compact live speaker avatar strip inside Chat, native Persian/RTL BiDi support, safe clickable `http(s)://` links, bounded disk-backed session attachment cache (150 MiB cap, cleared on disconnect) with off-thread image decoding, pinch-to-zoom preview, and Gallery/Downloads saving.
 
 ---
 
-## Engineering & Optimization Snapshot (`v2.0.1`)
+## Engineering & Optimization Snapshot (`v2.0.2`)
 
 | Area | Optimization | Outcome |
 | :--- | :--- | :--- |
-| **Workspace Architecture** | **`crates/ekip-core`** (platform-agnostic engine, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + **`crates/ekip-desktop`** + **`crates/ekip-android`** (UniFFI bridge) | Single core powers both **Windows** (`Ekip.exe`) and **Android (`arm64-v8a`)** (`Ekip-v2.0.1-arm64.apk`) with zero GUI/OS deps in core |
+| **Workspace Architecture** | **`crates/ekip-core`** (platform-agnostic engine, `SecretStore`, `AudioDeviceBackend`, pure-Rust QR & image header validation) + **`crates/ekip-desktop`** + **`crates/ekip-android`** (UniFFI bridge) | Single core powers both **Windows** (`Ekip.exe`) and **Android (`arm64-v8a`)** (`Ekip-v2.0.2-arm64.apk`) with zero GUI/OS deps in core |
 | **Post-Quantum Crypto** | Always-on `X25519 + ML-KEM-768` (`Protocol v7`) + optional 256-bit out-of-band PSK + Host key confirmation + 10-min auto-rekey + random file nonces | Hardened via independent code & security review |
-| **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
+| **Voice Resilience & Privacy** | Opus In-Band FEC recovery on packet loss, DTX in standard mode, Android audio device auto-recovery, optional CBR + fixed-bucket Traffic Masking & 256-byte chat padding | Smooth audio over lossy networks & optional constant-rate traffic protection |
 | **Audio DSP Hot Path** | Steady-pan & center fast-paths in `PeerSpatialProcessor`, zero-copy `VoiceDatagram::decode_bytes`, reused 20 ms buffers, lock-free playback ring buffers | **~960× fewer trig calls** in steady spatial playback & zero per-packet decode copies |
 | **Idle & Background CPU** | On-demand mic capture, gated meter repaints, zero-allocation cached-VK hotkey polling, lock-free silent playback ticks | Near-zero idle CPU/GPU & mic closed on login |
-| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, DPAPI Windows fallback, `zeroize` cleanup | Verified across **106 offline unit & integration tests** (Rust: **98**, Kotlin: **8**; 1 live-network test ignored) |
-| **Memory Bounds** | Bounded `chat_owners` FIFO map (4096 entries), bounded caches for RTL text shaping (256), Desktop textures (32), and Android thumbnails (24), plus off-thread `inJustDecodeBounds` decoding | Stable RAM/VRAM & stutter-free UI across long sessions |
+| **Security & Reliability** | Fallible OS CSPRNG error propagation, monotonic `audio_seq` overflow guard, AEAD-bound Whisper routing, DPAPI Windows fallback, `zeroize` cleanup | Verified across **112 offline unit & integration tests** (Rust: **98**, Kotlin: **14**; 1 live-network test ignored) |
+| **Memory Bounds** | Bounded `chat_owners` FIFO map (4096 entries), 150 MiB disk-backed Android session attachment cache, 500-message Android chat cap, bounded RTL/texture/thumbnail caches | Stable RAM/VRAM & stutter-free UI across long sessions |
 
 ---
 
 ## Tech Stack
 
 - **Core & Desktop:** Rust (Edition 2021), `egui` / `eframe` (`glow`), `iroh`, `ring`, `ml-kem`, `blake3`, `zeroize`, `audiopus`, `nnnoiseless`, `cpal`, `rubato`, `ringbuf`
-- **Android (`v2.0.1`):** Kotlin, Jetpack Compose (Material 3), UniFFI (`0.33`), CameraX + ZXing (`core`), Android Keystore (`AES/GCM`), `AudioRecord` / `AudioTrack`
+- **Android (`v2.0.2`):** Kotlin, Jetpack Compose (Material 3), UniFFI (`0.33`), CameraX + ZXing (`core`), Android Keystore (`AES/GCM`), `AudioRecord` / `AudioTrack`
 
 ---
 
@@ -77,7 +77,7 @@ I built Ekip because most voice apps require accounts and central servers, sit h
 1. Open the [**Latest Release**](https://github.com/Yasin-Az/Ekip/releases/latest) page.
 2. Download the artifact for your platform from **Assets**:
    - **Windows:** `Ekip.exe` — run directly, no installation required.
-   - **Android (`arm64-v8a`, Android 8.0+):** `Ekip-v2.0.1-arm64.apk` — tap to sideload/install.
+   - **Android (`arm64-v8a`, Android 8.0+):** `Ekip-v2.0.2-arm64.apk` — tap to sideload/install.
 3. Verify your download against `SHA256SUMS.txt` included in every release.
 
 > **Note on Windows SmartScreen & Android Play Protect:** Because Ekip is an independent open-source project without paid code-signing certificates, Windows may show *"Windows protected your PC"* on first launch and Android may show a sideloading / Play Protect prompt. You can verify both files against `SHA256SUMS.txt` in every release, or build directly from source below.

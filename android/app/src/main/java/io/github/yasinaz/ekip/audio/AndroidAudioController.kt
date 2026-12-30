@@ -17,6 +17,8 @@ import android.util.Log
 import io.github.yasinaz.ekip.session.AudioOutputRoute
 import uniffi.ekip_android.EkipAndroidEngine
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Low-latency, zero-boxing 48 kHz PCM16-LE audio controller bridging Android's
@@ -32,9 +34,22 @@ class AndroidAudioController(
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
     private val lock = Any()
-    private val captureRunning = AtomicBoolean(false)
-    private val playbackRunning = AtomicBoolean(false)
+    private val captureRecoveryGen = AtomicLong(0L)
+    private val playbackRecoveryGen = AtomicLong(0L)
+    private val captureRetryCount = AtomicInteger(0)
+    private val playbackRetryCount = AtomicInteger(0)
 
+    @Volatile
+    private var desiredCapture: Boolean = false
+
+    @Volatile
+    private var desiredPlayback: Boolean = false
+
+    @Volatile
+    private var hasMicPermissionCached: Boolean = false
+
+    private var captureSessionActive: AtomicBoolean? = null
+    private var playbackSessionActive: AtomicBoolean? = null
     private var captureThread: Thread? = null
     private var playbackThread: Thread? = null
     private var audioRecord: AudioRecord? = null
@@ -70,8 +85,16 @@ class AndroidAudioController(
             if (active) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 applyOutputRouteLocked(currentRoute)
+                desiredPlayback = true
+                playbackRetryCount.set(0)
                 startPlaybackLocked()
             } else {
+                desiredCapture = false
+                desiredPlayback = false
+                captureRecoveryGen.incrementAndGet()
+                playbackRecoveryGen.incrementAndGet()
+                captureRetryCount.set(0)
+                playbackRetryCount.set(0)
                 stopCaptureLocked()
                 stopPlaybackLocked()
                 restoreAudioModeLocked()
@@ -103,12 +126,27 @@ class AndroidAudioController(
      */
     fun syncMicCapture(needed: Boolean, hasMicPermission: Boolean) {
         synchronized(lock) {
+            hasMicPermissionCached = hasMicPermission
             if (needed && hasMicPermission) {
-                startPlaybackLocked()
-                startCaptureLocked()
+                desiredPlayback = true
+                desiredCapture = true
+                if (playbackSessionActive?.get() != true) {
+                    playbackRetryCount.set(0)
+                    startPlaybackLocked()
+                }
+                if (captureSessionActive?.get() != true) {
+                    captureRetryCount.set(0)
+                    startCaptureLocked()
+                }
             } else {
+                desiredCapture = false
+                captureRecoveryGen.incrementAndGet()
+                captureRetryCount.set(0)
                 stopCaptureLocked()
                 if (!inCallAudioMode) {
+                    desiredPlayback = false
+                    playbackRecoveryGen.incrementAndGet()
+                    playbackRetryCount.set(0)
                     stopPlaybackLocked()
                 }
             }
@@ -118,6 +156,12 @@ class AndroidAudioController(
     fun stopAll() {
         synchronized(lock) {
             inCallAudioMode = false
+            desiredCapture = false
+            desiredPlayback = false
+            captureRecoveryGen.incrementAndGet()
+            playbackRecoveryGen.incrementAndGet()
+            captureRetryCount.set(0)
+            playbackRetryCount.set(0)
             stopCaptureLocked()
             stopPlaybackLocked()
             restoreAudioModeLocked()
@@ -126,7 +170,7 @@ class AndroidAudioController(
 
     @SuppressLint("MissingPermission")
     private fun startCaptureLocked() {
-        if (captureRunning.get()) return
+        if (captureSessionActive?.get() == true) return
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
@@ -165,24 +209,32 @@ class AndroidAudioController(
         } else null
 
         val releaseLock = Any()
+        val sessionFlag = AtomicBoolean(true)
+        val sessionGen = captureRecoveryGen.incrementAndGet()
         var released = false
         echoCanceler = localAec
         noiseSuppressor = localNs
         audioRecord = record
         captureReleaseLock = releaseLock
-        captureRunning.set(true)
+        captureSessionActive = sessionFlag
         record.startRecording()
 
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val pcmBuffer = ByteArray(CAPTURE_FRAME_BYTES)
             var consecutiveErrors = 0
+            var failedDueToError = false
+            var retryResetDone = false
             try {
-                while (captureRunning.get()) {
+                while (sessionFlag.get()) {
                     val read = record.read(pcmBuffer, 0, pcmBuffer.size, AudioRecord.READ_BLOCKING)
                     when {
                         read > 0 -> {
                             consecutiveErrors = 0
+                            if (!retryResetDone && captureRecoveryGen.get() == sessionGen) {
+                                captureRetryCount.set(0)
+                                retryResetDone = true
+                            }
                             if (read == pcmBuffer.size) {
                                 engine.pushCapturePcm16Le(pcmBuffer)
                             } else {
@@ -191,14 +243,16 @@ class AndroidAudioController(
                         }
                         read == AudioRecord.ERROR_DEAD_OBJECT || read == AudioRecord.ERROR_INVALID_OPERATION -> {
                             Log.w(TAG, "AudioRecord fatal read error=$read; stopping capture loop")
-                            captureRunning.set(false)
+                            failedDueToError = true
+                            sessionFlag.set(false)
                             break
                         }
                         else -> {
                             consecutiveErrors++
                             if (consecutiveErrors >= MAX_CONSECUTIVE_AUDIO_ERRORS) {
                                 Log.w(TAG, "AudioRecord repeated read error/empty=$read; stopping capture loop")
-                                captureRunning.set(false)
+                                failedDueToError = true
+                                sessionFlag.set(false)
                                 break
                             }
                             try {
@@ -219,6 +273,9 @@ class AndroidAudioController(
                         runCatching { record.release() }
                     }
                 }
+                if (failedDueToError) {
+                    scheduleCaptureRecovery(sessionGen, sessionFlag)
+                }
             }
         }, "ekip-android-capture").apply {
             isDaemon = true
@@ -227,7 +284,8 @@ class AndroidAudioController(
     }
 
     private fun stopCaptureLocked() {
-        captureRunning.set(false)
+        captureSessionActive?.set(false)
+        captureSessionActive = null
         val record = audioRecord
         val releaseLock = captureReleaseLock
         val t = captureThread
@@ -250,8 +308,45 @@ class AndroidAudioController(
         }
     }
 
+    private fun scheduleCaptureRecovery(expectedGen: Long, failedFlag: AtomicBoolean) {
+        if (!desiredCapture || !hasMicPermissionCached || captureRecoveryGen.get() != expectedGen) {
+            return
+        }
+        val attempt = captureRetryCount.getAndIncrement()
+        if (attempt >= RECOVERY_BACKOFF_MS.size) {
+            Log.w(TAG, "AudioRecord recovery exhausted after ${RECOVERY_BACKOFF_MS.size} attempts")
+            return
+        }
+        val delayMs = RECOVERY_BACKOFF_MS[attempt]
+        Log.i(TAG, "Scheduling AudioRecord recovery attempt ${attempt + 1} in ${delayMs}ms")
+        Thread({
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            synchronized(lock) {
+                if (!desiredCapture || !hasMicPermissionCached || captureRecoveryGen.get() != expectedGen) {
+                    return@Thread
+                }
+                if (captureSessionActive === failedFlag) {
+                    captureSessionActive = null
+                    audioRecord = null
+                    captureReleaseLock = null
+                    echoCanceler = null
+                    noiseSuppressor = null
+                    captureThread = null
+                }
+                startCaptureLocked()
+            }
+        }, "ekip-capture-recovery").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun startPlaybackLocked() {
-        if (playbackRunning.get()) return
+        if (playbackSessionActive?.get() == true) return
         val minBuf = AudioTrack.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_OUT_STEREO,
@@ -287,18 +382,22 @@ class AndroidAudioController(
         }
 
         val releaseLock = Any()
+        val sessionFlag = AtomicBoolean(true)
+        val sessionGen = playbackRecoveryGen.incrementAndGet()
         var released = false
         audioTrack = track
         playbackReleaseLock = releaseLock
-        playbackRunning.set(true)
+        playbackSessionActive = sessionFlag
         track.play()
 
         playbackThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val silence = ByteArray(PLAYBACK_FRAME_BYTES)
             var consecutiveErrors = 0
+            var failedDueToError = false
+            var retryResetDone = false
             try {
-                while (playbackRunning.get()) {
+                while (sessionFlag.get()) {
                     val frame = runCatching {
                         engine.pullPlaybackPcm16Le(FRAME_SAMPLES.toUInt())
                     }.getOrDefault(silence)
@@ -312,17 +411,25 @@ class AndroidAudioController(
                     }
                     val written = track.write(frame, 0, frame.size, AudioTrack.WRITE_BLOCKING)
                     when {
-                        written > 0 -> consecutiveErrors = 0
+                        written > 0 -> {
+                            consecutiveErrors = 0
+                            if (!retryResetDone && playbackRecoveryGen.get() == sessionGen) {
+                                playbackRetryCount.set(0)
+                                retryResetDone = true
+                            }
+                        }
                         written == AudioTrack.ERROR_DEAD_OBJECT || written == AudioTrack.ERROR_INVALID_OPERATION -> {
                             Log.w(TAG, "AudioTrack fatal write error=$written; stopping playback loop")
-                            playbackRunning.set(false)
+                            failedDueToError = true
+                            sessionFlag.set(false)
                             break
                         }
                         else -> {
                             consecutiveErrors++
                             if (consecutiveErrors >= MAX_CONSECUTIVE_AUDIO_ERRORS) {
                                 Log.w(TAG, "AudioTrack repeated write error/empty=$written; stopping playback loop")
-                                playbackRunning.set(false)
+                                failedDueToError = true
+                                sessionFlag.set(false)
                                 break
                             }
                             try {
@@ -343,6 +450,9 @@ class AndroidAudioController(
                         runCatching { track.release() }
                     }
                 }
+                if (failedDueToError) {
+                    schedulePlaybackRecovery(sessionGen, sessionFlag)
+                }
             }
         }, "ekip-android-playback").apply {
             isDaemon = true
@@ -351,7 +461,8 @@ class AndroidAudioController(
     }
 
     private fun stopPlaybackLocked() {
-        playbackRunning.set(false)
+        playbackSessionActive?.set(false)
+        playbackSessionActive = null
         val track = audioTrack
         val releaseLock = playbackReleaseLock
         val t = playbackThread
@@ -371,6 +482,41 @@ class AndroidAudioController(
             if (t.isAlive) {
                 Log.w(TAG, "Playback thread still stopping after 500ms; deferring AudioTrack release to thread exit")
             }
+        }
+    }
+
+    private fun schedulePlaybackRecovery(expectedGen: Long, failedFlag: AtomicBoolean) {
+        if (!desiredPlayback || playbackRecoveryGen.get() != expectedGen) {
+            return
+        }
+        val attempt = playbackRetryCount.getAndIncrement()
+        if (attempt >= RECOVERY_BACKOFF_MS.size) {
+            Log.w(TAG, "AudioTrack recovery exhausted after ${RECOVERY_BACKOFF_MS.size} attempts")
+            return
+        }
+        val delayMs = RECOVERY_BACKOFF_MS[attempt]
+        Log.i(TAG, "Scheduling AudioTrack recovery attempt ${attempt + 1} in ${delayMs}ms")
+        Thread({
+            try {
+                Thread.sleep(delayMs)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            synchronized(lock) {
+                if (!desiredPlayback || playbackRecoveryGen.get() != expectedGen) {
+                    return@Thread
+                }
+                if (playbackSessionActive === failedFlag) {
+                    playbackSessionActive = null
+                    audioTrack = null
+                    playbackReleaseLock = null
+                    playbackThread = null
+                }
+                startPlaybackLocked()
+            }
+        }, "ekip-playback-recovery").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -435,6 +581,7 @@ class AndroidAudioController(
         private const val TAG = "AndroidAudioController"
         private const val AUDIO_ERROR_BACKOFF_MS = 15L
         private const val MAX_CONSECUTIVE_AUDIO_ERRORS = 25
+        private val RECOVERY_BACKOFF_MS = longArrayOf(250L, 500L, 1000L, 1500L, 2000L)
         const val SAMPLE_RATE_HZ = 48_000
         const val FRAME_SAMPLES = 960 // 20 ms at 48 kHz
         const val CAPTURE_FRAME_BYTES = FRAME_SAMPLES * 2 // mono PCM16

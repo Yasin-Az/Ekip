@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
+import io.github.yasinaz.ekip.BuildConfig
 import io.github.yasinaz.ekip.audio.AndroidAudioController
 import io.github.yasinaz.ekip.data.AppPreferences
 import io.github.yasinaz.ekip.data.KeystoreSecretStore
@@ -32,6 +33,7 @@ import uniffi.ekip_android.AndroidHostAccessMode
 import uniffi.ekip_android.AndroidKnockDecision
 import uniffi.ekip_android.AndroidNetworkConfig
 import uniffi.ekip_android.AndroidNoiseSuppressionMode
+import uniffi.ekip_android.AndroidPeerAudioPref
 import uniffi.ekip_android.AndroidSessionState
 import uniffi.ekip_android.AndroidSpatialAudioMode
 import uniffi.ekip_android.AndroidVoiceMode
@@ -49,9 +51,21 @@ class EkipSessionManager(private val appContext: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val initialSettings = prefs.load()
+    private val initialTrustedPeers = prefs.loadTrustedPeers()
+    private val initialBannedPeers = prefs.loadBannedPeers()
+    private val peerPrefsLock = Any()
+
+    @Volatile
+    private var savedPeerPrefs: Map<String, AndroidPeerAudioPref> = prefs.loadPeerPrefs()
+
     private val engine: EkipAndroidEngine = EkipAndroidEngine(
         secretStore = secretStore,
-        initialConfig = buildEngineConfig(initialSettings)
+        initialConfig = buildEngineConfig(
+            initialSettings,
+            initialTrustedPeers,
+            initialBannedPeers,
+            savedPeerPrefs
+        )
     )
     private val audioController = AndroidAudioController(appContext, engine).apply {
         setQuietMicBoost(initialSettings.quietMicBoost)
@@ -60,7 +74,9 @@ class EkipSessionManager(private val appContext: Context) {
     private val _uiState = MutableStateFlow(
         EkipUiState(
             protocolVersion = engine.protocolVersion().toInt(),
-            appVersion = "2.0.1",
+            appVersion = BuildConfig.VERSION_NAME,
+            trustedPeers = initialTrustedPeers,
+            bannedPeers = initialBannedPeers,
             settings = initialSettings,
             statusBanner = engine.startupWarning()
         )
@@ -72,9 +88,12 @@ class EkipSessionManager(private val appContext: Context) {
     private var activeRoomKey: String? = null
 
     private var eventLoopJob: Job? = null
+
+    @Volatile
     private var serviceStarted = false
 
     init {
+        AttachmentHelper.clearSessionCache(appContext)
         eventLoopJob = scope.launch {
             while (isActive) {
                 val events = runCatching { engine.waitForEvents(500u) }.getOrDefault(emptyList())
@@ -212,7 +231,7 @@ class EkipSessionManager(private val appContext: Context) {
 
     fun disconnect() {
         activeRoomKey = null
-        AttachmentHelper.clearCache()
+        AttachmentHelper.clearSessionCache(appContext)
         engine.setMicTest(false)
         engine.setMicMeterActive(false)
         engine.disconnect()
@@ -252,6 +271,7 @@ class EkipSessionManager(private val appContext: Context) {
         _uiState.update { st ->
             st.copy(peers = st.peers.map { if (it.peerId == peerId) it.copy(volumePct = clamped) else it })
         }
+        updatePeerPref(peerId) { it.copy(volumePct = clamped.toUShort()) }
     }
 
     fun setPeerMuted(peerId: UShort, muted: Boolean) {
@@ -259,6 +279,7 @@ class EkipSessionManager(private val appContext: Context) {
         _uiState.update { st ->
             st.copy(peers = st.peers.map { if (it.peerId == peerId) it.copy(localMuted = muted) else it })
         }
+        updatePeerPref(peerId) { it.copy(localMuted = muted) }
     }
 
     fun setPeerRxEnhance(peerId: UShort, enhanced: Boolean) {
@@ -266,6 +287,28 @@ class EkipSessionManager(private val appContext: Context) {
         _uiState.update { st ->
             st.copy(peers = st.peers.map { if (it.peerId == peerId) it.copy(rxEnhanced = enhanced) else it })
         }
+        updatePeerPref(peerId) { it.copy(enhanced = enhanced) }
+    }
+
+    private fun updatePeerPref(
+        peerId: UShort,
+        transform: (AndroidPeerAudioPref) -> AndroidPeerAudioPref
+    ) {
+        val peer = _uiState.value.peers.firstOrNull { it.peerId == peerId } ?: return
+        if (peer.endpointId.isEmpty()) return
+        val snapshot = synchronized(peerPrefsLock) {
+            val prev = savedPeerPrefs[peer.endpointId] ?: AndroidPeerAudioPref(
+                volumePct = peer.volumePct.coerceIn(0, 200).toUShort(),
+                localMuted = peer.localMuted,
+                enhanced = peer.rxEnhanced
+            )
+            val next = savedPeerPrefs.toMutableMap().apply {
+                put(peer.endpointId, transform(prev))
+            }.toMap()
+            savedPeerPrefs = next
+            next
+        }
+        prefs.savePeerPrefs(snapshot)
     }
 
     fun setWhisperTarget(peerId: UShort?, active: Boolean) {
@@ -349,17 +392,33 @@ class EkipSessionManager(private val appContext: Context) {
     fun shutdown() {
         eventLoopJob?.cancel()
         audioController.stopAll()
+        AttachmentHelper.clearSessionCache(appContext)
         syncServiceForRoom(active = false)
         engine.shutdown()
         scope.cancel()
     }
 
     private fun handleEvent(event: AndroidEvent) {
-        val prevState = _uiState.value
-        val nextState = reduceEkipEvent(prevState, event)
-        _uiState.value = nextState
+        val cachedPath = if (event is AndroidEvent.AttachmentCompleted) {
+            AttachmentHelper.putSessionFile(appContext, event.transferId, event.bytes)
+        } else {
+            null
+        }
+        val prefsSnapshot = savedPeerPrefs
+        _uiState.update { prevState ->
+            reduceEkipEvent(
+                state = prevState,
+                event = event,
+                resolvedAttachmentPath = cachedPath,
+                savedPeerPrefs = prefsSnapshot
+            )
+        }
 
         when (event) {
+            is AndroidEvent.AccessListsUpdated -> {
+                prefs.saveTrustedPeers(event.trustedPeers)
+                prefs.saveBannedPeers(event.bannedPeers)
+            }
             is AndroidEvent.MicCaptureNeededChanged -> {
                 audioController.syncMicCapture(
                     needed = event.needed,
@@ -369,6 +428,7 @@ class EkipSessionManager(private val appContext: Context) {
             is AndroidEvent.SessionChanged -> {
                 if (event.state is AndroidSessionState.Disconnected) {
                     activeRoomKey = null
+                    AttachmentHelper.clearSessionCache(appContext)
                     audioController.stopAll()
                     syncServiceForRoom(active = false)
                 } else {
@@ -437,11 +497,16 @@ class EkipSessionManager(private val appContext: Context) {
         spatialMode = s.spatialMode
     )
 
-    private fun buildEngineConfig(s: NonSecretSettings) = AndroidEngineConfig(
+    private fun buildEngineConfig(
+        s: NonSecretSettings,
+        trustedPeers: List<uniffi.ekip_android.AndroidTrustedPeer>,
+        bannedPeers: List<uniffi.ekip_android.AndroidBannedPeer>,
+        peerPrefs: Map<String, AndroidPeerAudioPref>
+    ) = AndroidEngineConfig(
         audio = buildAudioConfig(s),
         network = buildNetworkConfig(s),
-        trustedPeers = emptyList(),
-        bannedPeers = emptyList(),
-        peerPrefs = emptyMap()
+        trustedPeers = trustedPeers,
+        bannedPeers = bannedPeers,
+        peerPrefs = peerPrefs
     )
 }

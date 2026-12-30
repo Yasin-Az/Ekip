@@ -123,7 +123,7 @@ mod tests {
         .expect("start client engine");
 
         assert_eq!(host.protocol_version(), 7);
-        assert_eq!(host.core_version(), "2.0.1");
+        assert_eq!(host.core_version(), "2.0.2");
         assert!(host_secrets.identity.lock().unwrap().is_some());
         assert_ne!(host.local_node_id(), client.local_node_id());
 

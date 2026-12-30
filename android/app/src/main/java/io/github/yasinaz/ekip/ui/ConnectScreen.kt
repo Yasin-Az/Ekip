@@ -99,7 +99,7 @@ fun ConnectScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var displayName by rememberSaveable { mutableStateOf(state.settings.displayName) }
     var ekipId by rememberSaveable { mutableStateOf(state.settings.recentEkipIds.firstOrNull().orEmpty()) }
-    var joinRoomKey by rememberSaveable { mutableStateOf(initialRoomKey) }
+    var joinRoomKey by remember { mutableStateOf(initialRoomKey) }
     var showJoinKey by rememberSaveable { mutableStateOf(false) }
 
     var hostAccessMode by rememberSaveable { mutableStateOf(HostAccessChoice.ROOM_KEY) }

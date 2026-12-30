@@ -132,12 +132,16 @@ import io.github.yasinaz.ekip.ui.theme.ekipSwitchColors
 import io.github.yasinaz.ekip.ui.theme.peerAccentColor
 import io.github.yasinaz.ekip.util.AttachmentHelper
 import io.github.yasinaz.ekip.util.SafeUrlValidator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.ekip_android.AndroidAttachmentKind
 import uniffi.ekip_android.AndroidKnockDecision
 import uniffi.ekip_android.AndroidSessionState
 import uniffi.ekip_android.AndroidSpatialAudioMode
 import uniffi.ekip_android.QrMatrixData
+import java.io.File
+import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -849,15 +853,25 @@ private fun ChatView(
     ) { uri: Uri? ->
         val file = pendingSaveFile
         pendingSaveFile = null
-        val bytes = file?.bytes
-        if (uri != null && bytes != null) {
-            scope.launch {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                }.onSuccess {
-                    onBanner("Saved ${file.fileName}")
-                }.onFailure {
-                    onError("Failed to save ${file.fileName}")
+        val cachedFile = file?.cachedFilePath?.let(::File)
+        if (uri != null && file != null) {
+            if (cachedFile == null || !cachedFile.isFile) {
+                onError("Attachment evicted from cache")
+            } else {
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            FileInputStream(cachedFile).use { input ->
+                                context.contentResolver.openOutputStream(uri)?.use { out ->
+                                    input.copyTo(out)
+                                } ?: error("Unable to open destination file")
+                            }
+                        }
+                    }.onSuccess {
+                        onBanner("Saved ${file.fileName}")
+                    }.onFailure {
+                        onError("Failed to save ${file.fileName}")
+                    }
                 }
             }
         }
@@ -991,7 +1005,7 @@ private fun ChatView(
                             RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp)
                         }
 
-                        val annotated = remember(msg.text) {
+                        val annotated = remember(msg.text, msg.isSelf, palette.isLight) {
                             buildAnnotatedString {
                                 SafeUrlValidator.splitIntoSegments(msg.text).forEach { seg ->
                                     val url = seg.safeUrl
@@ -1080,12 +1094,14 @@ private fun ChatView(
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                    if (msg.kind == AndroidAttachmentKind.IMAGE && msg.bytes != null) {
-                                        var thumb by remember(msg.transferId) { mutableStateOf<Bitmap?>(null) }
-                                        LaunchedEffect(msg.transferId) {
+                                    val cachedFile = msg.cachedFilePath?.let(::File)
+                                    val hasCachedFile = cachedFile?.isFile == true
+                                    if (msg.kind == AndroidAttachmentKind.IMAGE && hasCachedFile) {
+                                        var thumb by remember(msg.transferId, msg.cachedFilePath) { mutableStateOf<Bitmap?>(null) }
+                                        LaunchedEffect(msg.transferId, msg.cachedFilePath) {
                                             thumb = AttachmentHelper.decodeThumbnail(
                                                 cacheKey = "att-${msg.transferId}",
-                                                bytes = msg.bytes
+                                                file = cachedFile
                                             )
                                         }
                                         if (thumb != null) {
@@ -1126,18 +1142,25 @@ private fun ChatView(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = AttachmentHelper.formatBytes(msg.totalBytes),
+                                                    text = if (msg.isComplete && !hasCachedFile) {
+                                                        "Attachment evicted from cache"
+                                                    } else {
+                                                        AttachmentHelper.formatBytes(msg.totalBytes)
+                                                    },
                                                     color = attSecondary,
                                                     style = MaterialTheme.typography.labelSmall
                                                 )
                                             }
-                                            if (msg.isComplete) {
+                                            if (msg.isComplete && hasCachedFile) {
                                                 IconButton(onClick = {
-                                                    val data = msg.bytes ?: return@IconButton
+                                                    if (!cachedFile.isFile) {
+                                                        onError("Attachment evicted from cache")
+                                                        return@IconButton
+                                                    }
                                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                                         scope.launch {
                                                             val ok = AttachmentHelper.saveFileToDownloads(
-                                                                context, msg.fileName, msg.mimeType, data
+                                                                context, msg.fileName, msg.mimeType, cachedFile
                                                             )
                                                             if (ok) onBanner("Saved ${msg.fileName} to Downloads/Ekip")
                                                             else onError("Failed to save ${msg.fileName}")
@@ -1158,17 +1181,31 @@ private fun ChatView(
                                     }
 
                                     if (msg.failedReason != null) {
-                                        Text(
-                                            text = "Failed: ${msg.failedReason}",
-                                            color = palette.danger,
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
+                                        if (msg.isSelf && palette.isLight) {
+                                            Surface(
+                                                color = Color.White.copy(alpha = 0.92f),
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Failed: ${msg.failedReason}",
+                                                    color = palette.danger,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                text = "Failed: ${msg.failedReason}",
+                                                color = palette.danger,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
                                     } else if (!msg.isComplete && msg.totalBytes > 0L) {
                                         val pct = (msg.bytesTransferred.toFloat() / msg.totalBytes.toFloat()).coerceIn(0f, 1f)
                                         LinearProgressIndicator(
                                             progress = { pct },
-                                            color = palette.accent,
-                                            trackColor = palette.background,
+                                            color = if (msg.isSelf && palette.isLight) attText else palette.accent,
+                                            trackColor = if (msg.isSelf && palette.isLight) attText.copy(alpha = 0.28f) else palette.background,
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
@@ -1282,10 +1319,14 @@ private fun ChatView(
         ImageViewerDialog(
             attachment = imgMsg,
             onSave = {
-                val data = imgMsg.bytes ?: return@ImageViewerDialog
+                val cachedFile = imgMsg.cachedFilePath?.let(::File)?.takeIf { it.isFile }
+                if (cachedFile == null) {
+                    onError("Attachment evicted from cache")
+                    return@ImageViewerDialog
+                }
                 scope.launch {
                     val ok = AttachmentHelper.saveImageToGallery(
-                        context, imgMsg.fileName, imgMsg.mimeType, data
+                        context, imgMsg.fileName, imgMsg.mimeType, cachedFile
                     )
                     if (ok) onBanner("Saved ${imgMsg.fileName} to Gallery")
                     else onError("Failed to save image")
@@ -1302,13 +1343,19 @@ private fun ImageViewerDialog(
     onSave: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var bitmap by remember(attachment.transferId) { mutableStateOf<Bitmap?>(null) }
+    var bitmap by remember(attachment.transferId, attachment.cachedFilePath) { mutableStateOf<Bitmap?>(null) }
+    var evicted by remember(attachment.transferId, attachment.cachedFilePath) { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
 
-    LaunchedEffect(attachment.transferId) {
-        val raw = attachment.bytes ?: return@LaunchedEffect
-        bitmap = AttachmentHelper.decodeFullImage(raw)
+    LaunchedEffect(attachment.transferId, attachment.cachedFilePath) {
+        val file = attachment.cachedFilePath?.let(::File)
+        if (file == null || !file.isFile) {
+            evicted = true
+            return@LaunchedEffect
+        }
+        evicted = false
+        bitmap = AttachmentHelper.decodeFullImage(file)
     }
 
     Dialog(
@@ -1326,7 +1373,14 @@ private fun ImageViewerDialog(
                     }
                 }
         ) {
-            bitmap?.let { bmp ->
+            if (evicted) {
+                Text(
+                    text = "Attachment evicted from cache",
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else bitmap?.let { bmp ->
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = attachment.fileName,

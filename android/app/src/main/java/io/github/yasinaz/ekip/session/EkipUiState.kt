@@ -1,5 +1,6 @@
 package io.github.yasinaz.ekip.session
 
+import io.github.yasinaz.ekip.BuildConfig
 import io.github.yasinaz.ekip.data.NonSecretSettings
 import uniffi.ekip_android.AndroidAttachmentKind
 import uniffi.ekip_android.AndroidAudioDeviceStatus
@@ -7,9 +8,12 @@ import uniffi.ekip_android.AndroidBannedPeer
 import uniffi.ekip_android.AndroidChatEntry
 import uniffi.ekip_android.AndroidEvent
 import uniffi.ekip_android.AndroidNetworkMetrics
+import uniffi.ekip_android.AndroidPeerAudioPref
 import uniffi.ekip_android.AndroidPeerDisplay
 import uniffi.ekip_android.AndroidSessionState
 import uniffi.ekip_android.AndroidTrustedPeer
+
+const val MAX_CHAT_MESSAGES = 500
 
 enum class HostAccessChoice(val label: String) {
     APPROVAL("Host Approval"),
@@ -73,14 +77,14 @@ sealed interface ChatMessageUi {
         val kind: AndroidAttachmentKind,
         val totalBytes: Long,
         val bytesTransferred: Long,
-        val bytes: ByteArray? = null,
+        val cachedFilePath: String? = null,
         val failedReason: String? = null,
         val sentAtUnixMs: ULong,
         val isSelf: Boolean
     ) : ChatMessageUi {
         override val key: String = "a-$transferId"
 
-        val isComplete: Boolean get() = bytes != null && failedReason == null
+        val isComplete: Boolean get() = cachedFilePath != null && failedReason == null
     }
 
     data class System(
@@ -94,7 +98,7 @@ sealed interface ChatMessageUi {
 
 data class EkipUiState(
     val protocolVersion: Int = 7,
-    val appVersion: String = "2.0.1",
+    val appVersion: String = BuildConfig.VERSION_NAME,
     val sessionState: AndroidSessionState = AndroidSessionState.Disconnected,
     val isHost: Boolean = false,
     val roomCode: String = "",
@@ -136,7 +140,12 @@ data class EkipUiState(
 /**
  * Pure state reducer turning UniFFI [AndroidEvent]s into immutable [EkipUiState] snapshots.
  */
-fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
+fun reduceEkipEvent(
+    state: EkipUiState,
+    event: AndroidEvent,
+    resolvedAttachmentPath: String? = null,
+    savedPeerPrefs: Map<String, AndroidPeerAudioPref> = emptyMap()
+): EkipUiState {
     return when (event) {
         is AndroidEvent.SessionChanged -> {
             when (val next = event.state) {
@@ -146,6 +155,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     roomCode = "",
                     roomKeyActive = false,
                     roomLocked = false,
+                    requireApproval = false,
                     safetyCode = null,
                     localPeerId = 0u,
                     localSpeaking = false,
@@ -195,6 +205,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
             val prevByEndpoint = state.peers.associateBy { it.endpointId }
             val merged = event.peers.map { p ->
                 val prev = prevByEndpoint[p.endpointId]
+                val saved = savedPeerPrefs[p.endpointId]
                 PeerUi(
                     peerId = p.peerId,
                     endpointId = p.endpointId,
@@ -204,9 +215,9 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     isHost = p.isHost,
                     speaking = p.speaking,
                     whispering = prev?.whispering ?: false,
-                    volumePct = prev?.volumePct ?: 100,
-                    localMuted = prev?.localMuted ?: false,
-                    rxEnhanced = prev?.rxEnhanced ?: false
+                    volumePct = prev?.volumePct ?: saved?.volumePct?.toInt()?.coerceIn(0, 200) ?: 100,
+                    localMuted = prev?.localMuted ?: saved?.localMuted ?: false,
+                    rxEnhanced = prev?.rxEnhanced ?: saved?.enhanced ?: false
                 )
             }
             state.copy(localPeerId = event.localPeerId, peers = merged)
@@ -230,6 +241,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     } else cur
                 }
             } else {
+                val saved = savedPeerPrefs[p.endpointId]
                 state.peers + PeerUi(
                     peerId = p.peerId,
                     endpointId = p.endpointId,
@@ -237,7 +249,10 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     muted = p.muted,
                     deafened = p.deafened,
                     isHost = p.isHost,
-                    speaking = p.speaking
+                    speaking = p.speaking,
+                    volumePct = saved?.volumePct?.toInt()?.coerceIn(0, 200) ?: 100,
+                    localMuted = saved?.localMuted ?: false,
+                    rxEnhanced = saved?.enhanced ?: false
                 )
             }
             state.copy(peers = updated)
@@ -290,7 +305,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     )
                     val bumpUnread = !isSelf && state.activeRoomTab != RoomTab.CHAT
                     state.copy(
-                        messages = state.messages + msg,
+                        messages = appendCapped(state.messages, msg),
                         unreadChatCount = if (bumpUnread) state.unreadChatCount + 1 else state.unreadChatCount
                     )
                 }
@@ -301,7 +316,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                         sentAtUnixMs = entry.sentAtUnixMs
                     )
                     state.copy(
-                        messages = state.messages + msg,
+                        messages = appendCapped(state.messages, msg),
                         nextSystemMsgId = state.nextSystemMsgId + 1L
                     )
                 }
@@ -328,7 +343,7 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                         )
                         val bumpUnread = !isSelf && state.activeRoomTab != RoomTab.CHAT
                         state.copy(
-                            messages = state.messages + msg,
+                            messages = appendCapped(state.messages, msg),
                             unreadChatCount = if (bumpUnread) state.unreadChatCount + 1 else state.unreadChatCount
                         )
                     }
@@ -359,9 +374,10 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
 
         is AndroidEvent.AttachmentCompleted -> {
             val isSelf = state.localPeerId != 0u.toUShort() && event.senderId == state.localPeerId
-            val alreadyExisted = state.messages.any {
+            val existing = state.messages.firstOrNull {
                 it is ChatMessageUi.Attachment && it.transferId == event.transferId
-            }
+            } as? ChatMessageUi.Attachment
+            val finalPath = resolvedAttachmentPath ?: existing?.cachedFilePath
             val updated = upsertAttachment(
                 state.messages,
                 ChatMessageUi.Attachment(
@@ -374,12 +390,13 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
                     kind = event.kind,
                     totalBytes = event.bytes.size.toLong(),
                     bytesTransferred = event.bytes.size.toLong(),
-                    bytes = event.bytes,
+                    cachedFilePath = finalPath,
+                    failedReason = if (finalPath == null) "Cache write failed" else null,
                     sentAtUnixMs = event.sentAtUnixMs,
                     isSelf = isSelf
                 )
             )
-            val bumpUnread = !alreadyExisted && !isSelf && state.activeRoomTab != RoomTab.CHAT
+            val bumpUnread = existing == null && !isSelf && state.activeRoomTab != RoomTab.CHAT
             state.copy(
                 messages = updated,
                 unreadChatCount = if (bumpUnread) state.unreadChatCount + 1 else state.unreadChatCount
@@ -451,6 +468,15 @@ fun reduceEkipEvent(state: EkipUiState, event: AndroidEvent): EkipUiState {
     }
 }
 
+private fun appendCapped(messages: List<ChatMessageUi>, msg: ChatMessageUi): List<ChatMessageUi> {
+    val next = messages + msg
+    return if (next.size > MAX_CHAT_MESSAGES) {
+        next.subList(next.size - MAX_CHAT_MESSAGES, next.size)
+    } else {
+        next
+    }
+}
+
 private fun upsertAttachment(
     messages: List<ChatMessageUi>,
     next: ChatMessageUi.Attachment
@@ -459,9 +485,9 @@ private fun upsertAttachment(
     return if (idx >= 0) {
         messages.toMutableList().apply {
             val prev = this[idx] as ChatMessageUi.Attachment
-            this[idx] = next.copy(bytes = next.bytes ?: prev.bytes)
+            this[idx] = next.copy(cachedFilePath = next.cachedFilePath ?: prev.cachedFilePath)
         }
     } else {
-        messages + next
+        appendCapped(messages, next)
     }
 }

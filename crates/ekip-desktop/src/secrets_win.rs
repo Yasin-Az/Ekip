@@ -261,6 +261,9 @@ impl SecretStore for WinSecretStore {
                 return Ok(());
             }
         }
+        warn!(
+            "Windows Credential Manager unavailable; saving identity key using DPAPI-protected identity.key"
+        );
         save_key_file(&identity_file_path(), trimmed)?;
         Ok(())
     }

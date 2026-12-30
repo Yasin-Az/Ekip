@@ -354,7 +354,10 @@ pub async fn send_encrypted_attachment_on_conn<F>(
 where
     F: FnMut(u64),
 {
-    let mut send = conn.open_uni().await.context("open uni file stream")?;
+    let mut send = timeout(STREAM_WRITE_TIMEOUT, conn.open_uni())
+        .await
+        .context("timed out opening uni file stream")?
+        .context("open uni file stream")?;
     write_encrypted_file_stream_chunked(&mut send, crypto, header, payload, on_progress).await
 }
 
@@ -364,7 +367,10 @@ pub async fn send_encrypted_attachment_bytes_on_conn(
     header: &FileStreamHeader,
     payload: &[u8],
 ) -> Result<()> {
-    let mut send = conn.open_uni().await.context("open uni file stream")?;
+    let mut send = timeout(STREAM_WRITE_TIMEOUT, conn.open_uni())
+        .await
+        .context("timed out opening uni file stream")?
+        .context("open uni file stream")?;
     write_encrypted_file_stream_chunked(&mut send, crypto, header, payload, |_| {}).await
 }
 
